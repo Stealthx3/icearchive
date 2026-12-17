@@ -1,0 +1,37 @@
+# Secrets: never tracked (settings by reference; see docs/CONFIGURATION.md)
+.env
+.env.*
+!.env.example
+secrets/*
+!secrets/.gitkeep
+*.pem
+*.key
+icearchive.toml
+!config/icearchive.example.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Lab and local notes
+docs/LAB.local.md
+
+# Claude Code local settings
+.claude/*.local.json
+
+# OS and editors
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

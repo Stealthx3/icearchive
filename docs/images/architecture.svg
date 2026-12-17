@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="DejaVu Sans, Verdana, sans-serif">
+  <title>Mockup: IceArchive between Discord and IceTome</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#050b14"/><stop offset="1" stop-color="#0b2a44"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7fdcff"/>
+    </marker>
+  </defs>
+  <rect width="960" height="420" rx="16" fill="url(#bg)"/>
+  <text x="30" y="40" fill="#ffffff" font-size="20" font-weight="bold">IceArchive</text>
+  <text x="168" y="40" fill="#7fdcff" font-size="14">Mockup · how the pieces fit</text>
+
+  <!-- Discord -->
+  <rect x="30" y="80" width="200" height="120" rx="12" fill="#1b2433" stroke="#5865f2" stroke-width="2"/>
+  <text x="130" y="112" fill="#fff" font-size="16" text-anchor="middle" font-weight="bold">Discord server</text>
+  <text x="130" y="138" fill="#c9d6e3" font-size="13" text-anchor="middle">#general · #media</text>
+  <text x="130" y="158" fill="#c9d6e3" font-size="13" text-anchor="middle">listed channels only</text>
+  <text x="130" y="184" fill="#8aa0b6" font-size="12" text-anchor="middle">members: /delete · /download</text>
+
+  <!-- Container host -->
+  <rect x="290" y="60" width="380" height="300" rx="14" fill="none" stroke="#2f5878" stroke-dasharray="6 5" stroke-width="2"/>
+  <text x="480" y="84" fill="#8aa0b6" font-size="12" text-anchor="middle">container host (Docker)</text>
+
+  <rect x="320" y="100" width="150" height="90" rx="10" fill="#10324d" stroke="#2ad0ff" stroke-width="2"/>
+  <text x="395" y="134" fill="#fff" font-size="15" text-anchor="middle" font-weight="bold">IceArchive bot</text>
+  <text x="395" y="156" fill="#c9d6e3" font-size="12" text-anchor="middle">backfill + live</text>
+  <text x="395" y="174" fill="#c9d6e3" font-size="12" text-anchor="middle">seals per author</text>
+
+  <rect x="500" y="100" width="150" height="90" rx="10" fill="#10324d" stroke="#2ad0ff" stroke-width="2"/>
+  <text x="575" y="134" fill="#fff" font-size="15" text-anchor="middle" font-weight="bold">Renderer</text>
+  <text x="575" y="156" fill="#c9d6e3" font-size="12" text-anchor="middle">six templates</text>
+  <text x="575" y="174" fill="#c9d6e3" font-size="12" text-anchor="middle">EPUBCheck</text>
+
+  <rect x="320" y="230" width="330" height="100" rx="10" fill="#0d2338" stroke="#7fdcff" stroke-width="2"/>
+  <text x="485" y="260" fill="#fff" font-size="15" text-anchor="middle" font-weight="bold">Raw store · PostgreSQL</text>
+  <text x="485" y="282" fill="#c9d6e3" font-size="12" text-anchor="middle">messages · revisions · attachments (sealed)</text>
+  <text x="485" y="300" fill="#c9d6e3" font-size="12" text-anchor="middle">per-author keys · redaction records (no content)</text>
+  <text x="485" y="318" fill="#8aa0b6" font-size="11" text-anchor="middle">key-encryption key lives outside the database</text>
+
+  <!-- IceTome -->
+  <rect x="730" y="80" width="200" height="120" rx="12" fill="#1b2433" stroke="#2ad0ff" stroke-width="2"/>
+  <text x="830" y="112" fill="#fff" font-size="16" text-anchor="middle" font-weight="bold">IceTome</text>
+  <text x="830" y="138" fill="#c9d6e3" font-size="13" text-anchor="middle">yearly books</text>
+  <text x="830" y="158" fill="#c9d6e3" font-size="13" text-anchor="middle">read in the web reader</text>
+  <text x="830" y="184" fill="#8aa0b6" font-size="12" text-anchor="middle">after a 7-day notice</text>
+
+  <rect x="730" y="250" width="200" height="70" rx="12" fill="#1b2433" stroke="#2f5878" stroke-width="2"/>
+  <text x="830" y="280" fill="#fff" font-size="14" text-anchor="middle" font-weight="bold">Owner's web panel</text>
+  <text x="830" y="302" fill="#c9d6e3" font-size="12" text-anchor="middle">behind IceSuite sign-in</text>
+
+  <line x1="230" y1="145" x2="316" y2="145" stroke="#7fdcff" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="395" y1="190" x2="395" y2="226" stroke="#7fdcff" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="575" y1="226" x2="575" y2="194" stroke="#7fdcff" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="650" y1="145" x2="726" y2="145" stroke="#7fdcff" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="726" y1="285" x2="654" y2="285" stroke="#7fdcff" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="480" y="395" fill="#8aa0b6" font-size="12" text-anchor="middle">Mockup for the README · Phase 0 builds the raw store, configuration and containers</text>
+</svg>

@@ -47,8 +47,11 @@ else: no advertising, no profiling, no training of AI models, no sale.
 - **Before each yearly book**, we announce it in the server at least seven days ahead.
 - **Delete a message:** delete it on Discord, or use [the deletion command]. It's removed from the archive
   and from the next edition of the books; a blank marker stays where it was, without your name or words.
-- **Erase everything:** use [the erasure command]. All your messages are removed, your key is destroyed so
-  even old backups can't be read, and the bot stops archiving you. Erasure can't be undone.
+- **Erase everything:** use [the erasure command]. All your messages are removed, your key is destroyed,
+  and the bot stops archiving you. Erasure can't be undone. Your messages leave the live archive at
+  once. Within [7] days the last copy of your key is gone, so even older backups can't be read. Within
+  [35] days the last backups holding your Discord ID and when you posted (never what you wrote) are
+  deleted.
 - **Download:** any member can download a published year with [the download command].
 - Questions or requests: [role contact address]. We answer within [30] days.
 

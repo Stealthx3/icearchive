@@ -9,8 +9,10 @@ IceArchive runs as Docker containers on its own container host and uploads to Ic
 | `migrate` | `icearchive` (built from the [`Dockerfile`](../Dockerfile)) | Applies pending migrations, then exits. |
 | `bot` | `icearchive` | Phase 0: `icearchive check` (settings, database, migrations), then exits. Phase 2: the bot. |
 
-Volumes: `pgdata` (the database) and `blobs` (sealed attachments). Backups of both go to the outside
-backup service (27 Nov); both hold ciphertext for all member content.
+Volumes: `pgdata` (the database) and `blobs` (sealed attachments). Backups go to the outside backup
+service (27 Nov) in two streams with different retention: the archive (the database without the
+`keystore` schema, plus `blobs`) and the keystore alone. Use logical dumps only, never copies of
+`pgdata`. See [Raw store → Backups](RAW-STORE.md#backups).
 
 ## First start (owner)
 

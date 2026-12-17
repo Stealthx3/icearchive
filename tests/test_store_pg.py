@@ -41,7 +41,7 @@ def _author(conn: Conn, author_id: int) -> tuple[str, bytes]:
     data_key = new_key()
     conn.execute("INSERT INTO authors (author_id) VALUES (%s)", (author_id,))
     conn.execute(
-        "INSERT INTO author_keys (key_id, author_id, kek_id, wrapped_key) "
+        "INSERT INTO keystore.author_keys (key_id, author_id, kek_id, wrapped_key) "
         "VALUES (%s, %s, 'kek-test', %s)",
         (key_id, author_id, wrap_key(KEK, data_key, key_id)),
     )
@@ -91,13 +91,30 @@ def test_migrate_from_zero_then_idempotent(pg_conn: Conn) -> None:
     assert todo == []
 
 
+def test_wrapped_keys_live_only_in_the_keystore(pg_conn: Conn) -> None:
+    """Archive backups leave out the keystore schema, so no other schema may hold key material."""
+    migrate(pg_conn)
+    rows = pg_conn.execute(
+        "SELECT table_schema, table_name FROM information_schema.columns "
+        "WHERE column_name = 'wrapped_key'"
+    ).fetchall()
+    assert rows == [("keystore", "author_keys")]
+    assert (
+        _count(
+            pg_conn,
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'keystore'",
+        )
+        == 1
+    )
+
+
 def test_content_round_trip_through_wrapped_key(pg_conn: Conn) -> None:
     _ready(pg_conn)
     key = _author(pg_conn, ALICE)
     _message(pg_conn, 1, ALICE, key, "hello from the archive")
     row = pg_conn.execute(
         "SELECT k.key_id::text, k.wrapped_key, r.sealed FROM message_revisions r "
-        "JOIN author_keys k USING (key_id) WHERE r.message_id = 1"
+        "JOIN keystore.author_keys k USING (key_id) WHERE r.message_id = 1"
     ).fetchone()
     assert row is not None
     data_key = unwrap_key(KEK, row[1], row[0])
@@ -144,7 +161,7 @@ def test_erase_author_destroys_key_and_keeps_others(pg_conn: Conn) -> None:
     assert _count(pg_conn, "SELECT count(*) FROM author_profiles") == 0
     assert _count(pg_conn, "SELECT count(*) FROM authors WHERE author_id = %s", ALICE) == 0
     tomb = pg_conn.execute(
-        "SELECT author_id, wrapped_key, destroyed_at FROM author_keys WHERE key_id = %s",
+        "SELECT author_id, wrapped_key, destroyed_at FROM keystore.author_keys WHERE key_id = %s",
         (alice[0],),
     ).fetchone()
     assert tomb is not None
@@ -166,7 +183,8 @@ def test_one_live_key_per_author(pg_conn: Conn) -> None:
     _author(pg_conn, ALICE)
     with pytest.raises(psycopg.errors.UniqueViolation):
         pg_conn.execute(
-            "INSERT INTO author_keys (author_id, kek_id, wrapped_key) VALUES (%s, 'k', %s)",
+            "INSERT INTO keystore.author_keys (author_id, kek_id, wrapped_key) "
+            "VALUES (%s, 'k', %s)",
             (ALICE, b"x"),
         )
 
@@ -175,7 +193,7 @@ def test_destroyed_key_must_have_no_material(pg_conn: Conn) -> None:
     _ready(pg_conn)
     _author(pg_conn, ALICE)
     with pytest.raises(psycopg.errors.CheckViolation):
-        pg_conn.execute("UPDATE author_keys SET destroyed_at = now()")
+        pg_conn.execute("UPDATE keystore.author_keys SET destroyed_at = now()")
 
 
 def test_retention_redacts_only_old_messages(pg_conn: Conn) -> None:

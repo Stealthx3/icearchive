@@ -93,13 +93,20 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
 
 - [ ] A deletion command any member can use (one message, a range, or everything) [assumption on scope].
 - [ ] Content-free redaction records in place of removed messages.
-- [ ] Erasure: destroy the author's key (crypto-shredding), redact their messages, delete their profile.
+- [ ] Erasure: destroy the author's key (crypto-shredding), redact their messages, delete their profile
+      and the author row, so `messages.author_id` no longer exists in the live database. Archive backups
+      keep that plaintext ID (with times and channels, no content) until they age out (35 days).
+- [ ] Backups in two streams (`docs/RAW-STORE.md`, *Backups*): the archive without the `keystore`
+      schema (35-day retention), and the keystore alone (7-day retention); logical dumps only. Erasure
+      is complete for content after 7 days and for metadata after 35 [assumption: both numbers].
 - [ ] Erasure blocks re-capture (keyed hash of the author, no ID kept) [assumption].
 - [ ] Retention jobs per channel; a log of each run.
 - [ ] A shutdown procedure: destroy every key, drop the store, confirm.
 
 **Exit test.** For a test member: delete one message, then erase everything; the store holds only
-redaction records and a destroyed key; a backup taken before erasure can't be read for that author.
+redaction records and a destroyed key. Take both backups before the erasure, then let the keystore
+backups age out (simulated): restoring the archive backup with the current keystore can't open that
+author's content.
 **Gate:** owner.
 
 ## Phase 4: Renderer and six templates
@@ -120,7 +127,8 @@ redaction records and a destroyed key; a backup taken before erasure can't be re
 
 - [ ] A public announcement in the server at least seven days before each yearly run.
 - [ ] The run renders and uploads to IceTome (the Phase 1 paths), replacing earlier editions.
-- [ ] Backups by an outside service (27 Nov) [assumption: the store's dump is encrypted before it leaves].
+- [ ] Backups by an outside service (27 Nov): the two streams from Phase 3 with their retention set at
+      the service [assumption: dumps are also encrypted before they leave].
 
 **Exit test.** A dry-run yearly run against the test server and a test IceTome library. **Gate:** owner.
 

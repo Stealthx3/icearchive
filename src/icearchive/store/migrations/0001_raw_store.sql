@@ -3,8 +3,16 @@
 -- Members' rights shape this schema (docs/RAW-STORE.md):
 --   * Every piece of member content (message text, embeds, attachment names, profiles, attachment blobs)
 --     is encrypted by the application with the author's data key. The database holds ciphertext only.
---   * A data key is stored wrapped by a key-encryption key that never enters the database. Destroying
---     the wrapped key (crypto-shredding) makes that author's content unreadable, in backups too.
+--   * A data key is stored wrapped by a key-encryption key (KEK) that never enters the database.
+--   * Wrapped keys live in their own schema, `keystore`, which the archive's backups leave out; the
+--     keystore has its own backups with a short, stated retention (docs/RAW-STORE.md, "Backups").
+--     Erasure destroys the author's wrapped key in the live database at once. Until the oldest
+--     keystore backup taken before the erasure has aged out, restoring that backup together with the
+--     KEK could still recover the key; after that, no copy of the key exists, and the author's
+--     content in every archive backup, of any age, is unreadable (crypto-shredding).
+--   * Erasure deletes the author's rows (messages, profiles, the author) in the live database at once.
+--     Archive backups taken before it still hold the plaintext metadata (Discord user ID, times,
+--     channels, no content) until they age out under the archive backups' own bounded retention.
 --   * A removed message leaves a content-free redaction record: no author, no content.
 --
 -- Discord IDs (snowflakes) are unsigned 64-bit; every ID so far fits in a signed bigint (they stay
@@ -36,10 +44,13 @@ CREATE TABLE authors (
     first_seen_at   timestamptz NOT NULL DEFAULT now()
 );
 
--- Per-author data keys, wrapped by a key-encryption key (KEK) held outside the database.
+-- Per-author data keys, wrapped by a key-encryption key (KEK) held outside the database. The keystore
+-- schema is backed up separately from the archive, with a short retention (see the header).
 -- After destruction the row stays as a tombstone (key ID and time only) so ciphertext that still
 -- names the key, for example in a backup, is known to be unreadable on purpose.
-CREATE TABLE author_keys (
+CREATE SCHEMA keystore;
+
+CREATE TABLE keystore.author_keys (
     key_id          uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
     author_id       bigint      NULL REFERENCES authors ON DELETE SET NULL,
     kek_id          text        NOT NULL,   -- which KEK wrapped it, by name (for rotation)
@@ -52,13 +63,13 @@ CREATE TABLE author_keys (
         CHECK (destroyed_at IS NOT NULL OR author_id IS NOT NULL)
 );
 CREATE UNIQUE INDEX author_keys_one_live_per_author
-    ON author_keys (author_id) WHERE destroyed_at IS NULL;
+    ON keystore.author_keys (author_id) WHERE destroyed_at IS NULL;
 
 -- Encrypted profile snapshots (user name, display name, avatar hash) as one sealed JSON document.
 CREATE TABLE author_profiles (
     author_id       bigint      NOT NULL REFERENCES authors ON DELETE CASCADE,
     captured_at     timestamptz NOT NULL DEFAULT now(),
-    key_id          uuid        NOT NULL REFERENCES author_keys,
+    key_id          uuid        NOT NULL REFERENCES keystore.author_keys,
     sealed          bytea       NOT NULL,   -- nonce || ciphertext || tag (icearchive.crypto)
     PRIMARY KEY (author_id, captured_at)
 );
@@ -82,7 +93,7 @@ CREATE TABLE message_revisions (
     message_id      bigint      NOT NULL REFERENCES messages ON DELETE CASCADE,
     revision        integer     NOT NULL CHECK (revision >= 0),
     edited_at       timestamptz NULL CHECK (revision = 0 OR edited_at IS NOT NULL),
-    key_id          uuid        NOT NULL REFERENCES author_keys,
+    key_id          uuid        NOT NULL REFERENCES keystore.author_keys,
     sealed          bytea       NOT NULL,   -- sealed JSON: content, embeds, mentions, stickers
     captured_at     timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (message_id, revision)
@@ -91,7 +102,7 @@ CREATE TABLE message_revisions (
 CREATE TABLE attachments (
     attachment_id   bigint      PRIMARY KEY CHECK (attachment_id > 0),
     message_id      bigint      NOT NULL REFERENCES messages ON DELETE CASCADE,
-    key_id          uuid        NOT NULL REFERENCES author_keys,
+    key_id          uuid        NOT NULL REFERENCES keystore.author_keys,
     sealed_meta     bytea       NOT NULL,   -- sealed JSON: file name, description
     content_type    text        NULL,
     size_bytes      bigint      NULL CHECK (size_bytes IS NULL OR size_bytes >= 0),
@@ -185,7 +196,7 @@ BEGIN
         RETURN QUERY SELECT * FROM redact_message(mid, 'member_erasure');
     END LOOP;
     DELETE FROM author_profiles WHERE author_id = p_author_id;
-    UPDATE author_keys
+    UPDATE keystore.author_keys
         SET wrapped_key = NULL, destroyed_at = now()
         WHERE author_id = p_author_id AND destroyed_at IS NULL;
     INSERT INTO erasures (author_hash) VALUES (p_author_hash) ON CONFLICT DO NOTHING;

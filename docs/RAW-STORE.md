@@ -10,7 +10,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | --- | --- | --- |
 | `guilds`, `channels` | The server and its channels; `channels.archived` is the admin's list; `retention_days` per channel | No (server names) |
 | `authors` | A member by Discord user ID, and whether it's a bot | ID only |
-| `author_keys` | Each author's data key, wrapped by the key-encryption key; a destroyed key keeps only its ID and time | No |
+| `keystore.author_keys` | Each author's data key, wrapped by the key-encryption key; a destroyed key keeps only its ID and time. In its own schema, backed up separately | No |
 | `author_profiles` | Profile snapshots (user name, display name, avatar), sealed | Sealed |
 | `messages` | Message metadata: channel, author, time, reply target, how it was captured | No text |
 | `message_revisions` | Every version of the content; revision 0 is the original, each edit adds one | Sealed |
@@ -26,8 +26,9 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 
 **Encryption at rest, per author.** The application seals message content, attachment names and files,
 and profiles with AES-256-GCM under the author's own data key (`icearchive.crypto`). The data key is
-stored only wrapped by a key-encryption key (KEK) that lives in a secret file, never in the database. A
-database dump, or a backup taken by the outside backup service, holds ciphertext only. Each sealed value
+stored only wrapped by a key-encryption key (KEK) that lives in a secret file, never in the database. The
+wrapped keys sit in their own schema, `keystore`, which the archive's backups leave out (see *Backups*).
+An archive backup holds ciphertext only, and holds no key that could open it. Each sealed value
 is bound to its place (for example `message:<id>:<revision>`), so it can't be moved to another row.
 
 **Deletion leaves a content-free record.** `redact_message(id, reason)` removes the message, its
@@ -39,9 +40,9 @@ column.
 
 **Erasure destroys the key.** `erase_author(id, hash)` redacts every message by the author, deletes their
 profiles, destroys their data key (the wrapped key is set to null; a check constraint makes a destroyed
-key hold no material), records a keyed hash of the ID in `erasures`, and deletes the author row. Old
-backups still hold that author's ciphertext, but no copy of the data key exists any more, so they can't be
-read (crypto-shredding). The keyed hash (HMAC with a secret pepper) lets the bot refuse to capture the
+key hold no material), records a keyed hash of the ID in `erasures`, and deletes the author row. In the
+live database all of that happens at once. What older backups still hold, and for how long, is set out
+under *Backups*. The keyed hash (HMAC with a secret pepper) lets the bot refuse to capture the
 member again without keeping their Discord ID. [assumption: Phase 3 confirms this with the owner]
 
 **Retention.** `apply_retention(now)` redacts messages older than each channel's `retention_days` and logs
@@ -51,12 +52,46 @@ the run. Channels without a value keep their messages until a member or the owne
 **Shutdown.** Destroying every data key and the KEK, then dropping the database and the blob volume, ends
 the archive; Phase 3 writes the procedure.
 
+## Backups
+
+Two backup streams, with different retention. This is what makes erasure reach the backups
+(decided 17 Dec, `by claude`, veto open).
+
+| Stream | Holds | How | Retention [assumption] |
+| --- | --- | --- | --- |
+| Archive | Every schema except `keystore`: ciphertext, metadata, redaction records; plus the blob volume | Logical dump, `pg_dump --exclude-schema=keystore` | Bounded: **35 days** |
+| Keystore | Only `keystore` (wrapped data keys) | Logical dump, `pg_dump --schema=keystore` | Short: **7 days** |
+
+Rules:
+
+- Backups are logical dumps only. No physical base backups, WAL archiving or point-in-time recovery,
+  because those copy the keystore along with everything else.
+- The KEK is kept apart from both streams. A wrapped key is useless without it, but the erasure promise
+  below doesn't rely on the KEK staying secret.
+- Restoring needs both streams: the latest keystore dump with an archive dump no newer than it. A data key
+  created after that keystore dump is lost, along with the content sealed under it. Take the keystore
+  dump at least as often as the archive dump.
+
+**What an erasure reaches, and when:**
+
+| After | Gone |
+| --- | --- |
+| At once | In the live database: content (key destroyed), messages, profiles, the author row |
+| 7 days | The last keystore backup holding the wrapped key ages out. No copy of the key exists, so the author's content can't be read from **any** archive backup, of any age |
+| 35 days | The last archive backup holding the author's plaintext metadata (Discord user ID, message times and channels, no content) ages out |
+
+The privacy policy states both delays.
+
 ## Things Phase 3 still decides
 
 - Whether erasure also removes the member's messages from published books at once (a new edition) or at
   the next yearly run.
 - The deletion command's scope (one message, a range, everything) and confirmation.
-- KEK rotation: re-wrapping every live data key under a new `kek_id`.
+- KEK rotation: re-wrapping every live data key under a new `kek_id`. This is good hygiene, not part of
+  the erasure promise (that rests on the keystore's short backup retention).
+- Whether to replace `messages.author_id` with an internal reference whose mapping lives in the keystore.
+  That would cut the 35-day metadata delay to 7 days. Default: keep the plaintext ID and the 35-day
+  delay.
 
 ## IDs
 

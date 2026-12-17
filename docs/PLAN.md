@@ -1,0 +1,156 @@
+# IceArchive plan
+
+IceArchive archives one Discord server's chat into a raw store and publishes it once a year into IceTome
+as ebooks. The raw store is the master copy; everything readers see is rebuilt from it.
+
+**Sources.** The IceSuite 2027 master plan (Chapter 3, *IceArchive*; Chapter 6, phase 5b and the week
+table) and the decisions of 27 November 2026 in [DECISIONS.md](DECISIONS.md). The full 27 November plan
+isn't in this repository; anything this file adds beyond the master plan is marked **[assumption]** and
+stays open to the owner's veto.
+
+**Shape.** Nine phases; 1.0 is all nine, with all six templates. Every phase ends at a **gate** that the
+owner passes. A gate passed is logged in [DECISIONS.md](DECISIONS.md); the next phase doesn't start
+before it.
+
+| Phase | Name | Weeks (master plan) | Calendar |
+| --- | --- | --- | --- |
+| 0 | Foundations | 6 (moved early to week 4) | from 17 Dec 2026 |
+| 1 | IceTome spike | 6–7 | needs the live IceTome |
+| 2 | Capture core | 8 | 11–17 Jan |
+| 3 | Member rights | 9 | 18–24 Jan |
+| 4 | Renderer and six templates | 10 | 25–31 Jan |
+| 5 | Publishing | 11 | 1–7 Feb |
+| 6 | Web panel | 12 | 8–14 Feb |
+| 7 | Download command | 12 | 8–14 Feb |
+| 8 | Seven-day notice and launch | 13–14 | 15–28 Feb; 1.0 around 26 Feb |
+
+## Phase 0: Foundations
+
+**Goal.** A repository that every later phase builds on without rework: conventions, standards, the
+Python project and its checks, the raw store's schema shaped for members' rights, configuration with
+secrets by reference only, containers, and the owner's checklists.
+
+### Definition of done
+
+Phase 0 is done when all of these hold, and the owner has passed its gate:
+
+- [x] Git repository on `main`, work on topic branches, public identity set repo-locally; AGPL-3.0 licence.
+- [x] `docs/` per the Repo Structure Standard: README, PLAN, DECISIONS, CHANGELOG, USAGE-PLAN, LAB;
+      the four standards vendored in `docs/standards/` and named in `CLAUDE.md`.
+- [x] `.claude/settings.json` sets `"effortLevel": "medium"`.
+- [x] Python project: `src/` layout, `pyproject.toml`, locked dependencies (`uv.lock`), Ruff lint and
+      format, mypy strict, pytest.
+- [x] CI workflow ready for GitHub (`.github/workflows/ci.yml`): lint, types, unit tests, PostgreSQL
+      integration tests, PII scan, repo check. It runs once the repository exists on GitHub.
+- [x] Raw store: PostgreSQL schema and migrations for guilds, channels, authors, per-author keys,
+      messages with revisions (edits), attachments, content-free redaction records, retention and
+      rights requests; a migration runner with checksums.
+- [x] Envelope encryption module: per-author data keys wrapped by a key-encryption key; destroying a
+      key leaves that author's content unreadable.
+- [x] Configuration: a TOML file for settings, every secret as a file reference; inline secrets refused.
+- [x] `Dockerfile` and `compose.yaml` for the bot plus PostgreSQL, secrets as Docker secrets.
+- [x] Owner checklists: the Discord application under a developer team, the test server, the Discord
+      Developer Terms duties, and a privacy policy marked **draft**.
+- [ ] PostgreSQL integration tests pass against PostgreSQL in a lab guest (waits for a free lab slot).
+- [ ] **Gate:** the owner reviews Phase 0 and passes it (parked in the sitting queue).
+
+**Exit tests.** `ruff check`, `ruff format --check`, `mypy`, `pytest` all pass; `pytest -m pg` passes with
+`ICEARCHIVE_TEST_DSN` pointing at a scratch PostgreSQL 17; `node scripts/repo-check.mjs check` reports
+`COMPLIANT`; `node scripts/pii-scan.mjs scan` reports `CLEAN`.
+
+## Phase 1: IceTome spike
+
+**Goal.** Prove IceArchive can publish into IceTome before building on it (master plan, Chapter 3:
+IceTome's upload path is IceArchive's dependency).
+
+- [ ] Pin IceTome's Grimmory version for the spike.
+- [ ] Upload an EPUB through Grimmory's documented upload endpoints (API 3.5.0).
+- [ ] Replace an uploaded book (the yearly re-run after a redaction).
+- [ ] Check whether a second user can see the archive (access control).
+- [ ] Answer the open question on IceTome's volume encryption.
+- [ ] Record the answers in `docs/spikes/icetome.md`.
+
+**Exit test.** A scripted upload, replace and second-user check against the live IceTome, written up.
+**Gate:** the owner reads the spike report. **Needs:** a live IceTome (not available yet).
+
+## Phase 2: Capture core
+
+**Goal.** The IceArchive bot captures the admin-listed channels of one server into the raw store.
+
+- [ ] Bot connection with the least intents (Guilds, Guild Messages, Message Content) [assumption].
+- [ ] Admin channel list (settings file first, panel in Phase 6).
+- [ ] REST backfill with resumable cursors (`capture_cursors`).
+- [ ] Live capture: create, edit (new revision), delete (redaction record), bulk delete.
+- [ ] Attachments fetched, encrypted with the author's key, stored on the blob volume.
+- [ ] Rate-limit handling; restart without gaps.
+
+**Exit test.** In the owner's test server: backfill of a seeded channel, then live edits and deletes, show
+up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner.
+
+## Phase 3: Member rights
+
+**Goal.** Members' rights first: any member can remove their messages, and removal is real.
+
+- [ ] A deletion command any member can use (one message, a range, or everything) [assumption on scope].
+- [ ] Content-free redaction records in place of removed messages.
+- [ ] Erasure: destroy the author's key (crypto-shredding), redact their messages, delete their profile.
+- [ ] Erasure blocks re-capture (keyed hash of the author, no ID kept) [assumption].
+- [ ] Retention jobs per channel; a log of each run.
+- [ ] A shutdown procedure: destroy every key, drop the store, confirm.
+
+**Exit test.** For a test member: delete one message, then erase everything; the store holds only
+redaction records and a destroyed key; a backup taken before erasure can't be read for that author.
+**Gate:** owner.
+
+## Phase 4: Renderer and six templates
+
+**Goal.** Yearly books from the raw store, with media and volumes, valid under EPUBCheck.
+
+- [ ] Glacier first, then Chat, Paperback, Yearbook, Transcript and Gallery.
+- [ ] Media inside the book; volumes when a year is too large [assumption: size threshold set here].
+- [ ] Redaction records rendered as placeholders, never as content.
+- [ ] EPUBCheck in CI; books checked only in IceTome's web reader (27 Nov).
+
+**Exit test.** One year of the test server's archive renders in all six templates and passes EPUBCheck.
+**Gate:** owner reads the Glacier book in IceTome's web reader.
+
+## Phase 5: Publishing
+
+**Goal.** The yearly run: announce, wait, render, upload.
+
+- [ ] A public announcement in the server at least seven days before each yearly run.
+- [ ] The run renders and uploads to IceTome (the Phase 1 paths), replacing earlier editions.
+- [ ] Backups by an outside service (27 Nov) [assumption: the store's dump is encrypted before it leaves].
+
+**Exit test.** A dry-run yearly run against the test server and a test IceTome library. **Gate:** owner.
+
+## Phase 6: Web panel
+
+**Goal.** A web panel for the owner behind IceSuite sign-in (Keycloak, from icesuite-server).
+
+- [ ] Channels to archive, templates, the run calendar, retention.
+- [ ] Rights requests and their status (no content shown).
+- [ ] Sign-in through IceSuite's Keycloak (OIDC) [assumption on the protocol].
+
+**Exit test.** The owner signs in and changes the channel list; a non-owner is refused. **Gate:** owner.
+
+## Phase 7: Download command
+
+**Goal.** Any member can download an available year.
+
+- [ ] A command that gives a member a year's book (link or file) once that year is published.
+- [ ] Rate-limited; logged without content.
+
+**Exit test.** A test member downloads a published year; an unpublished year is refused. **Gate:** owner.
+
+## Phase 8: Seven-day notice and launch
+
+**Goal.** IceArchive 1.0 on the real server.
+
+- [ ] Privacy policy final and published (owner).
+- [ ] The seven-day notice in the real server (week 13).
+- [ ] First yearly run for past years (week 14); 1.0 around 26 February.
+- [ ] Release per the suite's release rules (owner: repository, tag, release).
+
+**Exit test.** The past years' books are in IceTome and readable by members; deletion and download work in
+the real server. **Gate:** owner (the 1.0 release).

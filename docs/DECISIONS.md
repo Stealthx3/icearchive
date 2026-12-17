@@ -1,0 +1,31 @@
+# Decision & action log
+
+Dated, append-only history of the owner's decisions and actions (Repo Structure Standard §6). Entries
+marked `by claude` are choices the owner delegated (16 Dec: "No approval questions": reversible choices go
+ahead on Claude's recommendation, with the owner's veto open). A reversal is a new entry.
+
+- **2026-11-13** · decision · IceArchive is a planned project for archiving one specific Discord server; original software (brand ARC-001, ARC-004)
+- **2026-11-27** · decision · 1.0 is all nine phases with all six templates (Glacier, Chat, Paperback, Yearbook, Transcript, Gallery)
+- **2026-11-27** · decision · Python throughout: discord.py for the bot, EbookLib for the books, PostgreSQL for the raw store
+- **2026-11-27** · decision · Docker containers on their own container host, uploading to IceTome over the network
+- **2026-11-27** · decision · Backups by an outside service
+- **2026-11-27** · decision · Public repository under AGPL-3.0
+- **2026-11-27** · decision · The Discord application is owned by a developer team
+- **2026-11-27** · decision · Books are tested only in IceTome's web reader
+- **2026-11-27** · decision · Target server: under 100 members, two to five years of history
+- **2026-11-27** · decision · Members' rights first: deletion command, content-free redaction records, per-author keys destroyed on deletion, retention jobs, a shutdown procedure — _why:_ Discord's Developer Terms require a privacy policy, deletion on request, limited retention and encryption at rest; the plan assumes members consented to an archive outside Discord
+- **2026-11-27** · decision · A public announcement at least seven days before each yearly run
+- **2026-11-27** · decision · The owner's web panel sits behind IceSuite sign-in; any member can download an available year
+- **2026-11-27** · note · IceSignal's Discord module may replace IceArchive's own bot after 1.0
+- **2026-12-16** · decision · Move Phase 0 early (from plan week 6) as an extra session, local only until the owner creates the GitHub repository — _why:_ spare weekly usage after the reset (master plan Chapter 6, levers)
+- **2026-12-16** · decision · No approval questions: reversible choices go ahead on Claude's recommendation, logged here with the owner's veto open
+- **2026-12-17** · action · Repository created locally with `main` as the default branch and the public identity set repo-locally (by claude)
+- **2026-12-17** · decision · Adopt the Repo Structure (v1.1), PII Redaction (v1), VM Lab (v1.4) and Token Usage Optimization (v1.3) standards, vendored in `docs/standards/` (by claude)
+- **2026-12-17** · decision · Dependency management with uv and a committed `uv.lock`; Ruff for lint and format; mypy strict; pytest (by claude) — _why:_ one fast tool for venvs and locking; reproducible container builds
+- **2026-12-17** · decision · discord.py and EbookLib enter as optional extras (`bot`, `render`) in the phases that use them; Phase 0's runtime needs only psycopg and cryptography (by claude)
+- **2026-12-17** · decision · Python 3.12 or newer; the container runs Python 3.13; PostgreSQL 17 (by claude) — _why:_ current stable lines with long support
+- **2026-12-17** · decision · Migrations are plain SQL files applied in order by a small runner with checksums, not Alembic (by claude) — _why:_ the schema leans on PostgreSQL features (partial indexes, functions); no ORM is planned
+- **2026-12-17** · decision · Envelope encryption: each author gets a data key (AES-256-GCM) wrapped by a key-encryption key that lives outside the database as a secret file; erasure destroys the wrapped key (by claude) — _why:_ per-author keys destroyed on deletion (27 Nov) also make old backups unreadable for that author
+- **2026-12-17** · decision · Redaction records hold only message ID, channel, original timestamp, reason and when; never author or content. Erasure blocks re-capture with a keyed hash, not the user ID (by claude)
+- **2026-12-17** · decision · Secrets by reference only: the settings file names secret files (Docker secrets); inline secret values and secret environment variables are refused (by claude)
+- **2026-12-17** · decision · Unit tests that need no services run on the host in a repository-local virtual environment; PostgreSQL tests run in a lab guest (by claude, per the coordinating session's brief)

@@ -15,7 +15,7 @@ _Standard: VM-LAB-STANDARD v1.4 · Created 2026-12-17_
 ## Guests (watch in virt-manager → QEMU/KVM)
 | Guest | Kind | Base | vCPU/RAM | Purpose | Snapshots |
 |---|---|---|---|---|---|
-| lab-icearchive-main | vm | lab-base-debian13 | 2 / 3 GB | PostgreSQL 17 tests, container builds | (none yet) |
+| lab-icearchive-main | vm | lab-base-debian13 | 2 / 3 GB | PostgreSQL 17 tests, container builds | clean |
 
 ## Provisioning
 - `scripts/provision.sh` installs PostgreSQL 17, Python 3, uv and Docker in the guest, and a scratch test database.
@@ -34,3 +34,7 @@ _Standard: VM-LAB-STANDARD v1.4 · Created 2026-12-17_
 ## Log
 - 2026-12-17 — Lab set up on paper. The host was at its 3-guest limit, so the guest wasn't created and the
   PostgreSQL tests wait for a free slot.
+- 2026-12-17 — Guest created (snapshot `clean`) and provisioned (PostgreSQL 17, uv, Docker). Full suite: 50
+  passed, including the 9 PostgreSQL tests. `docker compose up --build` with throwaway secrets: migrate
+  applied 0001, bot `check` OK (exit 0), db healthy. Found and fixed: the bot service needs `build:`
+  (otherwise Compose tries to pull it), and secret files must be 644 inside a 700 folder. Guest shut down.

@@ -37,13 +37,17 @@ from the Discord Developer Portal ([checklist](owner/discord-application.md)); p
 not on a command line.
 
 ```bash
-umask 077
-mkdir -p secrets
+mkdir -p secrets && chmod 700 secrets
 openssl rand -hex 32 > secrets/archive_kek
 openssl rand -hex 32 > secrets/archive_pepper
 openssl rand -base64 32 > secrets/db_password
 "${EDITOR:-nano}" secrets/discord_token
+chmod 644 secrets/*
 ```
+
+Compose mounts each file into its container with the file's own permissions, and the containers run as
+their own users (IceArchive as uid 10001, PostgreSQL as `postgres`), so the files must be readable to
+them (`644`). The `secrets/` folder itself stays `700`, so other users on the host can't reach the files.
 
 **Keep a copy of `archive_kek` and `archive_pepper` somewhere safe and separate from the backups.**
 Without the KEK, nothing in the archive can be read; with it beside the backups, the backups are only as

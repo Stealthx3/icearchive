@@ -24,8 +24,8 @@ uv run pytest
 ## PostgreSQL tests
 
 `tests/test_store_pg.py` runs the migrations and the members'-rights functions against a real
-PostgreSQL 17. It **drops and recreates the `public` schema** of the database it's given, so point it only
-at a scratch database:
+PostgreSQL 17. It **drops the `keystore` schema and drops and recreates `public`** in the database
+it's given, so point it only at a scratch database:
 
 ```bash
 ICEARCHIVE_TEST_DSN=postgresql://icearchive:<scratch-password>@localhost:5432/icearchive_test \

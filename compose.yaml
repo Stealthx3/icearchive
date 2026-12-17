@@ -38,6 +38,7 @@ services:
 
   bot:
     image: icearchive:${ICEARCHIVE_TAG:-dev}
+    build: .           # same image as migrate; built once, from cache
     # Phase 0: `check` verifies settings, database and migrations, then exits. Phase 2: `bot`.
     command: ["check"]
     depends_on:

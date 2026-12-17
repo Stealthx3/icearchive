@@ -55,11 +55,12 @@ blob_dir = "{tmp_path / "blobs"}"
 
 @pytest.fixture
 def pg_conn() -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
-    """A connection to an empty scratch database (schema dropped and recreated per test)."""
+    """A connection to an empty scratch database (schemas dropped and recreated per test)."""
     if not TEST_DSN:
         pytest.skip("set ICEARCHIVE_TEST_DSN to run PostgreSQL tests")
 
     with psycopg.connect(TEST_DSN, autocommit=True) as admin:
+        admin.execute("DROP SCHEMA IF EXISTS keystore CASCADE")
         admin.execute("DROP SCHEMA public CASCADE")
         admin.execute("CREATE SCHEMA public")
     with psycopg.connect(TEST_DSN) as conn:

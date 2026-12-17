@@ -1,0 +1,67 @@
+# IceArchive privacy policy — DRAFT
+
+> **DRAFT. Not in force, not published, not legal advice.** Claude wrote this from the IceSuite master
+> plan for the owner to review. Text in [brackets] is for the owner to fill in. The final version is
+> published before the seven-day notice (Phase 8) and linked from the Discord application.
+
+_Last updated: [date]_
+
+## Who we are
+
+IceArchive is a bot run by [the server owner's public name or the server's name] for the Discord server
+[server name] (the "server"). It keeps an archive of selected channels and publishes it once a year as
+ebooks for the server's members. Contact for anything in this policy: [role contact address].
+
+## What we collect
+
+From the channels the server's admins choose to archive, and only those:
+
+- your messages: text, edits, replies, embeds, stickers and attachments (images and files);
+- the time of each message and its channel;
+- your Discord user ID, user name, display name and avatar, as they appear with your messages.
+
+We don't collect messages from other channels, direct messages, your server membership list, your
+presence or activity, or anything from other servers.
+
+## Why
+
+To keep the server's history and publish it to members as yearly books. We use your messages for nothing
+else: no advertising, no profiling, no training of AI models, no sale.
+
+## How it's protected
+
+- Your messages, attachments and profile are encrypted with a key that belongs to you alone before they're
+  stored. The key that unlocks it is kept apart from the archive.
+- The archive runs on [the owner's] own server, on a private network. Backups are encrypted.
+- Only [the owner] can manage the archive, through a panel behind sign-in.
+
+## Where it goes
+
+- The yearly books are uploaded to IceTome, the server's own library, readable by [members of the server /
+  the people the owner gives access].
+- Encrypted backups are kept by [backup service]. They can't read your messages.
+- Nobody else receives your data.
+
+## Your choices
+
+- **Before each yearly book**, we announce it in the server at least seven days ahead.
+- **Delete a message:** delete it on Discord, or use [the deletion command]. It's removed from the archive
+  and from the next edition of the books; a blank marker stays where it was, without your name or words.
+- **Erase everything:** use [the erasure command]. All your messages are removed, your key is destroyed so
+  even old backups can't be read, and the bot stops archiving you. Erasure can't be undone.
+- **Download:** any member can download a published year with [the download command].
+- Questions or requests: [role contact address]. We answer within [30] days.
+
+## How long we keep it
+
+As long as the server keeps the archive, unless a channel has a shorter retention period [list, if any].
+If the archive closes, every key is destroyed and the archive deleted.
+
+## Children
+
+Discord requires its users to be at least 13 (or older where local law says so). [Owner: state the
+server's own age rule.]
+
+## Changes
+
+We'll announce changes to this policy in the server before they take effect.

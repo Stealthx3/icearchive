@@ -1,0 +1,79 @@
+# IceArchive on its own container host: the bot plus PostgreSQL (27 Nov decision).
+# Secrets are files in ./secrets (git-ignored), created by the owner; see docs/DEPLOYMENT.md.
+# Nothing here holds a secret value.
+
+name: icearchive
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: icearchive
+      POSTGRES_USER: icearchive
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_INITDB_ARGS: --data-checksums
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U icearchive -d icearchive"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [internal]
+
+  migrate:
+    image: icearchive:${ICEARCHIVE_TAG:-dev}
+    build: .
+    command: ["db", "migrate"]
+    depends_on:
+      db: { condition: service_healthy }
+    secrets: [discord_token, db_password, archive_kek, archive_pepper]
+    configs:
+      - source: settings
+        target: /etc/icearchive/icearchive.toml
+    networks: [internal]
+    restart: "no"
+
+  bot:
+    image: icearchive:${ICEARCHIVE_TAG:-dev}
+    # Phase 0: `check` verifies settings, database and migrations, then exits. Phase 2: `bot`.
+    command: ["check"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    secrets: [discord_token, db_password, archive_kek, archive_pepper]
+    configs:
+      - source: settings
+        target: /etc/icearchive/icearchive.toml
+    volumes:
+      - blobs:/var/lib/icearchive/blobs
+    networks: [internal, egress]
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+configs:
+  settings:
+    file: ./config/icearchive.toml
+
+secrets:
+  discord_token:
+    file: ./secrets/discord_token
+  db_password:
+    file: ./secrets/db_password
+  archive_kek:
+    file: ./secrets/archive_kek
+  archive_pepper:
+    file: ./secrets/archive_pepper
+
+volumes:
+  pgdata:
+  blobs:
+
+networks:
+  internal:
+    internal: true   # the database never reaches the internet
+  egress: {}         # the bot reaches Discord and IceTome

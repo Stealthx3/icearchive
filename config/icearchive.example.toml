@@ -1,0 +1,23 @@
+# IceArchive settings (example). Copy to /etc/icearchive/icearchive.toml, or point ICEARCHIVE_CONFIG at
+# your copy. Every secret is a *file reference*: never put a token, password or key in this file.
+# IDs below are placeholders.
+
+[discord]
+guild_id = 100000000000000001          # the one server IceArchive archives
+channels = [100000000000000002]        # channels to archive (the admin's list)
+token_file = "/run/secrets/discord_token"
+
+[database]
+host = "db"
+port = 5432
+name = "icearchive"
+user = "icearchive"
+password_file = "/run/secrets/db_password"
+
+[crypto]
+kek_id = "kek-1"                       # name of the key-encryption key, for rotation
+kek_file = "/run/secrets/archive_kek"  # 64 hex characters (256 bits)
+pepper_file = "/run/secrets/archive_pepper"
+
+[storage]
+blob_dir = "/var/lib/icearchive/blobs" # sealed attachments

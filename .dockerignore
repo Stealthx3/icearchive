@@ -1,0 +1,12 @@
+.git
+.venv
+.github
+.claude
+docs
+tests
+scripts
+secrets
+**/__pycache__
+.*_cache
+*.toml
+!pyproject.toml

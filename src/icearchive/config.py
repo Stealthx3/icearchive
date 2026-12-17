@@ -1,0 +1,213 @@
+"""Settings from a TOML file; every secret by reference only.
+
+The settings file names secret *files* (Docker secrets, or files only the service user can read). A
+secret's value is read when it's needed and never printed: :class:`SecretFile` shows only its path.
+Inline secret values in the settings file, and secret values in the environment, are refused.
+
+Search order for the settings file: the ``--config`` option, then ``ICEARCHIVE_CONFIG``, then
+``/etc/icearchive/icearchive.toml``.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PATH = Path("/etc/icearchive/icearchive.toml")
+
+# Keys that would hold a secret's value. Each must be given as ``<key>_file`` instead.
+SECRET_KEYS = frozenset({"token", "password", "kek", "pepper", "secret", "key", "api_key"})
+# Environment variables that must never carry a secret value.
+FORBIDDEN_ENV = (
+    "ICEARCHIVE_DISCORD_TOKEN",
+    "ICEARCHIVE_DB_PASSWORD",
+    "ICEARCHIVE_KEK",
+    "ICEARCHIVE_PEPPER",
+    "DISCORD_TOKEN",
+    "PGPASSWORD",
+)
+
+
+class ConfigError(Exception):
+    """The settings are missing, malformed, or try to hold a secret inline."""
+
+
+@dataclass(frozen=True)
+class SecretFile:
+    """A secret, by path. The value is read on demand and never appears in ``repr`` or logs."""
+
+    path: Path
+
+    def read_bytes(self) -> bytes:
+        try:
+            mode = self.path.stat().st_mode
+        except OSError as exc:
+            raise ConfigError(f"secret file not readable: {self.path}") from exc
+        if mode & (stat.S_IRWXG | stat.S_IRWXO) and not _is_docker_secret(self.path):
+            raise ConfigError(f"secret file is readable by others; chmod 600 {self.path}")
+        data = self.path.read_bytes().strip()
+        if not data:
+            raise ConfigError(f"secret file is empty: {self.path}")
+        return data
+
+    def read_text(self) -> str:
+        return self.read_bytes().decode("utf-8")
+
+    def __repr__(self) -> str:
+        return f"SecretFile({str(self.path)!r})"
+
+
+def _is_docker_secret(path: Path) -> bool:
+    # Docker mounts secrets read-only under /run/secrets with mode 0444 by default.
+    return path.is_relative_to("/run/secrets")
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    host: str
+    port: int
+    name: str
+    user: str
+    password_file: SecretFile
+
+    def conninfo(self) -> str:
+        """A libpq connection string. Reads the password file; never log the result."""
+        from psycopg.conninfo import make_conninfo
+
+        return make_conninfo(
+            host=self.host,
+            port=self.port,
+            dbname=self.name,
+            user=self.user,
+            password=self.password_file.read_text(),
+        )
+
+
+@dataclass(frozen=True)
+class DiscordSettings:
+    guild_id: int
+    token_file: SecretFile
+    channels: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class CryptoSettings:
+    kek_id: str
+    kek_file: SecretFile
+    pepper_file: SecretFile
+
+
+@dataclass(frozen=True)
+class Settings:
+    discord: DiscordSettings
+    database: DatabaseSettings
+    crypto: CryptoSettings
+    blob_dir: Path
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _section(data: dict[str, Any], name: str) -> dict[str, Any]:
+    value = data.get(name)
+    if not isinstance(value, dict):
+        raise ConfigError(f"missing [{name}] section")
+    return value
+
+
+def _require(section: dict[str, Any], where: str, key: str, kind: type) -> Any:
+    if key not in section:
+        raise ConfigError(f"missing {where}.{key}")
+    value = section[key]
+    if kind is int and isinstance(value, bool):
+        raise ConfigError(f"{where}.{key} must be an integer")
+    if not isinstance(value, kind):
+        raise ConfigError(f"{where}.{key} must be {kind.__name__}")
+    return value
+
+
+def _secret(section: dict[str, Any], where: str, key: str) -> SecretFile:
+    path = Path(_require(section, where, f"{key}_file", str))
+    if not path.is_absolute():
+        raise ConfigError(f"{where}.{key}_file must be an absolute path")
+    return SecretFile(path)
+
+
+def _refuse_inline_secrets(data: dict[str, Any], where: str = "") -> None:
+    for key, value in data.items():
+        here = f"{where}.{key}" if where else key
+        if isinstance(value, dict):
+            _refuse_inline_secrets(value, here)
+        elif key.lower() in SECRET_KEYS:
+            raise ConfigError(
+                f"{here} holds a secret inline; put it in a file and set {here}_file instead"
+            )
+
+
+def refuse_secret_env(environ: dict[str, str] | None = None) -> None:
+    """Refuse to start when a secret value is set in the environment."""
+    env = os.environ if environ is None else environ
+    found = [name for name in FORBIDDEN_ENV if env.get(name)]
+    if found:
+        raise ConfigError(
+            "secrets must come from files, not the environment; unset " + ", ".join(found)
+        )
+
+
+def parse(data: dict[str, Any]) -> Settings:
+    """Build :class:`Settings` from parsed TOML."""
+    _refuse_inline_secrets(data)
+    d, db, cr = _section(data, "discord"), _section(data, "database"), _section(data, "crypto")
+    guild_id = _require(d, "discord", "guild_id", int)
+    channels = d.get("channels", [])
+    if not isinstance(channels, list) or not all(
+        isinstance(c, int) and not isinstance(c, bool) and c > 0 for c in channels
+    ):
+        raise ConfigError("discord.channels must be a list of channel IDs")
+    if guild_id <= 0:
+        raise ConfigError("discord.guild_id must be a Discord server ID")
+    port = db.get("port", 5432)
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+        raise ConfigError("database.port must be a port number")
+    storage = data.get("storage", {})
+    blob_dir = Path(storage.get("blob_dir", "/var/lib/icearchive/blobs"))
+    known = {"discord", "database", "crypto", "storage"}
+    return Settings(
+        discord=DiscordSettings(
+            guild_id=guild_id,
+            token_file=_secret(d, "discord", "token"),
+            channels=tuple(channels),
+        ),
+        database=DatabaseSettings(
+            host=_require(db, "database", "host", str),
+            port=port,
+            name=_require(db, "database", "name", str),
+            user=_require(db, "database", "user", str),
+            password_file=_secret(db, "database", "password"),
+        ),
+        crypto=CryptoSettings(
+            kek_id=_require(cr, "crypto", "kek_id", str),
+            kek_file=_secret(cr, "crypto", "kek"),
+            pepper_file=_secret(cr, "crypto", "pepper"),
+        ),
+        blob_dir=blob_dir,
+        extra={k: v for k, v in data.items() if k not in known},
+    )
+
+
+def load(path: Path | None = None, environ: dict[str, str] | None = None) -> Settings:
+    """Find, read and validate the settings file."""
+    env = os.environ if environ is None else environ
+    refuse_secret_env(dict(env))
+    chosen = path or (Path(env["ICEARCHIVE_CONFIG"]) if env.get("ICEARCHIVE_CONFIG") else None)
+    chosen = chosen or DEFAULT_PATH
+    try:
+        with chosen.open("rb") as fh:
+            data = tomllib.load(fh)
+    except FileNotFoundError as exc:
+        raise ConfigError(f"settings file not found: {chosen}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"settings file is not valid TOML: {exc}") from exc
+    return parse(data)

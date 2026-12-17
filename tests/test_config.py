@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from icearchive.config import ConfigError, SecretFile, load, parse, refuse_secret_env
+
+
+def test_load_valid(settings_file: Path) -> None:
+    s = load(settings_file, environ={})
+    assert s.discord.guild_id == 100000000000000001
+    assert s.discord.channels == (100000000000000002, 100000000000000003)
+    assert s.database.port == 5432
+    assert s.crypto.kek_id == "kek-2026"
+    assert s.discord.token_file.read_text() == "placeholder-not-a-token"
+
+
+def test_env_points_at_file(settings_file: Path) -> None:
+    s = load(environ={"ICEARCHIVE_CONFIG": str(settings_file)})
+    assert s.database.host == "db"
+
+
+def test_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not found"):
+        load(tmp_path / "nope.toml", environ={})
+
+
+def test_bad_toml(tmp_path: Path) -> None:
+    p = tmp_path / "bad.toml"
+    p.write_text("[discord", encoding="utf-8")
+    with pytest.raises(ConfigError, match="TOML"):
+        load(p, environ={})
+
+
+def _data(settings_file: Path) -> dict[str, object]:
+    return tomllib.loads(settings_file.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("section", "key"),
+    [
+        ("discord", "token"),
+        ("database", "password"),
+        ("crypto", "kek"),
+        ("crypto", "pepper"),
+    ],
+)
+def test_inline_secret_refused(settings_file: Path, section: str, key: str) -> None:
+    data = _data(settings_file)
+    data[section][key] = "inline-value"  # type: ignore[index]
+    with pytest.raises(ConfigError, match="inline"):
+        parse(data)
+
+
+def test_relative_secret_path_refused(settings_file: Path) -> None:
+    data = _data(settings_file)
+    data["discord"]["token_file"] = "token.txt"  # type: ignore[index]
+    with pytest.raises(ConfigError, match="absolute"):
+        parse(data)
+
+
+@pytest.mark.parametrize("bad", [0, -5, True, "123"])
+def test_bad_guild_id(settings_file: Path, bad: object) -> None:
+    data = _data(settings_file)
+    data["discord"]["guild_id"] = bad  # type: ignore[index]
+    with pytest.raises(ConfigError):
+        parse(data)
+
+
+def test_bad_channels(settings_file: Path) -> None:
+    data = _data(settings_file)
+    data["discord"]["channels"] = ["general"]  # type: ignore[index]
+    with pytest.raises(ConfigError, match="channels"):
+        parse(data)
+
+
+def test_bad_port(settings_file: Path) -> None:
+    data = _data(settings_file)
+    data["database"]["port"] = 70000  # type: ignore[index]
+    with pytest.raises(ConfigError, match="port"):
+        parse(data)
+
+
+def test_missing_section(settings_file: Path) -> None:
+    data = _data(settings_file)
+    del data["crypto"]
+    with pytest.raises(ConfigError, match=r"\[crypto\]"):
+        parse(data)
+
+
+def test_secret_env_refused() -> None:
+    with pytest.raises(ConfigError, match="ICEARCHIVE_DISCORD_TOKEN"):
+        refuse_secret_env({"ICEARCHIVE_DISCORD_TOKEN": "x"})
+    refuse_secret_env({"ICEARCHIVE_CONFIG": "/etc/x.toml"})
+
+
+def test_secret_never_in_repr(settings_file: Path) -> None:
+    s = load(settings_file, environ={})
+    assert "placeholder-not-a-token" not in repr(s)
+    assert "placeholder-password" not in repr(s)
+
+
+def test_world_readable_secret_refused(tmp_path: Path) -> None:
+    p = tmp_path / "s"
+    p.write_text("value", encoding="utf-8")
+    p.chmod(0o644)
+    with pytest.raises(ConfigError, match="readable by others"):
+        SecretFile(p).read_bytes()
+
+
+def test_empty_secret_refused(tmp_path: Path) -> None:
+    p = tmp_path / "s"
+    p.write_text("\n", encoding="utf-8")
+    p.chmod(0o600)
+    with pytest.raises(ConfigError, match="empty"):
+        SecretFile(p).read_bytes()
+
+
+def test_missing_secret(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not readable"):
+        SecretFile(tmp_path / "none").read_bytes()
+
+
+def test_conninfo_reads_password(settings_file: Path) -> None:
+    s = load(settings_file, environ={})
+    info = s.database.conninfo()
+    assert "dbname=icearchive" in info
+    assert "placeholder-password" in info

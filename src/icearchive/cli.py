@@ -1,0 +1,147 @@
+"""The ``icearchive`` command.
+
+Phase 0 commands:
+
+* ``icearchive version``
+* ``icearchive config check``: validate the settings and that every secret file is readable
+  (values are never printed)
+* ``icearchive db migrate``: apply pending raw store migrations
+* ``icearchive db status``: list applied and pending migrations
+* ``icearchive check``: settings, database and migrations together; the container's Phase 0 command
+
+The bot (``icearchive bot``) arrives with Phase 2's capture core.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from icearchive import __version__
+from icearchive.config import ConfigError, Settings, load
+
+
+def _settings(args: argparse.Namespace) -> Settings:
+    return load(Path(args.config) if args.config else None)
+
+
+def _check_secrets(settings: Settings) -> list[str]:
+    problems: list[str] = []
+    secrets = (
+        ("discord token", settings.discord.token_file),
+        ("database password", settings.database.password_file),
+        ("key-encryption key", settings.crypto.kek_file),
+        ("pepper", settings.crypto.pepper_file),
+    )
+    for label, ref in secrets:
+        try:
+            ref.read_bytes()
+        except ConfigError as exc:
+            problems.append(f"{label}: {exc}")
+    try:
+        from icearchive.crypto import KEY_BYTES
+
+        if len(settings.crypto.kek_file.read_bytes()) != KEY_BYTES * 2:
+            problems.append(f"key-encryption key: expected {KEY_BYTES * 2} hex characters")
+        else:
+            bytes.fromhex(settings.crypto.kek_file.read_text())
+    except ConfigError:
+        pass  # already reported above
+    except ValueError:
+        problems.append("key-encryption key: not hexadecimal")
+    return problems
+
+
+def cmd_config_check(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    problems = _check_secrets(settings)
+    for problem in problems:
+        print(f"FAIL {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    print(
+        f"OK settings for server {settings.discord.guild_id}, "
+        f"{len(settings.discord.channels)} channel(s) listed"
+    )
+    return 0
+
+
+def _connect(settings: Settings):  # type: ignore[no-untyped-def]
+    import psycopg
+
+    return psycopg.connect(settings.database.conninfo())
+
+
+def cmd_db_migrate(args: argparse.Namespace) -> int:
+    from icearchive.store.migrate import migrate
+
+    with _connect(_settings(args)) as conn:
+        done = migrate(conn)
+    for m in done:
+        print(f"applied {m.version:04d}_{m.name}")
+    if not done:
+        print("up to date")
+    return 0
+
+
+def cmd_db_status(args: argparse.Namespace) -> int:
+    from icearchive.store.migrate import status
+
+    with _connect(_settings(args)) as conn:
+        applied, todo = status(conn)
+    print("applied: " + (", ".join(f"{v:04d}" for v in applied) or "none"))
+    print("pending: " + (", ".join(f"{m.version:04d}_{m.name}" for m in todo) or "none"))
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    if cmd_config_check(args) != 0:
+        return 1
+    from icearchive.store.migrate import status
+
+    with _connect(_settings(args)) as conn:
+        _, todo = status(conn)
+    if todo:
+        print(
+            f"FAIL {len(todo)} migration(s) pending; run `icearchive db migrate`", file=sys.stderr
+        )
+        return 1
+    print("OK database reachable, migrations current")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="icearchive", description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--config",
+        help="settings file (default: $ICEARCHIVE_CONFIG or /etc/icearchive/icearchive.toml)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("version", help="print the version").set_defaults(
+        func=lambda _a: print(__version__) or 0
+    )
+    cfg = sub.add_parser("config", help="settings").add_subparsers(dest="action", required=True)
+    cfg.add_parser("check", help="validate settings and secret files").set_defaults(
+        func=cmd_config_check
+    )
+    db = sub.add_parser("db", help="raw store").add_subparsers(dest="action", required=True)
+    db.add_parser("migrate", help="apply pending migrations").set_defaults(func=cmd_db_migrate)
+    db.add_parser("status", help="list applied and pending migrations").set_defaults(
+        func=cmd_db_status
+    )
+    sub.add_parser("check", help="settings, database and migrations").set_defaults(func=cmd_check)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except ConfigError as exc:
+        print(f"icearchive: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

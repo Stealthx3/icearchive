@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv sync --frozen --all-extras
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest --cov --cov-report=term-missing
+
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: icearchive_test
+          POSTGRES_USER: icearchive
+          POSTGRES_PASSWORD: ci-only-throwaway  # pii-scan: allow (CI scratch database, not a secret)
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U icearchive" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      ICEARCHIVE_TEST_DSN: postgresql://icearchive:ci-only-throwaway@localhost:5432/icearchive_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv sync --frozen --all-extras
+      - run: uv run pytest -m pg -v
+
+  python-312:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --all-extras
+      - run: uv run pytest
+
+  standards:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node scripts/repo-check.mjs check
+      - run: node scripts/pii-scan.mjs scan
+
+  container:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t icearchive:ci .
+      - run: docker run --rm icearchive:ci version

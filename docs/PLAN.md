@@ -51,8 +51,8 @@ Phase 0 is done when all of these hold, and the owner has passed its gate:
 - [x] `Dockerfile` and `compose.yaml` for the bot plus PostgreSQL, secrets as Docker secrets.
 - [x] Owner checklists: the Discord application under a developer team, the test server, the Discord
       Developer Terms duties, and a privacy policy marked **draft**.
-- [ ] PostgreSQL integration tests pass against PostgreSQL in a lab guest (waits for a free lab slot).
-- [ ] **Gate:** the owner reviews Phase 0 and passes it (parked in the sitting queue).
+- [x] PostgreSQL integration tests pass against PostgreSQL in a lab guest.
+- [x] **Gate:** the owner reviewed Phase 0 and passed it (2026-12-17).
 
 **Exit tests.** `ruff check`, `ruff format --check`, `mypy`, `pytest` all pass; `pytest -m pg` passes with
 `ICEARCHIVE_TEST_DSN` pointing at a scratch PostgreSQL 17; `node scripts/repo-check.mjs check` reports

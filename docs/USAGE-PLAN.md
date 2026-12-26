@@ -46,7 +46,10 @@ the 5-hour window passes 80%.
 
 ## Log
 - 2026-12-17 — Phase 0 run at medium as briefed; no slides.
+- 2026-12-26 — Phase 1 spike at medium; one read-only Explore agent mapped Grimmory's API from the icetome
+  checkout; no slides.
 
 ## Handoff
-Phase 0 is on `chore/phase-0-foundations`, waiting for the coordinating session's review and the owner's
-gate. Open: PostgreSQL tests in a lab guest (no free slot on 17 Dec). Next: Phase 1 needs the live IceTome.
+Phase 1 (the IceTome spike) passed in the lab on 26 Dec and waits for the owner's gate and answers on the
+live IceTome (`docs/spikes/icetome.md`). Next: Phase 2, capture core, needs the Discord application and test
+server (owner checklists).

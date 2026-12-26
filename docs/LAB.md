@@ -38,3 +38,7 @@ _Standard: VM-LAB-STANDARD v1.4 · Created 2026-12-17_
   passed, including the 9 PostgreSQL tests. `docker compose up --build` with throwaway secrets: migrate
   applied 0001, bot `check` OK (exit 0), db healthy. Found and fixed: the bot service needs `build:`
   (otherwise Compose tries to pull it), and secret files must be 644 inside a 700 folder. Guest shut down.
+- 2026-12-26 — Phase 1 spike: `lab-icearchive-main` ran `spikes/icetome/spike.py` against icesuite-lab's shared
+  Grimmory 3.6.0 (`icesuite labkit server up grimmory@3.6`; credentials by `server creds --pipe` into a private
+  guest file, deleted afterwards). 11/11 steps passed twice; test book and users removed. Guest shut down.
+  The server guest, which labkit started, was left running (labkit's commands don't stop the guest).

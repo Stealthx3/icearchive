@@ -35,3 +35,7 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-17** · approval · Passed the Phase 0 gate (foundations)
 - **2026-12-17** · decision · Name the GitHub repository `icearchive` (lowercase, per the Repo Structure Standard) rather than `IceArchive`
 - **2026-12-17** · action · Created the public GitHub repository `Stealthx3/icearchive`, empty, for the session to push `main` and open the first pull request
+- **2026-12-26** · change · Run the Phase 1 IceTome spike against the lab's Grimmory (icesuite-lab's shared server guest, v3.6.0) through labkit, never the owner's live IceTome; questions only the live IceTome can answer go to the owner (coordinating session's instruction)
+- **2026-12-26** · decision · Pin the devkit release 1.2.0 in `.icesuite.json` and list icesuite-lab 0.1.0 as a plug-in (shared rules of 24 Dec)
+- **2026-12-26** · decision · Publishing design from the spike: the first edition of a year is uploaded, and every later edition replaces the file under the same book ID, each followed by a library rescan; a 409 on upload means the year is already there (by claude)
+- **2026-12-26** · decision · The archive gets a library of its own on IceTome, assigned only to the server's members, and IceArchive signs in with its own Grimmory account limited to that library (by claude; the owner's questions in docs/spikes/icetome.md)

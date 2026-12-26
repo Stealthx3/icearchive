@@ -1,0 +1,96 @@
+{
+  "ok": true,
+  "steps": [
+    {
+      "step": "sign-in as lab admin",
+      "ok": true,
+      "version": {
+        "endpoint": "/api/v1/version",
+        "value": {
+          "current": "v3.6.0",
+          "latest": "v3.7.0"
+        }
+      }
+    },
+    {
+      "step": "lab library found",
+      "ok": true,
+      "library_id": 1,
+      "watch": false,
+      "books_before": 5,
+      "naming_pattern": null
+    },
+    {
+      "step": "upload edition 1",
+      "ok": true,
+      "status": 204,
+      "size": 3754
+    },
+    {
+      "step": "book appears in the library",
+      "ok": true,
+      "book_id": 7,
+      "seconds": 18.2,
+      "file_name": "IceArchive Spike Yearbook 2025 - IceArchive.epub",
+      "sub_path": "IceArchive/IceArchive Spike Yearbook 2025"
+    },
+    {
+      "step": "download matches edition 1",
+      "ok": true,
+      "sha256": "81343ba77d804220"
+    },
+    {
+      "step": "duplicate upload refused",
+      "ok": true,
+      "status": 409
+    },
+    {
+      "step": "replace in place serves edition 2",
+      "ok": true,
+      "status": 204,
+      "same_book_id": true,
+      "v1_kb": 3,
+      "v2_kb": 58
+    },
+    {
+      "step": "rescan after replace keeps the book",
+      "ok": true,
+      "at_upload": {
+        "size_kb": 3,
+        "description": null
+      },
+      "after_replace": {
+        "size_kb": 3,
+        "description": null
+      },
+      "after_rescan": {
+        "size_kb": 58,
+        "description": null
+      }
+    },
+    {
+      "step": "member with the library can read and download",
+      "ok": true,
+      "get": 200,
+      "download": 200,
+      "listed": true
+    },
+    {
+      "step": "user without the library can't see it",
+      "ok": true,
+      "get": 403,
+      "download": 403,
+      "listed": false,
+      "libraries_visible": 0
+    },
+    {
+      "step": "clean-up",
+      "ok": true,
+      "users_deleted": 2,
+      "users_left": 0,
+      "books_after": 5,
+      "book_deleted": true,
+      "file_deletion_failed": []
+    }
+  ]
+}

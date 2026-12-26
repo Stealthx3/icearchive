@@ -7,7 +7,8 @@ server's admin lists into a raw store, and once a year it publishes each archive
 IceTome, where members read it. Members' rights come first: any member can remove their messages, and
 removal is real, down to the encryption keys. It is part of IceSuite.
 
-> **Status:** Phase 0 (foundations). Nothing runs against a Discord server yet. See [the plan](docs/PLAN.md).
+> **Status:** Phase 1 (the IceTome spike) done in the lab, at its gate. Nothing runs against a Discord server
+> yet. See [the plan](docs/PLAN.md).
 
 ## Goals
 
@@ -44,6 +45,7 @@ uploads them to IceTome. Real screenshots replace this as the books and the web 
 ## Documentation
 
 - [Plan](docs/PLAN.md): the nine phases, exit tests and gates
+- [IceTome spike](docs/spikes/icetome.md): publishing into IceTome, proven in the lab
 - [Decision & action log](docs/DECISIONS.md)
 - [Changelog](docs/CHANGELOG.md)
 - [Raw store](docs/RAW-STORE.md): the schema and how it keeps members' rights

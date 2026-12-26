@@ -63,15 +63,20 @@ Phase 0 is done when all of these hold, and the owner has passed its gate:
 **Goal.** Prove IceArchive can publish into IceTome before building on it (master plan, Chapter 3:
 IceTome's upload path is IceArchive's dependency).
 
-- [ ] Pin IceTome's Grimmory version for the spike.
-- [ ] Upload an EPUB through Grimmory's documented upload endpoints (API 3.5.0).
-- [ ] Replace an uploaded book (the yearly re-run after a redaction).
-- [ ] Check whether a second user can see the archive (access control).
-- [ ] Answer the open question on IceTome's volume encryption.
-- [ ] Record the answers in `docs/spikes/icetome.md`.
+Run against the lab's Grimmory (icesuite-lab's shared server guest), never the live IceTome (coordinating
+session, 26 Dec).
 
-**Exit test.** A scripted upload, replace and second-user check against the live IceTome, written up.
-**Gate:** the owner reads the spike report. **Needs:** a live IceTome (not available yet).
+- [x] Pin the Grimmory version for the spike: v3.6.0, the lab's (the plan named API 3.5.0).
+- [x] Upload an EPUB through Grimmory's upload endpoint.
+- [x] Replace an uploaded book (the yearly re-run after a redaction): same book ID, new file.
+- [x] Check whether a second user can see the archive: only users assigned to the library can.
+- [x] IceTome's volume encryption: Grimmory has none, so it depends on IceTome's host. Only the live
+      IceTome can answer that; the question is with the owner.
+- [x] Record the answers in `docs/spikes/icetome.md`.
+- [ ] **Gate:** the owner reads the spike report and answers its questions on the live IceTome.
+
+**Exit test.** A scripted upload, replace and second-user check against the lab's Grimmory, written up
+(passed 11/11 on 26 Dec). **Gate:** the owner reads the spike report.
 
 ## Phase 2: Capture core
 

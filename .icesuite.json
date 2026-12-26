@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Stealthx3/icesuite-devkit/v1.2.0/schemas/icesuite.schema.json",
+  "schemaVersion": 1,
+  "devkit": "1.2.0",
+  "project": { "name": "icearchive", "title": "IceArchive", "repo": "Stealthx3/icearchive", "kind": "service" },
+  "standards": {
+    "PII-REDACTION-STANDARD": "v1",
+    "REPO-STRUCTURE-STANDARD": "v1.1",
+    "TOKEN-USAGE-OPTIMIZATION-STANDARD": "v1.3",
+    "VM-LAB-STANDARD": "v1.4"
+  },
+  "lab": { "env": "lab.env", "roles": ["main"] },
+  "pii": { "config": ".pii-redaction.json" },
+  "plugins": { "icesuite-lab": "0.1.0" }
+}

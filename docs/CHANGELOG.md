@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Phase 1 IceTome spike (`spikes/icetome/spike.py`, report in `docs/spikes/icetome.md`): upload, replace,
+  access control and clean-up proven against the lab's Grimmory 3.6.0.
+- `.icesuite.json` pinning devkit 1.2.0, with the icesuite-lab plug-in.
+
 - Phase 0 foundations: plan, decision log, vendored standards, AGPL-3.0 licence.
 - Python project with uv, Ruff, mypy and pytest; CI workflow for GitHub.
 - Raw store schema (migration 0001): messages with revisions, attachments, content-free redaction records,

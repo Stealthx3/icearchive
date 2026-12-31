@@ -24,6 +24,8 @@ from icearchive.store.archive import (
     ChannelSaved,
     CommitUnknownError,
     Cursor,
+    Gap,
+    Listing,
     StoreError,
     SweepRefusedError,
 )
@@ -271,11 +273,11 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: a.save_profile(SAM, T0),
         lambda a: count(a.conn, "SELECT count(*) FROM author_profiles") == 1,
     ),
-    "relist": (
-        lambda a: a.relist(GENERAL, 500),
+    "save_channel, back on the list": (
+        lambda a: a.save_channel(Channel(GENERAL, GUILD, "general"), True, Listing(T0, True)),
         lambda a: (
-            a.cursor(GENERAL).newest == 500
-            and count(a.conn, "SELECT count(*) FROM capture_gaps") == 1
+            a.gaps() == [Gap(GENERAL, T0 - timedelta(days=1), T0 + timedelta(seconds=1))]
+            and [c.listed for c in a.stored_channels()] == [True]
         ),
     ),
     "unlist": (
@@ -298,8 +300,9 @@ def test_every_write_can_be_repeated_after_an_unknown_commit(
     msg, data = with_file(1, 5001)
     archive.save_message(msg, "live", None if name == "attach_file" else data)
     archive.opt_out(ROBIN.id)
-    if name == "relist":
-        archive.advance_cursor(GENERAL, 1, 5)
+    if name == "save_channel, back on the list":
+        general = Channel(GENERAL, GUILD, "general")
+        archive.save_channel(general, True, Listing(T0 - timedelta(days=1), True))
         archive.unlist(GENERAL)
     if name == "expire_early":
         archive.delete_message(99, GENERAL)

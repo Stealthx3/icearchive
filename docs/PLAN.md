@@ -118,6 +118,16 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
       bot can't see; one bad file or message doesn't hold up its channel; file sizes and refused files; a
       count of missing files; a channel put back on the list is captured from that moment; a second busy
       server stopped at every step of the second run.
+- [ ] **Before any real data** (the review of the robust backfill; its own PR, before the store part for checks):
+  - [ ] A channel is taken off the list by its stored ID before Discord is asked. The operator's guide says
+        a run is needed between taking a channel off and putting it back.
+  - [ ] `read_passed_over`: covers the threads, keeps the gap until it is really read, and works beside a
+        running reader.
+  - [ ] An old archive restored beside the newest rights backup keeps the gaps and doesn't read them.
+  - [ ] Nothing is read without the message content intent. A file counts as gone only after its message, read
+        again, no longer lists it.
+- [ ] Later: remember a refused message's ID; read the cursor again after claiming the reader's lock on a new
+      connection; a test that a stopped migration leaves nothing behind.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.

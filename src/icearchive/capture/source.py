@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 from icearchive.model import Attachment, Channel, Guild, Message
@@ -155,13 +156,21 @@ class Gap:
 Event = MessageCreated | MessageEdited | MessagesDeleted | ChannelDeleted | Gap
 
 
+@dataclass(frozen=True)
+class ChannelList:
+    channels: tuple[Channel, ...]
+    at: datetime  # Discord's own time of this answer (its ``Date`` header, exact to the second)
+
+
 class Source(Protocol):
     async def guild(self) -> Guild: ...
 
-    async def channels(self) -> Sequence[Channel]:
+    async def channels(self) -> ChannelList:
         """Every channel and thread the source can read, **archived threads included**.
 
-        Discord lists active and archived threads separately; a source asks for both.
+        Discord lists active and archived threads separately; a source asks for both. ``at`` is
+        the time of the **first** answer, and never this machine's clock: it decides what counts
+        as posted while a channel was off the list.
         """
         ...
 

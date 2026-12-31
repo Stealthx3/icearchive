@@ -246,7 +246,7 @@ def test_lost_access_is_not_a_deletion(server: FixtureSource) -> None:
     with pytest.raises(ChannelUnreadableError):
         before(server)
     server.post(message(2))
-    assert GENERAL not in [c.id for c in asyncio.run(server.channels())]
+    assert GENERAL not in [c.id for c in asyncio.run(server.channels()).channels]
     server.regain_access(GENERAL)
     assert before(server) == [2, 1]
     assert drain(server, events) == []

@@ -4,8 +4,10 @@
 --   be fetched is asked for less and less often, and one that was deleted never again.
 -- * Messages written during an opt-out are never read later, also not after an opt-in: the periods are
 --   kept by keyed hash, in the rights schema, whose newest copy wins on a restore.
--- * What was posted while a channel was off the admin's list is passed over when it is put back. The
---   range is remembered, so neither the backfill nor a later check brings it in.
+-- * What was posted while a channel was off the admin's list is passed over when it is put back. A gap
+--   is a stretch of **Discord's** time: from when a run last confirmed the channel as listed to when a
+--   run first saw it listed again. It holds for the channel's threads too, except those listed by their
+--   own ID. Gaps are kept in the rights schema: a restored archive backup must not undo them.
 
 ALTER TABLE attachments
     ADD COLUMN fetch_state   text        NOT NULL DEFAULT 'waiting' CHECK (fetch_state IN
@@ -32,12 +34,14 @@ CREATE TABLE rights.opt_out_periods (
     CHECK (opted_in_at >= opted_out_at)
 );
 
--- Message IDs are times, across the whole server, so a channel's range holds for its threads too.
-CREATE TABLE capture_gaps (
-    channel_id      bigint      NOT NULL REFERENCES channels ON DELETE CASCADE,
-    after_id        bigint      NOT NULL,
-    until_id        bigint      NOT NULL,       -- included
-    made_at         timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (channel_id, after_id),
-    CHECK (until_id > after_id)
+ALTER TABLE channels
+    ADD COLUMN listed_at     timestamptz NULL,      -- Discord's time when a run last saw it listed
+    ADD COLUMN listed_itself boolean     NOT NULL DEFAULT false;  -- a thread, by its own ID
+
+CREATE TABLE rights.capture_gaps (
+    channel_id      bigint      NOT NULL,       -- no foreign key: it outlives an archive restore
+    started_at      timestamptz NOT NULL,
+    ended_at        timestamptz NOT NULL,
+    PRIMARY KEY (channel_id, started_at),
+    CHECK (ended_at > started_at)
 );

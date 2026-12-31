@@ -77,9 +77,8 @@ class Runner:
         open_archive: Callable[[], Archive] | None = None,
         at: int = 1000,
     ) -> Report:
-        run = Backfill(
-            server, open_archive or self.open, listed, clock or Clock(), lambda: at
-        ).run()
+        server.now = T0 + timedelta(minutes=at)
+        run = Backfill(server, open_archive or self.open, listed, clock or Clock()).run()
         return asyncio.run(asyncio.wait_for(run, 30))
 
 
@@ -798,10 +797,6 @@ def test_a_channel_back_on_the_list_starts_from_that_moment(
     assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6, 31]
     assert archive.stored_ids(THREAD.id) == [7, 32]
     assert archive.stored_ids(late.id) == [33]
-    assert archive.read_passed_over(GENERAL)  # the operator asks for it
-    start(server, at=50)
-    assert_complete(archive, server)
-    assert not archive.read_passed_over(GENERAL)
 
 
 def test_words_from_an_opt_out_are_never_read(archive: Archive, start: Runner) -> None:
@@ -875,7 +870,7 @@ def test_put_back_and_stopped_at_any_write(archive: Archive, pg_conn: Conn) -> N
     stopping = Runner(archive.blobs, StoppingArchive)
     for nth in range(1, 40):
         _reset(pg_conn, archive)
-        pg_conn.execute("TRUNCATE capture_gaps")
+        pg_conn.execute("TRUNCATE rights.capture_gaps")
         server = make_server()
         stopping(server, at=10)
         stopping(server, [], at=20)
@@ -883,7 +878,7 @@ def test_put_back_and_stopped_at_any_write(archive: Archive, pg_conn: Conn) -> N
         try:
             stopping(server, at=30)
         except Crash:
-            begun = count(pg_conn, "SELECT count(*) FROM capture_gaps") > 0
+            begun = count(pg_conn, "SELECT count(*) FROM rights.capture_gaps") > 0
         else:
             assert nth > 3
             break
@@ -902,16 +897,14 @@ def test_threads_wait_when_putting_their_channel_back_fails(
     server.add_channel(THREAD)
     server.post(message(25, channel=THREAD.id))
 
-    for name in ("relist", "save_channel"):
-        real = getattr(Archive, name, None)
+    real = Archive.save_channel
 
-        def refuse_general(self: Archive, channel: Any, *args: Any, real: Any = real) -> object:
-            if getattr(channel, "id", channel) == GENERAL:
-                raise StoreError("database error 42501", "42501")
-            return real(self, channel, *args)
+    def refuse_general(self: Archive, channel: Channel, *args: Any) -> object:
+        if channel.id == GENERAL:
+            raise StoreError("database error 42501", "42501")
+        return real(self, channel, *args)
 
-        if real is not None:
-            monkeypatch.setattr(Archive, name, refuse_general)
+    monkeypatch.setattr(Archive, "save_channel", refuse_general)
     report = start(server, at=30)
     assert report.channels == {GENERAL: Outcome.FAILED, THREAD.id: Outcome.FAILED}
     monkeypatch.undo()

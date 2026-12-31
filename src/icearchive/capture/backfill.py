@@ -32,12 +32,13 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Concatenate, ParamSpec, TypeVar
 
 import psycopg
 
-from icearchive.capture.channels import is_wanted, select
+from icearchive.capture.channels import is_listed, is_wanted, select
 from icearchive.capture.source import (
     AttachmentGoneError,
     AttachmentLinkExpiredError,
@@ -49,6 +50,7 @@ from icearchive.capture.source import (
     SourceError,
     SourceUnavailableError,
 )
+from icearchive.crypto import CryptoError
 from icearchive.model import Attachment, Channel, Message
 from icearchive.store.archive import (
     Archive,
@@ -56,9 +58,10 @@ from icearchive.store.archive import (
     CommitUnknownError,
     ConnectionLostError,
     FileProblem,
+    Gap,
+    Listing,
     StoredChannel,
     StoreError,
-    snowflake_now,
 )
 
 log = logging.getLogger(__name__)
@@ -90,6 +93,9 @@ class Report:
     steps_skipped: list[str] = field(default_factory=list)  # tried, failed, gone on without
     messages_refused: dict[int, int] = field(default_factory=dict)  # channel → how many
     files_missing: dict[str, int] = field(default_factory=dict)  # state → how many, in the store
+    # Not read, because the channel was off the list then (Discord's time). The operator can ask for
+    # it to be read after all; until then every report names it.
+    passed_over: list[Gap] = field(default_factory=list)
     ended_early: str | None = None  # why the run stopped before it was done
 
 
@@ -103,7 +109,6 @@ class Backfill:
         open_archive: Callable[[], Archive],
         listed: Sequence[int],
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
-        now_id: Callable[[], int] = snowflake_now,
     ) -> None:
         self.source = source
         self.listed = tuple(listed)
@@ -111,18 +116,18 @@ class Backfill:
         self._open_archive = open_archive
         self._archive: Archive | None = None
         self._sleep = sleep
-        self._now_id = now_id
         self._profiled: set[int] = set()  # members whose profile was looked at in this run
         self._not_written: list[int] = []  # deleted channels the store couldn't remove yet
         self._deleted: set[int] = set()  # channels found deleted in this run
+        self._not_saved: set[int] = set()  # channels whose row couldn't be written in this run
 
     async def run(self) -> Report:
-        """Never raises for a source or a store that fails: the report says how far it came."""
+        """Always returns the report, which says how far it came and why it ended early."""
         try:
             await self._run()
-        except (SourceError, StoreError) as exc:
-            log.error("the backfill ended early: %s", exc)
-            self.report.ended_early = str(exc)
+        except Exception as exc:
+            self.report.ended_early = _said(exc)
+            log.error("the backfill ended early: %s", self.report.ended_early)
         finally:
             self.report.deletions_not_written = tuple(self._not_written)
             if self._archive is not None:
@@ -135,15 +140,16 @@ class Backfill:
     async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
-        failed: SourceError | StoreError | None = None
+        failed: Exception | None = None
         try:
             await self._read()
-        except (SourceError, StoreError) as exc:
+        except Exception as exc:
             failed = exc  # Discord may be out, but writing a deletion down doesn't need it
         again, self._not_written = self._not_written, []
         for channel_id in again:
             await self._mark_deleted(channel_id, tries=1)
         await self._settle_outcomes()
+        self.report.passed_over = await self._try_to_store("gaps", Archive.gaps) or []
         if failed is not None:
             raise failed
 
@@ -151,7 +157,8 @@ class Backfill:
         report = self.report
         guild = await self._ask(self.source.guild)
         await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
-        visible = {c.id: c for c in await self._ask(self.source.channels)}
+        listing = await self._ask(self.source.channels)
+        visible = {c.id: c for c in listing.channels}
         picked = select(visible.values(), self.listed)
         report.missing = picked.missing
 
@@ -162,14 +169,15 @@ class Backfill:
                 continue
             if channel.id not in visible:
                 await self._look_for_deleted(channel)
-            elif channel.id not in self.listed:  # listed, but its own channel can't be seen
+            elif not is_listed(visible[channel.id], frozenset(self.listed)):
+                # (A listed thread whose own channel can't be seen isn't chosen, but stays listed.)
                 await self._try_to_store(
                     f"unlisting {channel.id}", Archive.save_channel, visible[channel.id], False
                 )
         for parent in picked.parents:
             await self._try_to_store(f"channel {parent.id}", Archive.save_channel, parent, False)
         for chosen_channel in picked.chosen:
-            report.channels[chosen_channel.id] = await self._channel(chosen_channel)
+            report.channels[chosen_channel.id] = await self._channel(chosen_channel, listing.at)
         # A thread's name waits until something of its starter's is stored; it may be now.
         for thread in picked.chosen:
             if thread.is_thread and report.channels[thread.id] is Outcome.FINISHED:
@@ -199,13 +207,19 @@ class Backfill:
 
     # ---------- one channel ----------
 
-    async def _channel(self, channel: Channel) -> Outcome:
+    async def _channel(self, channel: Channel, seen_at: datetime) -> Outcome:
         if channel.is_thread and channel.parent_id in self._deleted:
             return Outcome.DELETED
+        if channel.is_thread and channel.parent_id in self._not_saved:
+            return Outcome.FAILED  # whether it was off the list meanwhile couldn't be noted
         try:
-            if await self._store(Archive.relist, channel.id, self._now_id()):
-                log.info("channel %s is back on the list; captured from now on", channel.id)
-            saved = await self._store(Archive.save_channel, channel, True)
+            listing = Listing(seen_at, itself=channel.id in self.listed)
+            saved = await self._store(Archive.save_channel, channel, True, listing)
+        except StoreError as exc:
+            log.warning("channel %s can't be saved: %s", channel.id, exc)
+            self._not_saved.add(channel.id)
+            return Outcome.FAILED
+        try:
             if saved is ChannelSaved.DELETED:
                 return Outcome.DELETED
             if saved is ChannelSaved.PARENT_NOT_STORED:  # storing it failed, just before
@@ -276,11 +290,12 @@ class Backfill:
         for message in page:
             try:
                 stored = await self._store(Archive.save_message, message, "backfill")
-            except StoreError as exc:
-                if not exc.refused:
+            except (StoreError, CryptoError) as exc:
+                if isinstance(exc, StoreError) and not exc.refused:
                     raise
-                # It would be refused in every run: go on without it, and say so.
-                log.warning("message %s can't be stored: %s", message.id, exc)
+                # It would fail in every run (values the database refuses, or a damaged key of this
+                # member): go on without it, and say so.
+                log.warning("message %s can't be stored: %s", message.id, _said(exc))
                 refused = self.report.messages_refused
                 refused[message.channel_id] = refused.get(message.channel_id, 0) + 1
                 continue
@@ -304,8 +319,11 @@ class Backfill:
             if not found:
                 return
         self._profiled.add(author.id)
-        if await self._store(Archive.read_profile, author.id) != author.profile():
-            await self._store(Archive.save_profile, author)
+        try:
+            if await self._store(Archive.read_profile, author.id) != author.profile():
+                await self._store(Archive.save_profile, author)
+        except CryptoError:  # a damaged key or profile; the messages may still be fine
+            self.report.steps_skipped.append(f"a profile in channel {message.channel_id}")
 
     # ---------- files ----------
 
@@ -349,7 +367,7 @@ class Backfill:
             await self._store(Archive.attach_file, message.id, attachment.id, data)
         except (ConnectionLostError, CommitUnknownError):
             raise
-        except StoreError:
+        except (StoreError, CryptoError):
             return FileProblem.NOT_STORED
         return None
 
@@ -401,7 +419,8 @@ class Backfill:
             log.warning("asked about channel %s, answered about another", channel_id)
             return False
         try:
-            listed = channel_id in {c.id for c in await self._ask(self.source.channels)}
+            now = await self._ask(self.source.channels)
+            listed = channel_id in {c.id for c in now.channels}
         except SourceError as exc:
             log.warning("can't confirm that channel %s was deleted: %s", channel_id, exc)
             return False
@@ -487,8 +506,8 @@ class Backfill:
         """For what the run can go on without: a failure is logged, and the next run tries again."""
         try:
             return await self._store(call, *args, **kwargs)
-        except StoreError as exc:
-            log.warning("%s skipped: %s", step, exc)
+        except (StoreError, CryptoError) as exc:
+            log.warning("%s skipped: %s", step, _said(exc))
             self.report.steps_skipped.append(step)
             return None
 
@@ -514,6 +533,12 @@ class Backfill:
                     raise
                 log.warning("store: %s; trying again", exc)
                 await self._sleep(_wait(failures))
+
+
+def _said(exc: Exception) -> str:
+    """What may be said about an error. The source's and the store's own errors hold only numbers
+    and IDs; of any other only the type, because its text could be anything."""
+    return str(exc) if isinstance(exc, SourceError | StoreError) else type(exc).__name__
 
 
 def _wait(failures: int) -> float:

@@ -26,7 +26,7 @@ import inspect
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from icearchive.capture.source import (
     MAX_PAGE,
@@ -35,6 +35,7 @@ from icearchive.capture.source import (
     AttachmentTooLargeError,
     ChannelDeleted,
     ChannelGoneError,
+    ChannelList,
     ChannelUnreadableError,
     Event,
     Gap,
@@ -67,6 +68,7 @@ class FixtureSource:
         self._last: Event | None = None
         self._during: dict[int, Callable[[], object]] = {}
         self._fail: dict[int, BaseException] = {}
+        self.now = datetime(2025, 3, 31, tzinfo=UTC)  # the server's own clock
         self.requests = 0
         self.log: list[str] = []  # what each request asked, in order
 
@@ -240,9 +242,10 @@ class FixtureSource:
         await self._on_the_way(self._ask("guild"))
         return self._guild
 
-    async def channels(self) -> Sequence[Channel]:
+    async def channels(self) -> ChannelList:
         request = self._ask("channels")
-        answer = [c for c in self._channels.values() if c.id not in self._unreadable]
+        seen = tuple(c for c in self._channels.values() if c.id not in self._unreadable)
+        answer = ChannelList(seen, self.now.replace(microsecond=0))
         await self._on_the_way(request)
         return answer
 

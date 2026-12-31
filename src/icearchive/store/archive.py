@@ -155,12 +155,6 @@ class Keyring:
         return hmac.new(self.pepper, _PEPPER_CHECK, hashlib.sha256).digest()
 
 
-def snowflake_now() -> int:
-    """The highest message ID that can exist by now."""
-    ms = int(datetime.now(UTC).timestamp() * 1000) - DISCORD_EPOCH_MS
-    return ((ms + 1) << 22) - 1
-
-
 def snowflake_time(snowflake: int) -> datetime:
     """When a Discord ID was made (the message's creation time)."""
     return datetime.fromtimestamp(((snowflake >> 22) + DISCORD_EPOCH_MS) / 1000, tz=UTC)
@@ -204,6 +198,23 @@ class StoredChannel:
     parent_id: int | None
     is_thread: bool
     listed: bool
+
+
+@dataclass(frozen=True)
+class Listing:
+    """A run saw the channel on the admin's list."""
+
+    at: datetime  # Discord's time of the list of channels, to the second, rounded down
+    itself: bool  # by its own ID, not only through its channel
+
+
+@dataclass(frozen=True)
+class Gap:
+    """What was posted in a channel and its threads in this stretch of Discord's time isn't read."""
+
+    channel_id: int
+    start: datetime
+    end: datetime
 
 
 @dataclass(frozen=True)
@@ -450,11 +461,12 @@ class Archive:
             self._keys.clear()
             self._erasures_seen = count
 
-    def _written_while_out(self, author_id: int, when: datetime) -> bool:
+    def _written_while_out(self, author_id: int, *times: datetime | None) -> bool:
+        """Whether any of these times lies in an opt-out of the member that has ended."""
         row = self._execute(
-            "SELECT EXISTS (SELECT 1 FROM rights.opt_out_periods WHERE author_hash = %s"
-            " AND %s BETWEEN opted_out_at AND opted_in_at)",
-            (self.keyring.author_hash(author_id), when),
+            "SELECT EXISTS (SELECT 1 FROM rights.opt_out_periods,"
+            " unnest(%s::timestamptz[]) AS t(at) WHERE author_hash = %s AND t.at BETWEEN opted_out_at AND opted_in_at)",
+            ([t for t in times if t is not None], self.keyring.author_hash(author_id)),
         ).fetchone()
         return bool(row and row[0])
 
@@ -512,9 +524,18 @@ class Archive:
                 (guild_id, name),
             )
 
-    def save_channel(self, channel: Channel, archived: bool | None = None) -> ChannelSaved:
+    def save_channel(
+        self,
+        channel: Channel,
+        archived: bool | None = None,
+        listing: Listing | None = None,
+    ) -> ChannelSaved:
         """Record a channel or thread; return what was done. ``archived`` (on the admin's list)
         changes only when given; a new one starts unlisted.
+
+        ``listing`` comes with ``archived=True``, from a run that saw the channel listed. If it had
+        been off the list since an earlier run, the time in between becomes a :class:`Gap`, in this
+        same transaction: a stop can't leave the one without the other.
 
         Nothing is stored for a deleted channel, nor for a thread whose channel is deleted or isn't
         stored: save the channel first.
@@ -526,11 +547,15 @@ class Archive:
           something of theirs is stored;
         * they were erased or opted out;
         * the thread is private, or not known to be public, and isn't listed;
+        * it was started during an opt-out of theirs, or in a gap: it is what they wrote then;
         * the thread is older than its channel's retention.
+
+        Books show a thread without a name under a neutral one.
         """
         with self._write():
             if not channel.is_thread:
-                return self._store_channel(channel, channel.name, archived)
+                self._note_listing(channel.id, listing)
+                return self._store_channel(channel, channel.name, archived, listing=listing)
             author = self._thread_owner(channel.owner_id)  # locks the member before any row
             parent = self._execute(
                 "SELECT deleted_at IS NOT NULL, retention_days FROM channels"
@@ -541,25 +566,37 @@ class Archive:
                 return ChannelSaved.PARENT_NOT_STORED
             if parent[0]:
                 return ChannelSaved.DELETED
+            self._note_listing(channel.id, listing)
             stored = self._execute(
-                "SELECT archived, retention_days FROM channels WHERE channel_id = %s"
-                " FOR NO KEY UPDATE",
+                "SELECT archived, retention_days, listed_itself FROM channels"
+                " WHERE channel_id = %s FOR NO KEY UPDATE",
                 (channel.id,),
             ).fetchone()
+            itself = listing.itself if listing else bool(stored and stored[2])
+            started = snowflake_time(channel.id)
             listed = archived if archived is not None else bool(stored and stored[0])
             cutoff = _cutoff(parent[1], stored[1] if stored else None)
-            expired = cutoff is not None and snowflake_time(channel.id) < cutoff
+            expired = cutoff is not None and started < cutoff
             if expired or (channel.private is not False and not listed):
-                return self._store_channel(channel, None, archived, drop_name=True)
-            if author is None:
-                return self._store_channel(channel, None, archived)
-            key_id, data_key = self._author_key(author)
+                return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
+            if (
+                author is None
+                or self._written_while_out(author.id, started)
+                or self._in_gap(channel.id, None if itself else channel.parent_id, started)
+            ):
+                return self._store_channel(channel, None, archived, listing=listing)
+            try:
+                key_id, data_key = self._author_key(author)
+            except crypto.CryptoError:  # a damaged key costs the name, not the thread
+                return self._store_channel(channel, None, archived, listing=listing)
             sealed = crypto.seal(
                 data_key,
                 pseudonymize_text(self.keyring, channel.name).encode(),
                 f"channel:{channel.id}:name".encode(),
             )
-            return self._store_channel(channel, None, archived, (author.id, key_id, sealed))
+            return self._store_channel(
+                channel, None, archived, (author.id, key_id, sealed), listing=listing
+            )
 
     def _store_channel(
         self,
@@ -568,15 +605,18 @@ class Archive:
         archived: bool | None,
         sealed_name: tuple[int, str, bytes] | None = None,
         drop_name: bool = False,
+        listing: Listing | None = None,
     ) -> ChannelSaved:
         """Write the row. A sealed name already stored stays unless ``drop_name``."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
-            " owner_id, name_key_id, sealed_name)"
-            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s)"
+            " owner_id, name_key_id, sealed_name, listed_at, listed_itself)"
+            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s)"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
+            " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
+            " listed_itself = coalesce(%s, c.listed_itself),"
             " owner_id = CASE WHEN %s THEN NULL ELSE coalesce(EXCLUDED.owner_id, c.owner_id) END,"
             " name_key_id = CASE WHEN %s THEN NULL"
             " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
@@ -593,13 +633,48 @@ class Archive:
                 owner,
                 key_id,
                 sealed,
+                listing.at if listing else None,
+                bool(listing and listing.itself),
                 archived,
+                listing.itself if listing else None,
                 drop_name,
                 drop_name,
                 drop_name,
             ),
         ).fetchone()
         return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
+
+    def _note_listing(self, channel_id: int, listing: Listing | None) -> None:
+        """Inside a write, before the row changes: if this puts the channel back on the list, note
+        what was missed. The end is rounded up, because the time given is only exact to a second."""
+        if listing is not None:
+            self._execute(
+                "INSERT INTO rights.capture_gaps (channel_id, started_at, ended_at)"
+                " SELECT channel_id, listed_at, %s FROM channels WHERE channel_id = %s"
+                " AND NOT archived AND listed_at < %s AND deleted_at IS NULL"
+                " ON CONFLICT (channel_id, started_at) DO UPDATE"
+                " SET ended_at = greatest(rights.capture_gaps.ended_at, EXCLUDED.ended_at)",
+                (listing.at + timedelta(seconds=1), channel_id, listing.at + timedelta(seconds=1)),
+            )
+
+    def _in_gap(self, channel_id: int, parent_id: int | None, when: datetime) -> bool:
+        ids = [c for c in (channel_id, parent_id) if c is not None]
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM rights.capture_gaps WHERE channel_id = ANY(%s)"
+            " AND started_at < %s AND ended_at >= %s)",
+            (ids, when, when),
+        ).fetchone()
+        return bool(row and row[0])
+
+    def gaps(self) -> list[Gap]:
+        """Everything that was passed over because a channel was off the list."""
+        return [
+            Gap(int(r[0]), r[1], r[2])
+            for r in self._execute(
+                "SELECT channel_id, started_at, ended_at FROM rights.capture_gaps"
+                " ORDER BY channel_id, started_at"
+            )
+        ]
 
     def _thread_owner(self, owner_id: int | None) -> Author | None:
         """The thread's starter, locked, if they are known as a person whose words may be stored."""
@@ -626,11 +701,12 @@ class Archive:
     def _takes(self, msg: Message) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
         and see whether they still take this message. Not once one was deleted; not when the message
-        is past the retention, because the next run would only remove it again; and not when it was
-        posted while the channel was off the list or its author had opted out."""
+        is past the retention, because the next run would only remove it again; not when it was
+        posted while the channel was off the list; and not when it was written, or last edited,
+        during an opt-out: its text is then from that time."""
         row = self._execute(
             "SELECT deleted_at IS NOT NULL, retention_days,"
-            " CASE WHEN kind = 'thread' THEN parent_id END"
+            " CASE WHEN kind = 'thread' THEN parent_id END, listed_itself"
             " FROM channels WHERE channel_id = %s FOR KEY SHARE",
             (msg.channel_id,),
         ).fetchone()
@@ -645,12 +721,9 @@ class Archive:
             ).fetchone()
         if row[0] or (parent and parent[0]):
             return False
-        gap = self._execute(
-            "SELECT 1 FROM capture_gaps WHERE channel_id = ANY(%s) AND after_id < %s"
-            " AND until_id >= %s LIMIT 1",
-            ([c for c in (msg.channel_id, row[2]) if c is not None], msg.id, msg.id),
-        ).fetchone()
-        if gap is not None or self._written_while_out(msg.author.id, msg.created_at):
+        if self._in_gap(msg.channel_id, None if row[3] else row[2], msg.created_at):
+            return False
+        if self._written_while_out(msg.author.id, msg.created_at, msg.edited_at):
             return False
         cutoff = _cutoff(row[1], parent[1] if parent else None)
         return cutoff is None or msg.created_at >= cutoff
@@ -670,56 +743,10 @@ class Archive:
         thread's name goes too: nobody can say now whether the thread is private."""
         with self._write():
             self._execute(
-                "UPDATE channels SET archived = false, sealed_name = NULL, name_key_id = NULL,"
-                " owner_id = NULL WHERE channel_id = %s",
+                "UPDATE channels SET archived = false, listed_itself = false, sealed_name = NULL,"
+                " name_key_id = NULL, owner_id = NULL WHERE channel_id = %s",
                 (channel_id,),
             )
-
-    def relist(self, channel_id: int, now_id: int) -> bool:
-        """Call before a channel is put on the list. If it was read before and taken off, pass over
-        what was posted since: it is captured from ``now_id`` on. Returns whether that was so."""
-        with self._write():
-            row = self._execute(
-                "SELECT c.archived, u.newest_message_id, u.backfill_done FROM channels c"
-                " JOIN capture_cursors u USING (channel_id) WHERE c.channel_id = %s"
-                " FOR NO KEY UPDATE OF c",
-                (channel_id,),
-            ).fetchone()
-            if row is None or row[0] or (row[1] is None and not row[2]):
-                return False
-            after = int(row[1] or 0)
-            if now_id <= after:
-                return False
-            self._execute(
-                "INSERT INTO capture_gaps (channel_id, after_id, until_id) VALUES (%s, %s, %s)"
-                " ON CONFLICT (channel_id, after_id) DO UPDATE"
-                " SET until_id = greatest(capture_gaps.until_id, EXCLUDED.until_id)",
-                (channel_id, after, now_id),
-            )
-            self._execute(
-                "UPDATE capture_cursors SET newest_message_id = %s, updated_at = now()"
-                " WHERE channel_id = %s",
-                (now_id, channel_id),
-            )
-        return True
-
-    def read_passed_over(self, channel_id: int) -> bool:
-        """The operator asks for what was posted while the channel was off the list: the next run
-        reads it. Returns whether there was anything passed over."""
-        with self._write():
-            row = self._execute(
-                "WITH gone AS (DELETE FROM capture_gaps WHERE channel_id = %s RETURNING after_id)"
-                " SELECT min(after_id) FROM gone",
-                (channel_id,),
-            ).fetchone()
-            if row is None or row[0] is None:
-                return False
-            self._execute(
-                "UPDATE capture_cursors SET newest_message_id = least(newest_message_id, %s)"
-                " WHERE channel_id = %s",
-                (row[0], channel_id),
-            )
-        return True
 
     def claim_reading(self) -> None:
         """Make this connection the only one that reads into the store, until it closes."""
@@ -1331,6 +1358,8 @@ class Archive:
         with self._write():
             if not self._admit(author):
                 return False
+            if self._written_while_out(author.id, edited_at):
+                return False  # an event that arrives after they opted in again
             self._lock_message(message_id)
             if self._removed(message_id):
                 return False

@@ -112,13 +112,24 @@ class Checks:
                 " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
             )
             # Then by the count, with or without a mark. A row with the full count is from after,
-            # and right: the thread may have been renamed since. (Where this hides a name, the
-            # trigger counts once more.)
+            # and right: the thread may have been renamed since. This counts as a hiding, too, or a
+            # second restore could find a row with the same count. For a name that wasn't hidden
+            # the trigger adds the one.
             a._execute(
-                "UPDATE channels c SET name_hidden = true, name_hidings = h.hidings,"
+                "UPDATE channels c SET name_hidden = true,"
+                " name_hidings = h.hidings + CASE WHEN c.name_hidden THEN 1 ELSE 0 END,"
                 " sealed_name = NULL, name_key_id = NULL"
                 " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
                 " AND c.name_hidings < h.hidings"
+            )
+            # And back: the archive can be newer than the rights backup.
+            a._execute(
+                "INSERT INTO rights.hidden_names AS h"
+                " SELECT channel_id, name_hidings, (now() AT TIME ZONE 'UTC')::date"
+                " FROM channels WHERE name_hidings > 0 ORDER BY channel_id"
+                " ON CONFLICT (thread_id) DO UPDATE SET hidings = EXCLUDED.hidings,"
+                " hidden_on = greatest(h.hidden_on, EXCLUDED.hidden_on)"
+                " WHERE h.hidings < EXCLUDED.hidings"
             )
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"

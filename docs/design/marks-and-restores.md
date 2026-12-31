@@ -93,8 +93,13 @@ It doesn't matter when the name leaves the store, or how.
 - A restore that hides a name counts as a hiding. So a backup made before it, but after a rename, looks older, too.
 - A thread that later got its old name back stays hidden after a restore.
 
+`Checks.restored()` also copies counts that are higher in the archive to `rights`, because the rights backup can be the
+older one. So rows that had ended come back, for the same time again.
+
 **Limits that show too much** (accepted):
 
+- Two different hidings can have the same count, if one was lost with a late rights backup and the next one gets its
+  number. That needs a hiding, a rename and an archive backup within that delay, and then two restores.
 - After a restore of a backup from before the thread was stored, the thread isn't listed for as long as its row lasts (38
   days). The row ends, and when the thread is listed again its old name is shown. Keeping such rows until the thread
   comes back would keep those of deleted threads for ever.

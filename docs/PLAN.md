@@ -140,6 +140,11 @@ too ([design](design/live-engine.md)).
 - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
       report). Those that Discord writes itself, such as "joined the server", no longer count.
+- [x] The store part for checks (migration 0009): which channel is owed a comparison with Discord, since when, and
+      how far it has come.
+- [ ] The check after a stop, on the fixture source.
+- [ ] After an archive backup is restored, every channel owes a check before anything is printed: the restored
+      rows say what was owed back then.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
 - [x] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.

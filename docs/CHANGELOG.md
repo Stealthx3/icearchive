@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The store part for checks (`icearchive.store.checks`, migration 0009): which channels are owed a comparison with
+  Discord after a gap, and how far each has come.
 - Messages that can't be stored are remembered, and every report names them until they are (migration 0008).
 - The name of a thread started from a withheld message stays hidden until the thread is renamed (migration 0007).
 - Discord's messages, channels, events and refusals turned into the archive's records

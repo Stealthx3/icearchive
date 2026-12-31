@@ -28,6 +28,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
 | `capture_cursors` | Per channel: oldest and newest message seen, and whether the backfill is finished | No |
+| `capture_checks` | Per channel: since when a comparison with Discord is owed, how far it has come, and what the last one covered | No |
 | `icearchive_migrations` | Applied migrations with checksums | No |
 
 ## How it keeps members' rights

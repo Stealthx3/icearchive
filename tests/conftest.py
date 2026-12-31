@@ -13,6 +13,7 @@ import pytest
 from icearchive.model import Channel
 from icearchive.store.archive import Archive
 from icearchive.store.migrate import migrate
+from tests.breaking_proxy import BreakingProxy
 from tests.pg import KEYRING, Conn, make_archive
 from tests.synthetic import GENERAL, GUILD
 
@@ -92,3 +93,10 @@ def second(archive: Archive) -> Iterator[Archive]:
         yield Archive(other, KEYRING, archive.blobs)
     finally:
         other.close()
+
+
+@pytest.fixture
+def proxy(archive: Archive) -> Iterator[BreakingProxy]:
+    p = BreakingProxy(TEST_DSN)
+    yield p
+    p.close()

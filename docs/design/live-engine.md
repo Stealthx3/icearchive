@@ -143,7 +143,8 @@ a check, however short the stop.
 
 ## 6. How it is tested, and in what order it is built
 
-1. **Store** (migration 0004): file states, checks owed and their position, stored edit times in a range.
+1. **Store**: file states (migration 0004); checks owed and their position, stored edit times in a range
+   (migration 0009, `icearchive.store.checks`).
 2. **The check**, on the fixture source: deletions and edits of new, old, first and last messages during a
    stop; pages with holes, and every other incomplete answer, remove nothing; permission lost between the page
    and the question; no intent, so no text or file is lost; a stop at every step; a gap inside a check.

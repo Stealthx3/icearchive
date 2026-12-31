@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `icearchive member stop`, `start` and `erase`: the operator does what a member asked for. The member's ID is asked for
+  and never part of the command line.
 - The check after a stop (`icearchive.capture.check`): everything stored is compared with Discord, and what was deleted
   there is removed. Each message is asked for on its own before it counts as deleted.
 - `[backups] archive_days`: how long archive backups are kept. The marks of withheld messages end three days after the

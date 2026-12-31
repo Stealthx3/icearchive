@@ -36,7 +36,7 @@ import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
@@ -273,6 +273,16 @@ def _int32(value: int) -> int:
 def _ad_time(when: datetime) -> str:
     """A time as bound into associated data: UTC, microseconds, whatever the session's zone."""
     return when.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+@dataclass(frozen=True)
+class MemberState:
+    erased: bool
+    out_since: datetime | None  # in UTC, without a zone; None: not opted out
+    messages: int
+    first: date | None  # the days (UTC) of the first and last stored message
+    last: date | None
+    files: int
 
 
 class Archive:
@@ -512,6 +522,47 @@ class Archive:
                 "DELETE FROM rights.opt_outs WHERE author_hash = %s",
                 (self.keyring.author_hash(author_id),),
             )
+
+    def member(self, author_id: int) -> MemberState:
+        """What the operator needs to see before acting on a member's request."""
+        digest = self.keyring.author_hash(author_id)
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s),"
+            " (SELECT opted_out_at AT TIME ZONE 'UTC' FROM rights.opt_outs WHERE author_hash = %s),"
+            " count(*), (min(created_at) AT TIME ZONE 'UTC')::date,"
+            " (max(created_at) AT TIME ZONE 'UTC')::date,"
+            " (SELECT count(*) FROM attachments a JOIN messages m USING (message_id)"
+            " WHERE m.author_id = %s AND a.blob_path IS NOT NULL)"
+            " FROM messages WHERE author_id = %s",
+            (digest, digest, author_id, author_id),
+        ).fetchone()
+        if row is None:  # can't be: a count always answers
+            raise StoreError("the database gave no answer")
+        return MemberState(bool(row[0]), row[1], int(row[2]), row[3], row[4], int(row[5]))
+
+    def is_other_id(self, some_id: int) -> bool:
+        """Whether this is the ID of a message, a channel or the server that the archive knows."""
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = %s)"
+            " OR EXISTS (SELECT 1 FROM redactions WHERE message_id = %s)"
+            " OR EXISTS (SELECT 1 FROM channels WHERE channel_id = %s OR guild_id = %s)",
+            (some_id,) * 4,
+        ).fetchone()
+        return bool(row and row[0])
+
+    def sees_its_files(self) -> bool:
+        """False if files are recorded, but none of the latest is there: then this is probably a
+        machine or container without the volume."""
+        latest = self._execute(
+            "SELECT blob_path FROM attachments WHERE blob_path IS NOT NULL"
+            " ORDER BY attachment_id DESC LIMIT 20"
+        ).fetchall()
+        return not latest or any(self.blobs.exists(str(r[0])) for r in latest)
+
+    def files_to_sweep(self) -> int:
+        """Files that no message has any more, but that couldn't be deleted yet."""
+        row = self._execute("SELECT count(*) FROM blob_garbage").fetchone()
+        return int(row[0]) if row else 0
 
     def erase(self, author_id: int) -> int:
         """Erase a member (``erase_author``), serialized with their writes; return files removed."""

@@ -9,6 +9,8 @@ Phase 0 commands:
 * ``icearchive db status``: list applied and pending migrations
 * ``icearchive rights init``: record the pepper's and the KEK's check values in the rights schema,
   once, after the first migration; capture refuses to start until they're there
+* ``icearchive member stop | start | erase``: what a member asked for. Needs a terminal, because the
+  member's ID is asked for and never taken from the command line
 * ``icearchive check``: settings, database and migrations together; the container's Phase 0 command
 
 The bot (``icearchive bot``) arrives with Phase 2's capture core.
@@ -114,6 +116,37 @@ def cmd_rights_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_member(args: argparse.Namespace) -> int:
+    if not sys.stdin.isatty():
+        print(
+            "FAIL this command asks questions, so it needs a terminal"
+            " (with Docker: docker compose exec, without -T)",
+            file=sys.stderr,
+        )
+        return 1
+    from icearchive import members
+    from icearchive.store.archive import Archive, Keyring, StoreError
+    from icearchive.store.blobs import BlobStore
+    from icearchive.store.migrate import status
+
+    settings = _settings(args)
+    with _connect(settings) as conn:
+        _, todo = status(conn)
+        if todo:
+            print(
+                f"FAIL {len(todo)} migration(s) pending; run `icearchive db migrate`",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            keyring = Keyring.from_settings(settings.crypto)
+            archive = Archive(conn, keyring, BlobStore(settings.blob_dir), settings.capture)
+        except StoreError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+        return members.run(args.action, archive, settings.archive_backup_days)
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     if cmd_config_check(args) != 0:
         return 1
@@ -158,6 +191,15 @@ def build_parser() -> argparse.ArgumentParser:
     rights.add_parser("init", help="record the pepper and KEK check values").set_defaults(
         func=cmd_rights_init
     )
+    member = sub.add_parser("member", help="what a member asked for").add_subparsers(
+        dest="action", required=True
+    )
+    for action, text in (
+        ("stop", "stop archiving a member; what is stored stays"),
+        ("start", "archive a member again after a stop"),
+        ("erase", "remove everything of a member, for good"),
+    ):
+        member.add_parser(action, help=text).set_defaults(func=cmd_member)
     sub.add_parser("check", help="settings, database and migrations").set_defaults(func=cmd_check)
     return parser
 

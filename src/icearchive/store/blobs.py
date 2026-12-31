@@ -53,6 +53,9 @@ class BlobStore:
     def get(self, rel: str) -> bytes:
         return self._resolve(rel).read_bytes()
 
+    def exists(self, rel: str) -> bool:
+        return self._resolve(rel).is_file()
+
     def delete(self, rel: str) -> bool:
         """Remove a file; return whether it existed."""
         try:

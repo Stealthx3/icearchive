@@ -1,5 +1,5 @@
-"""A stored message that its member edits while opted out: the new words aren't kept, and the old ones
-appear nowhere any more."""
+"""A stored message that its member edits while opted out: the new words aren't kept, and the old
+ones appear nowhere any more."""
 
 from __future__ import annotations
 
@@ -147,3 +147,66 @@ def test_no_files_are_fetched_for_withheld_messages(archive: Archive, pg_conn: C
     edit_event(archive, edited(NEW, minutes(60)))
     archive.opt_in(SAM.id)
     assert archive.files_missing(GENERAL) == []
+
+
+def emptied(at: datetime) -> Message:
+    return edited("", at)
+
+
+@pytest.mark.parametrize("content_known", [True, False])
+def test_emptied_while_out(stored: Archive, pg_conn: Conn, content_known: bool) -> None:
+    """Whether the bot could see what the edit left doesn't matter: it is newer."""
+    stored.opt_out(SAM.id)
+    msg = emptied(minutes(60))
+    assert msg.edited_at is not None
+    assert not stored.save_edit(1, SAM, msg.edited_at, msg.payload(), set(), content_known)
+    assert shown(stored) is None
+    assert stored.read_attachment(5001) is None
+    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 1
+    stored.opt_in(SAM.id)
+    assert stored.read_message(1) == {"withheld": True}
+
+
+def test_emptied_while_out_and_found_by_reading(archive: Archive, stored: Archive) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, author=SAM, content=OLD))
+    server.edit(server.current(GENERAL)[0], "", at=minutes(60))
+    archive.opt_out(SAM.id)
+    Runner(archive.blobs)(server)
+    assert archive.read_message(1) == {"withheld": True}
+
+
+def test_deleted_while_out(stored: Archive, pg_conn: Conn) -> None:
+    """Gone, not withheld. The mark stays: an old backup may bring the message back."""
+    stored.opt_out(SAM.id)
+    edit_event(stored, edited(NEW, minutes(60)))
+    assert stored.delete_message(1, GENERAL)
+    assert stored.read_message(1) is None
+    assert stored.stored_ids(GENERAL) == [2]
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == 1
+    assert count(pg_conn, "SELECT count(*) FROM rights.withheld") == 1
+    stored.opt_in(SAM.id)
+    late = datetime.now(T0.tzinfo) + timedelta(minutes=1)
+    assert not edit_event(stored, edited(LATER, late))
+    assert stored.read_message(1) is None
+
+
+def test_deleted_while_out_before_the_edit_arrives(stored: Archive, pg_conn: Conn) -> None:
+    stored.opt_out(SAM.id)
+    stored.delete_message(1, GENERAL)
+    assert not edit_event(stored, edited(NEW, minutes(60)))
+    assert stored.read_message(1) is None
+    assert count(pg_conn, "SELECT count(*) FROM rights.withheld") == 0
+
+
+def test_an_old_backup_brings_nothing_back(stored: Archive, pg_conn: Conn) -> None:
+    """The archive's tables from before the edit, beside the newest rights."""
+    pg_conn.execute("CREATE TEMP TABLE m AS SELECT * FROM messages WHERE message_id = 1")
+    pg_conn.execute("CREATE TEMP TABLE r AS SELECT * FROM message_revisions WHERE message_id = 1")
+    stored.opt_out(SAM.id)
+    edit_event(stored, edited(NEW, minutes(60)))
+    stored.delete_message(1, GENERAL)
+    pg_conn.execute("DELETE FROM redactions")
+    pg_conn.execute("INSERT INTO messages SELECT * FROM m")
+    pg_conn.execute("INSERT INTO message_revisions SELECT * FROM r")
+    assert stored.read_message(1) == {"withheld": True}

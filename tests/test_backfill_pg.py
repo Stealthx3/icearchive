@@ -1144,7 +1144,7 @@ def test_a_member_empties_a_message(archive: Archive, start: Runner) -> None:
     msg = server.post(message(1, attachments=(image(5001),)))
     archive.save_message(msg, "live", {5001: b"P" * 1024})
     server.edit(msg, "", keep=[])
-    start(server)
+    assert start(server).pages_read_twice == 1
     assert contents(archive, GENERAL) == {1: ""}
     assert archive.read_attachment(5001) is None
 

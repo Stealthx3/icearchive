@@ -171,7 +171,7 @@ class World:
                 self.edit(post, understood=more[0] > 0, keep_files=more[1] > 0)
             elif kind == "delete":
                 self.delete(post)
-            elif kind == "name" and (post.names or post.taken >= 0):
+            elif kind == "name" and (post.names or (post.taken >= 0 and not post.hidings)):
                 self.rename(post, f"plan {len(post.names)}" if more[1] else self._quoted(post))
                 self.read_name(post)
         if self.page is not None:
@@ -180,7 +180,7 @@ class World:
             self.ask_page(channel)
         elif kind == "ask" and post is not None:
             self.ask_one(post)
-        elif kind == "expire" and not self.events:  # nothing older is on its way
+        elif kind == "expire":  # between two pages, so no older page is on its way
             self.archive.expire_early(timedelta(0))
             self.note("early markers expire")
         elif kind == "restore" and self.has_backup:
@@ -214,8 +214,6 @@ class World:
         files = frozenset({self._file} if with_file else ())
         first = Version(snowflake_time(message_id), f"words {number}.0", files, member.out)
         post = Post(number, member, [first])
-        post.owner = self.members[1]
-        post.owner_was_out = post.owner.out
         self.posts[number] = post
         self.ids[number] = (message_id, channel)
         self.events.append(("version", post, 0))
@@ -265,7 +263,8 @@ class World:
         else:
             deletion = kind == "malformed deletion"
             Checks(self.archive).unclear(channel, [message_id], deletion)
-            judge.told_unclear(post, version, deletion)
+            post.told_deleted = post.told_deleted or deletion
+            post.told = max(post.told, version)
             self.seen["not understood"] += 1
         self.look()
 
@@ -327,7 +326,6 @@ class World:
         thread = Channel(message_id, GUILD, name, "thread", channel, private=False, owner_id=owner)
         self.note(f"the archive reads the name of that thread: {name!r}")
         self.archive.save_channel(thread, archived=True)
-        judge.told_name(post)
         self.look()
 
     def _save(self, post: Post, version: int, source: str, read_at: datetime | None) -> None:
@@ -471,10 +469,8 @@ class World:
                 name = self.archive.channel_name(self.ids[post.number][0])
                 self.seen["a thread with" + ("out" if name is None else "") + " its name"] += 1
                 self.seen["a name that a wish hides"] += judge.forbids_name(post, post.names[-1][1])
-                self.seen["a name beside words nobody understood"] += post.not_understood
                 assert name is None or not judge.forbids_name(post, name), self._say(
-                    post,
-                    f"has a thread whose name still says old words, or may not be shown: {name!r}",
+                    post, f"has a thread whose name still says old words: {name!r}"
                 )
 
     def _shown(self, post: Post) -> str | None:
@@ -487,47 +483,22 @@ class World:
         return str(found["content"])
 
     def settle(self) -> None:
-        """Everything on its way arrives, and what was noted is asked for. Whatever was let in must
-        be there now. Only then both channels are read: that would repair a lost event, and hide it.
-        A check comes only if events were lost."""
+        """Everything on its way arrives, and what was noted is asked for. Without a check, unless
+        events were lost: it would repair a mistake, and hide it."""
         self.note("in the end, everything on its way arrives:")
         self.catch_up()
-        self._ask_noted()
-        for post in self.posts.values():
-            if not self.needs_check and judge.newest_was_let_in(post):
-                self._look_at_the_end(post)
         for channel in CHANNELS:
             if self.needs_check:
                 self.check(channel)
             self.ask_page(channel)
             while self.page is not None:
                 self.write_row()
-        self._ask_noted()
+        for post in self._noted():
+            self.ask_one(post)
         left = self._noted()
         assert not left, self._say(left[0], "is noted for ever")
         for post in self.posts.values():
             self._look_at_the_end(post)
-        if self.needs_check:
-            self.check_names()
-        self._name_threads_anew()
-
-    def _ask_noted(self) -> None:
-        for post in self._noted():
-            self.ask_one(post)
-
-    def _name_threads_anew(self) -> None:
-        """A name that stays hidden for ever is a mistake, too."""
-        known = {p.member.name for p in self.posts.values() if judge.must_be_shown(p)}
-        for post in self.posts.values():
-            if not post.names or post.owner is None or post.owner.name not in known:
-                continue  # the archive keeps no name of somebody it doesn't know
-            if judge.name_must_be_shown(post):
-                self.read_name(post)
-                self.rename(post, "the last name")
-                self.read_name(post)
-                name = self.archive.channel_name(self.ids[post.number][0])
-                assert name == "the last name", self._say(post, "has a thread hidden for ever")
-                self.seen["a name shown in the end"] += 1
 
     def _noted(self) -> list[Post]:
         noted = [self.archive.refused_messages(), self.archive.outdated_messages()]

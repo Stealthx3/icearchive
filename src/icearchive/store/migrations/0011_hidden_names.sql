@@ -22,7 +22,7 @@ ALTER TABLE channels ADD COLUMN name_hidings integer NOT NULL DEFAULT 0;
 CREATE FUNCTION note_hidden_name() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.name_hidden AND (TG_OP = 'INSERT' OR NOT OLD.name_hidden) THEN
-        NEW.name_hidings := 1 + coalesce(NEW.name_hidings,
+        NEW.name_hidings := 1 + greatest(NEW.name_hidings,
             (SELECT h.hidings FROM rights.hidden_names h WHERE h.thread_id = NEW.channel_id));
     END IF;
     RETURN NEW;
@@ -48,7 +48,5 @@ CREATE TRIGGER channels_remember_hidden_name AFTER INSERT OR UPDATE ON channels
 
 -- Names hidden before this migration. If rights knows the thread already, this is an older archive: its row keeps
 -- the count 0, so that it doesn't look newer than it is. The day isn't known, so it is today, which is only longer.
-UPDATE channels c SET name_hidings = 1 WHERE c.name_hidden
-    AND NOT EXISTS (SELECT 1 FROM rights.hidden_names h WHERE h.thread_id = c.channel_id);
-INSERT INTO rights.hidden_names
-    SELECT channel_id, name_hidings, (now() AT TIME ZONE 'UTC')::date FROM channels WHERE name_hidings > 0;
+INSERT INTO rights.hidden_names SELECT channel_id, 1, now()::date FROM channels WHERE name_hidden ON CONFLICT DO NOTHING;
+UPDATE channels c SET name_hidings = h.hidings FROM rights.hidden_names h WHERE h.thread_id = c.channel_id;

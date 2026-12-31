@@ -1,6 +1,7 @@
 # Design: the live engine
 
-Status: **proposal, 31 Dec 2026**, before any code. Numbers marked * are assumptions.
+Status: **approved 31 Dec 2026** by the coordinating session, the owner's veto open. Numbers marked * are
+assumptions.
 
 **Promise.** A message deleted on Discord leaves the archive: within seconds while capture runs, and after a
 stop once the check below has passed it. No real data is read before that check exists and is tested.
@@ -11,20 +12,30 @@ stop once the check below has passed it. No real data is read before that check 
 stop, and Discord keeps no list of deletions we could ask for. So the length of the stop doesn't matter;
 only comparing the whole stored history finds them all.
 
-**When.** A check is *owed* after every start, after every `Gap`, when an event couldn't be stored, and every
-7 days* in case an event was lost unnoticed. "Owed since" is written to the store first, so a crash can't
-lose it.
+**When.** A check is *owed*, per channel, after every start, after every `Gap`, and when an event for it
+couldn't be stored. "Owed since" is written to the store first, so a crash can't lose it. Beside that, a
+*routine* check runs every 7 days (a setting) in case an event was lost unnoticed; it follows no known gap,
+so nothing waits for it.
+
+**Before anything is read,** the engine checks that the bot has the message content intent, and refuses to
+read without it: Discord would send every message with empty text, no embeds and no files.
 
 **How.** Per channel and thread, newest first, one page (100 messages) at a time:
 
 1. read the stored IDs and edit times below the position, **then** ask Discord for that page, so a message
    stored meanwhile is never taken for a missing one;
-2. a stored ID that lies **between two messages of the same page** and isn't in it was deleted: redact it;
-3. anything else is only a suspicion: newer than the newest returned, older than the oldest at the end of a
-   channel, or an empty page. Ask for that one message by ID. Only "unknown message" counts as deleted; no
-   permission, an outage or any other error changes nothing, and the check stays owed;
-4. a newer edit time replaces the text, and a message we don't have is stored;
-5. write the position. Consecutive pages overlap by one message, so step 2 has no holes between them.
+2. a stored ID that isn't in the page is only a **suspicion**, wherever it is. Ask Discord for that one
+   message. It was deleted only if the answer is "unknown message" **and**, asked right after, the channel
+   and its history can still be read. Then redact it;
+3. if the message comes back, keep it, and log that a page had a hole. Any other answer (no permission, an
+   outage) changes nothing, and the check stays owed;
+4. a newer edit time replaces the text and removes files the edit removed, and a message we don't have is
+   stored. A version with neither text, files nor embeds never replaces one that has them unless the intent
+   is known to be there at that moment;
+5. write the position. Consecutive pages overlap by one message.
+
+If many messages turn out to be deleted, nothing pauses: each was confirmed on its own. The log warns loudly,
+with the counts.
 
 A gap in the middle of a check doesn't restart it, or old messages would never be reached. It finishes, and
 one more full check follows.
@@ -37,11 +48,15 @@ one more full check follows.
 | 100,000 | about 17 minutes |
 | 1,000,000 | about 3 hours |
 
-After a stop: the rest of the stop, plus one check. If another gap falls into that check: two. If Discord
-or the permission is missing, until it is back; `status` shows how long a check has been owed.
+Each deleted message adds one request, two with the permission: after a purge of 10,000 messages, about 3 to
+6 hours more. They leave the archive one by one during that time, not at the end.
 
-**Books.** No book is rendered while a check is owed (Phase 5), so a book never prints a message that was
-deleted during a stop.
+After a stop: the rest of the stop, plus one check. If another gap falls into that check: two. While Discord
+or the permission is missing, until it is back; `status` shows how long each channel has been owed a check.
+
+**Books** (Phase 5). A channel that is owed a check isn't printed until it is done, so no book holds a message
+deleted during a stop. This is per channel: an unreadable one is left out, and the book says so; the others
+don't wait for it. A routine check holds nothing up.
 
 ## 2. Events, and their order with the backfill
 
@@ -94,13 +109,15 @@ An opted-out member's files aren't asked for and don't count as tries; opting in
 `icearchive status` (IDs, plain channel names and numbers; never thread names, members or text):
 
 - connected since when; events waiting; last event;
-- per channel: backfill done or how far, unreadable or not, last finished check, and **owed since**;
+- per channel: backfill done or how far, last finished check, **owed since**, or **unreadable since**;
 - deletions not written yet; files waiting, gone and given up;
 - last run of each regular job: queue sweep and interrupted channel deletions hourly*, early markers
   hourly*, orphan sweep and retention daily*.
 
 It exits with an error, for the container's health check, when a deletion has waited 10 minutes*, the
-connection has been gone for 10 minutes*, or a check has been owed for 24 hours*. Logs carry the same facts.
+connection has been gone for 10 minutes*, or a channel that can be read has been owed a check for 24 hours*.
+An unreadable channel is a warning, not an error, once it has been so for 24 hours*: its permission may never
+come back, and the container must not stay unhealthy for it. Logs carry the same facts.
 
 **Stopping** (`SIGTERM`): take no more events, finish the write in progress, close. The next start always owes
 a check, however short the stop.
@@ -109,19 +126,20 @@ a check, however short the stop.
 
 1. **Store** (migration 0004): file states, checks owed and their position, stored edit times in a range.
 2. **The check**, on the fixture source: deletions and edits of new, old, first and last messages during a
-   stop; every kind of incomplete answer removes nothing; a stop at every step; a gap inside a check.
+   stop; pages with holes, and every other incomplete answer, remove nothing; permission lost between the page
+   and the question; no intent, so no text or file is lost; a stop at every step; a gap inside a check.
 3. **Events**, with backfill and check running at the same time: every awkward case of the fixture, in random
    order with a fixed seed, must end equal to the server.
 4. **`status`, the schedule and the operator's guide**, with the table above.
 
-Only then the discord.py adapter runs, on the test server. There it must be confirmed first that a page has
-no holes, that asking for a deleted message gives "unknown message" (and a missing permission doesn't), and
-what the real request rate is.
+Only then the discord.py adapter runs, on the test server. What must be confirmed there first is listed in
+[the test server's checklist](../owner/test-server.md#5-what-the-session-checks-first).
 
-## Open
+## Decided
 
-1. **A brake on mass deletions?** If a check finds that most of a channel is gone, should it wait for the
-   operator? Recommended: no. Every deletion is certain on its own, and waiting would break the promise;
-   warn loudly instead. The cost: if Discord ever answered wrongly, removal can't be undone.
-2. **Is one more check a week enough** for events lost without a gap? It is a guess until the test server
-   shows whether that happens at all.
+- **No brake on mass deletions** (coordinating session): each is confirmed on its own; a loud warning with the
+  counts instead. If Discord ever answered wrongly for a message, removing it can't be undone.
+- **A routine check every 7 days**, as a setting, to be revisited once the test server shows whether events are
+  ever lost without a gap (coordinating session).
+- **Every deletion is confirmed by asking for that message** (coordinating session): a gap in a page is strong
+  evidence, but removal is final and one request is cheap.

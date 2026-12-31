@@ -26,7 +26,7 @@ from tests.synthetic import GENERAL
 
 pytestmark = pytest.mark.pg
 
-SEEDS = range(40)
+SEEDS = range(140)
 STEPS = 150
 Scenario = Callable[..., None]
 TOLD = "shows version 0, but the archive was told of version 1"

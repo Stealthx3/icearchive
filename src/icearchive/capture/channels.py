@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Protocol
 
 from icearchive.model import Channel
 
@@ -23,19 +24,23 @@ class Selection:
     parents: tuple[Channel, ...] = ()  # store these first, unlisted; capture nothing from them
 
 
-def is_listed(channel: Channel, listed: frozenset[int]) -> bool:
+class Listable(Protocol):
+    """A channel as the source shows it, or as it is stored."""
+
+    @property
+    def id(self) -> int: ...
+    @property
+    def parent_id(self) -> int | None: ...
+    @property
+    def is_thread(self) -> bool: ...
+    @property
+    def private(self) -> bool | None: ...
+
+
+def is_listed(channel: Listable, listed: frozenset[int]) -> bool:
     if channel.id in listed:
         return True
     return channel.is_thread and channel.private is False and channel.parent_id in listed
-
-
-def is_wanted(
-    channel_id: int, parent_id: int | None, is_thread: bool, listed: Iterable[int]
-) -> bool:
-    """Whether a stored channel the source doesn't show may still be on the list. For a thread that
-    includes its channel's listing, since nobody can say now whether it is private."""
-    wanted = frozenset(listed)
-    return channel_id in wanted or (is_thread and parent_id in wanted)
 
 
 def select(channels: Iterable[Channel], listed: Iterable[int]) -> Selection:

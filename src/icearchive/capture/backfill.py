@@ -2,7 +2,8 @@
 
 One run does this, for one server:
 
-1. finish channel deletions that were interrupted, each on its own;
+1. finish channel deletions that were interrupted, each on its own, and take channels off the list
+   that the admin took off, before Discord is asked for anything;
 2. list the channels, store the chosen ones (:mod:`icearchive.capture.channels`), and take channels
    that are no longer on the admin's list off it;
 3. ask about every stored channel the source no longer lists: it may have been deleted while capture
@@ -16,6 +17,11 @@ message again changes nothing, so the next run repeats at most one page.
 **An empty page ends a channel only if the history could be read.** Discord also sends empty pages
 when the permission is missing, so the engine asks for the permission, and then for the page again:
 the permission may have come back just after the first answer.
+
+**A blank message is stored only if its member certainly left it blank.** Discord sends every
+message blank when the bot lacks the message content intent, and the owner can switch that off while
+a run reads. So a page with a blank message counts only if the intent was there before *and* after
+it was read. If it is missing, the run ends, and the cursor stays in front of the page.
 
 **Only a certain deletion removes anything:** gone from its own history *and* missing from a fresh
 list of channels. If it can't be written down, the other channels go on, it is tried once more at
@@ -38,7 +44,7 @@ from typing import Concatenate, ParamSpec, TypeVar
 
 import psycopg
 
-from icearchive.capture.channels import is_listed, is_wanted, select
+from icearchive.capture.channels import is_listed, select
 from icearchive.capture.source import (
     AttachmentGoneError,
     AttachmentLinkExpiredError,
@@ -62,6 +68,7 @@ from icearchive.store.archive import (
     Listing,
     StoredChannel,
     StoreError,
+    snowflake_at,
 )
 
 log = logging.getLogger(__name__)
@@ -143,6 +150,10 @@ class Backfill:
     async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
+        # Before Discord is asked, so it counts even if Discord is out.
+        for channel in await self._try_to_store("unlisting", Archive.stored_channels) or ():
+            if channel.listed and not is_listed(channel, frozenset(self.listed)):
+                await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
         failed: Exception | None = None
         try:
             await self._read()
@@ -158,6 +169,7 @@ class Backfill:
 
     async def _read(self) -> None:
         report = self.report
+        await self._need_content()
         guild = await self._ask(self.source.guild)
         await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
         listing = await self._ask(self.source.channels)
@@ -192,6 +204,7 @@ class Backfill:
         for channel_now in picked.chosen:
             if channel_now.id not in report.channels:
                 report.channels[channel_now.id] = await self._channel(channel_now)
+        await self._asked_for(picked.chosen)
         # A thread's name waits until something of its starter's is stored; it may be now.
         for thread in picked.chosen:
             if thread.is_thread and report.channels[thread.id] is Outcome.FINISHED:
@@ -269,9 +282,7 @@ class Backfill:
         """From the oldest message seen to the channel's first."""
         cursor = await self._store(Archive.cursor, channel_id)
         while not cursor.backfill_done:
-            page = await self._ask(self.source.history_before, channel_id, cursor.oldest)
-            if not page:
-                page = await self._again(self.source.history_before, channel_id, cursor.oldest)
+            page = await self._read_page(self.source.history_before, channel_id, cursor.oldest)
             if not page:
                 await self._store(Archive.advance_cursor, channel_id, None, None, True)
                 return
@@ -289,31 +300,50 @@ class Backfill:
             return
         after = cursor.newest or 0
         while True:
-            page = await self._ask(self.source.history_after, channel_id, after)
-            if not page:
-                page = await self._again(self.source.history_after, channel_id, after)
+            page = await self._read_page(self.source.history_after, channel_id, after)
             if not page:
                 return
             await self._page(page)
             after = max(m.id for m in page)
             await self._store(Archive.advance_cursor, channel_id, None, after)
 
-    async def _again(
+    async def _read_page(
         self, history: Callable[[int, T], Awaitable[Sequence[Message]]], channel_id: int, at: T
     ) -> Sequence[Message]:
-        """A page was empty. Make sure the history can be read, then ask for the same page again:
-        the permission may have been missing for the first answer and be back by now."""
+        """Every page that is stored comes from here. Empty: certainly the end. A blank message in
+        it: certainly blank, because the intent was there before and after this page was read."""
+        page = await self._readable_page(history, channel_id, at)
+        if any(m.is_blank for m in page):
+            await self._need_content()
+            page = await self._readable_page(history, channel_id, at)
+            if any(m.is_blank for m in page):
+                await self._need_content()
+        return page
+
+    async def _need_content(self) -> None:
+        if not await self._ask(self.source.has_message_content):
+            raise NoContentError
+
+    async def _readable_page(
+        self, history: Callable[[int, T], Awaitable[Sequence[Message]]], channel_id: int, at: T
+    ) -> Sequence[Message]:
+        """If the page is empty, make sure the history can be read, then ask for it again: the
+        permission may have been missing for the first answer and be back by now."""
+        page = await self._ask(history, channel_id, at)
+        if page:
+            return page
         if not await self._ask(self.source.can_read_history, channel_id):
             raise ChannelUnreadableError(channel_id)
         return await self._ask(history, channel_id, at)
 
     async def _page(self, page: Sequence[Message]) -> None:
-        """Store the whole page first, then its files: a page gets older with every file, and what
-        is deleted meanwhile should already be there to be removed."""
+        """Store a page from :meth:`_read_page`. All of its messages first, then its files: a
+        page gets older with every file, and what is deleted meanwhile should already be there to be
+        removed."""
         new = []
         for message in page:
             try:
-                stored = await self._store(Archive.save_message, message, "backfill")
+                stored = await self._store(Archive.save_message, message, "backfill", None, True)
             except (StoreError, CryptoError) as exc:
                 if isinstance(exc, StoreError) and not exc.refused:
                     raise
@@ -349,6 +379,46 @@ class Backfill:
         except CryptoError:  # a damaged key or profile; the messages may still be fine
             self.report.steps_skipped.append(f"a profile in channel {message.channel_id}")
 
+    # ---------- gaps the operator asked for ----------
+
+    async def _asked_for(self, chosen: Sequence[Channel]) -> None:
+        """Read what was passed over, where the operator wants it. The cursors have nothing to do
+        with it. A gap goes only when its channel and every thread it covers were read through: the
+        ones known to be public, because a private thread is captured only by its own ID."""
+        gaps = [
+            g for g in await self._try_to_store("gaps asked for", Archive.gaps) or () if g.asked
+        ]
+        if not gaps:
+            return
+        stored = await self._try_to_store("gaps asked for", Archive.stored_channels) or []
+        for gap in gaps:
+            covered = {gap.channel_id} | {
+                c.id
+                for c in stored
+                if c.is_thread and c.parent_id == gap.channel_id and c.private is False
+            }
+            readable = {c.id for c in chosen if self.report.channels.get(c.id) is Outcome.FINISHED}
+            done = [await self._read_gap(c, gap) for c in sorted(covered & readable)]
+            if covered <= readable and all(done):
+                await self._try_to_store("a gap asked for", Archive.gap_was_read, gap)
+
+    async def _read_gap(self, channel_id: int, gap: Gap) -> bool:
+        # The gap's last millisecond belongs to it.
+        after, last = snowflake_at(gap.start), snowflake_at(gap.end + timedelta(milliseconds=1))
+        try:
+            while True:
+                page = await self._read_page(self.source.history_after, channel_id, after)
+                inside = [m for m in page if m.id <= last]
+                await self._page(inside)
+                if len(inside) < len(page) or not page:
+                    return True
+                after = max(m.id for m in page)
+        except NoContentError:
+            raise
+        except (SourceError, StoreError) as exc:
+            log.warning("a gap in channel %s wasn't read: %s", channel_id, exc)
+            return False
+
     # ---------- files ----------
 
     async def _file(self, message: Message, attachment: Attachment) -> None:
@@ -371,19 +441,15 @@ class Backfill:
         try:
             try:
                 data = await self._asked(FILE_TRIES, fetch, attachment, cap)
-            except AttachmentLinkExpiredError:
-                renewed = await self._read_again(message.channel_id, message.id)
-                if renewed is None:
-                    return FileProblem.UNAVAILABLE
-                fresh = [a for a in renewed.attachments if a.id == attachment.id]
-                if not fresh:
-                    return FileProblem.DELETED  # the message is there, without this file
-                data = await self._asked(FILE_TRIES, fetch, fresh[0], cap)
-        except AttachmentGoneError:
-            return FileProblem.DELETED
+            except (AttachmentLinkExpiredError, AttachmentGoneError):
+                # Never asking again is final, so the message decides, not one answer about a file.
+                fresh = await self._file_now(message.channel_id, message.id, attachment.id)
+                if isinstance(fresh, FileProblem):
+                    return fresh
+                data = await self._asked(FILE_TRIES, fetch, fresh, cap)
         except AttachmentTooLargeError:
             return FileProblem.TOO_LARGE
-        except (AttachmentLinkExpiredError, SourceUnavailableError):
+        except (AttachmentGoneError, AttachmentLinkExpiredError, SourceUnavailableError):
             return FileProblem.UNAVAILABLE
         if attachment.size is not None and len(data) != attachment.size:
             return FileProblem.WRONG_SIZE
@@ -405,14 +471,17 @@ class Backfill:
                 if author is None or await self._store(Archive.is_excluded, author):
                     continue  # not asked for while they are opted out, and not a failed try
                 message = await self._read_again(channel_id, message_id)
-                if message is None:
-                    await self._store(Archive.file_failed, attachment_id, FileProblem.UNAVAILABLE)
-                    continue
-                found = [a for a in message.attachments if a.id == attachment_id]
-                if found:
-                    await self._file(message, found[0])
+                found = _file_in(message, attachment_id)
+                if message is None or isinstance(found, FileProblem):
+                    problem = found if isinstance(found, FileProblem) else FileProblem.UNAVAILABLE
+                    await self._store(Archive.file_failed, attachment_id, problem)
                 else:
-                    await self._store(Archive.file_failed, attachment_id, FileProblem.DELETED)
+                    await self._file(message, found)
+
+    async def _file_now(
+        self, channel_id: int, message_id: int, attachment_id: int
+    ) -> Attachment | FileProblem:
+        return _file_in(await self._read_again(channel_id, message_id), attachment_id)
 
     async def _read_again(self, channel_id: int, message_id: int) -> Message | None:
         page = await self._ask(self.source.history_before, channel_id, message_id + 1, 1)
@@ -431,9 +500,7 @@ class Backfill:
                 return
         except (ChannelUnreadableError, RateLimitedError, SourceUnavailableError):
             log.warning("stored channel %s isn't listed any more; nothing removed", channel.id)
-        if channel.listed and not is_wanted(
-            channel.id, channel.parent_id, channel.is_thread, self.listed
-        ):
+        if channel.listed and not is_listed(channel, frozenset(self.listed)):
             await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
 
     async def _certainly_deleted(self, channel_id: int, gone: ChannelGoneError) -> bool:
@@ -565,6 +632,22 @@ class ClocksDisagreeError(SourceError):
             "Discord's time and this machine's clock are more than an hour apart; nothing was read."
             " Check this machine's clock."
         )
+
+
+class NoContentError(SourceError):
+    """Reading on would store empty messages, and take every file for deleted."""
+
+    def __init__(self) -> None:
+        super().__init__("the bot lacks the message content intent; nothing is read without it")
+
+
+def _file_in(message: Message | None, attachment_id: int) -> Attachment | FileProblem:
+    """The file as its message has it now. It was deleted only if the message is there, with
+    content, and doesn't have it any more."""
+    if message is None or message.is_blank:
+        return FileProblem.UNAVAILABLE
+    found = [a for a in message.attachments if a.id == attachment_id]
+    return found[0] if found else FileProblem.DELETED
 
 
 def _said(exc: Exception) -> str:

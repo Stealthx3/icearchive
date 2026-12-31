@@ -51,6 +51,7 @@ uploads them to IceTome. Real screenshots replace this as the books and the web 
 - [Raw store](docs/RAW-STORE.md): the schema and how it keeps members' rights
 - [Configuration](docs/CONFIGURATION.md): settings and secrets by reference
 - [Deployment](docs/DEPLOYMENT.md): containers
+- [Operator's guide](docs/OPERATOR-GUIDE.md): the channel list, gaps, and what a run needs
 - [Development](docs/DEVELOPMENT.md): tools, checks and tests
 - [Lab](docs/LAB.md) and [usage plan](docs/USAGE-PLAN.md)
 - Owner checklists: [Discord application](docs/owner/discord-application.md),

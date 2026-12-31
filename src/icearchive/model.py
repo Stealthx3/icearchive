@@ -54,6 +54,12 @@ class Message:
     mentions: tuple[int, ...] = field(default=(), repr=False)
     attachments: tuple[Attachment, ...] = field(default=())
 
+    @property
+    def is_blank(self) -> bool:
+        """Neither text, embeds nor files. Discord sends messages like this when the bot lacks the
+        message content intent, so nothing may be concluded from it."""
+        return not (self.content or self.embeds or self.attachments)
+
     def payload(self) -> dict[str, Any]:
         """The member content that is sealed: everything a book shows, nothing else."""
         return {

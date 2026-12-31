@@ -81,3 +81,8 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Words last edited during an opt-out aren't stored either, and a thread started during one gets no name (coordinating session's ruling, the owner's veto open)
 - **2026-12-31** · note · Discord's time is the `Date` header of the channel list's answer, read with discord.py's `http_trace` option; to be confirmed on the test server (by claude)
 - **2026-12-31** · decision · No real data is read before the four points "before any real data" in PLAN are merged (coordinating session)
+- **2026-12-31** · decision · An edit made while a channel was off the list still reaches a stored message (coordinating session, the owner's veto open)
+- **2026-12-31** · decision · An answer without Discord's time counts as no answer, and a time without a zone is refused (coordinating session's review)
+- **2026-12-31** · change · Members' real messages are read only when the check after a stop exists and is tested. Made-up text on the test server may come before that, once the points "before any real data" in PLAN are merged and the adapter exists. Replaces the looser rule of the same day (coordinating session; the stricter of two rules)
+- **2026-12-31** · decision · When a member really empties a message, the archive follows and the old words go; a blank message counts only if the message content intent was there before and after it was read (coordinating session's ruling, the owner's veto open)
+- **2026-12-31** · change · Asking for a channel's gap covers its threads that are known to be public, whether or not they are listed by their own ID; private ones never (coordinating session's review)

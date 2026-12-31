@@ -155,6 +155,11 @@ class Keyring:
         return hmac.new(self.pepper, _PEPPER_CHECK, hashlib.sha256).digest()
 
 
+def snowflake_at(when: datetime) -> int:
+    """The highest ID from before that moment."""
+    return ((int(when.timestamp() * 1000) - DISCORD_EPOCH_MS) << 22) - 1
+
+
 def snowflake_time(snowflake: int) -> datetime:
     """When a Discord ID was made (the message's creation time)."""
     return datetime.fromtimestamp(((snowflake >> 22) + DISCORD_EPOCH_MS) / 1000, tz=UTC)
@@ -199,6 +204,8 @@ class StoredChannel:
     parent_id: int | None
     is_thread: bool
     listed: bool
+    itself: bool  # listed by its own ID
+    private: bool | None  # threads; None: not known
 
 
 @dataclass(frozen=True)
@@ -216,6 +223,7 @@ class Gap:
     channel_id: int
     start: datetime
     end: datetime
+    asked: bool = False  # the operator wants it read after all; it isn't yet
 
 
 @dataclass(frozen=True)
@@ -555,6 +563,8 @@ class Archive:
         Books show a thread without a name under a neutral one.
         """
         with self._write():
+            if archived is False:
+                self._note_unlisting(channel.id)
             if not channel.is_thread:
                 if not self._note_listing(channel.id, listing):
                     return ChannelSaved.TIME_NOT_LATER
@@ -615,12 +625,13 @@ class Archive:
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
-            " owner_id, name_key_id, sealed_name, listed_at, listed_itself)"
-            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s)"
+            " owner_id, name_key_id, sealed_name, listed_at, listed_itself,"
+            " private) VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
             " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
             " listed_itself = coalesce(%s, c.listed_itself),"
+            " private = coalesce(EXCLUDED.private, c.private),"
             " owner_id = CASE WHEN %s THEN NULL ELSE coalesce(EXCLUDED.owner_id, c.owner_id) END,"
             " name_key_id = CASE WHEN %s THEN NULL"
             " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
@@ -639,6 +650,7 @@ class Archive:
                 sealed,
                 listing.at if listing else None,
                 bool(listing and listing.itself),
+                channel.private if channel.is_thread else None,
                 archived,
                 listing.itself if listing else None,
                 drop_name,
@@ -657,27 +669,37 @@ class Archive:
         if listing is None:
             return True
         row = self._execute(
-            "SELECT listed_at FROM channels WHERE channel_id = %s AND NOT archived"
-            " AND listed_at IS NOT NULL AND deleted_at IS NULL FOR NO KEY UPDATE",
-            (channel_id,),
+            "SELECT since FROM rights.off_list WHERE channel_id = %s FOR UPDATE", (channel_id,)
         ).fetchone()
         if row is None:
             return True
         if listing.at <= row[0]:
             return False
+        self._execute("DELETE FROM rights.off_list WHERE channel_id = %s", (channel_id,))
         self._execute(
             "INSERT INTO rights.capture_gaps (channel_id, started_at, ended_at)"
-            " VALUES (%s, %s, %s) ON CONFLICT (channel_id, started_at) DO UPDATE"
-            " SET ended_at = greatest(rights.capture_gaps.ended_at, EXCLUDED.ended_at)",
+            " VALUES (%s, %s, %s) ON CONFLICT (channel_id, started_at) DO UPDATE SET"
+            " ended_at = greatest(rights.capture_gaps.ended_at, EXCLUDED.ended_at),"
+            " asked_at = NULL",
             (channel_id, row[0], listing.at + timedelta(seconds=1)),
         )
         return True
+
+    def _note_unlisting(self, channel_id: int) -> None:
+        """Inside a write, before the row changes: remember since when, by the last run that saw it
+        listed. An entry that is there already stays, because it is the older one."""
+        self._execute(
+            "INSERT INTO rights.off_list (channel_id, since)"
+            " SELECT channel_id, listed_at FROM channels WHERE channel_id = %s AND archived"
+            " AND listed_at IS NOT NULL AND deleted_at IS NULL ON CONFLICT DO NOTHING",
+            (channel_id,),
+        )
 
     def _in_gap(self, channel_id: int, parent_id: int | None, when: datetime) -> bool:
         ids = [c for c in (channel_id, parent_id) if c is not None]
         row = self._execute(
             "SELECT EXISTS (SELECT 1 FROM rights.capture_gaps WHERE channel_id = ANY(%s)"
-            " AND started_at < %s AND ended_at >= %s)",
+            " AND started_at < %s AND ended_at >= %s AND asked_at IS NULL)",
             (ids, when, when),
         ).fetchone()
         return bool(row and row[0])
@@ -685,12 +707,46 @@ class Archive:
     def gaps(self) -> list[Gap]:
         """Everything that was passed over because a channel was off the list."""
         return [
-            Gap(int(r[0]), r[1], r[2])
+            Gap(int(r[0]), r[1], r[2], bool(r[3]))
             for r in self._execute(
-                "SELECT channel_id, started_at, ended_at FROM rights.capture_gaps"
+                "SELECT channel_id, started_at, ended_at, asked_at IS NOT NULL"
+                " FROM rights.capture_gaps"
                 " ORDER BY channel_id, started_at"
             )
         ]
+
+    def read_passed_over(self, channel_id: int) -> int:
+        """The operator wants what was posted while the channel was off the list, in its threads
+        too. Only marks the gaps, so it can be called while a run is reading; a run reads them and
+        then calls :meth:`gap_was_read`. Returns how many gaps that concerns.
+
+        "Its threads" are the ones known to be public. A private one has to be asked for by its own
+        ID. A public thread that is listed through its channel is refused: its channel's gap would
+        still hold its messages back, so the channel is the one to ask for.
+        """
+        with self._write():
+            row = self._execute(
+                "SELECT kind = 'thread' AND private IS FALSE AND NOT listed_itself FROM channels"
+                " WHERE channel_id = %s",
+                (channel_id,),
+            ).fetchone()
+            if row and row[0]:
+                raise ValueError("this thread is listed through its channel: ask for the channel")
+            return self._execute(
+                "UPDATE rights.capture_gaps SET asked_at = now() WHERE asked_at IS NULL"
+                " AND (channel_id = %s OR channel_id IN (SELECT channel_id FROM channels"
+                " WHERE parent_id = %s AND kind = 'thread' AND private IS FALSE))",
+                (channel_id, channel_id),
+            ).rowcount
+
+    def gap_was_read(self, gap: Gap) -> None:
+        """Every channel and thread the gap covers was read through it."""
+        with self._write():
+            self._execute(
+                "DELETE FROM rights.capture_gaps WHERE channel_id = %s AND started_at = %s"
+                " AND ended_at = %s AND asked_at IS NOT NULL",
+                (gap.channel_id, gap.start, gap.end),
+            )
 
     def _thread_owner(self, owner_id: int | None) -> Author | None:
         """The thread's starter, locked, if they are known as a person whose words may be stored."""
@@ -738,7 +794,13 @@ class Archive:
         if row[0] or (parent and parent[0]):
             return False
         if self._in_gap(msg.channel_id, None if row[3] else row[2], msg.created_at):
-            return False
+            # A gap starts with the last run that saw the channel, and that run may have stored this
+            # message itself. What is stored still takes a newer text.
+            stored = self._execute(
+                "SELECT 1 FROM messages WHERE message_id = %s", (msg.id,)
+            ).fetchone()
+            if stored is None:
+                return False
         if self._written_while_out(msg.author.id, msg.created_at, msg.edited_at):
             return False
         cutoff = _cutoff(row[1], parent[1] if parent else None)
@@ -747,10 +809,10 @@ class Archive:
     def stored_channels(self) -> list[StoredChannel]:
         """Every stored channel and thread that isn't marked deleted."""
         return [
-            StoredChannel(int(r[0]), r[1], bool(r[2]), bool(r[3]))
+            StoredChannel(int(r[0]), r[1], bool(r[2]), bool(r[3]), bool(r[4]), r[5])
             for r in self._execute(
-                "SELECT channel_id, parent_id, kind = 'thread', archived FROM channels"
-                " WHERE deleted_at IS NULL ORDER BY channel_id"
+                "SELECT channel_id, parent_id, kind = 'thread', archived, listed_itself, private"
+                " FROM channels WHERE deleted_at IS NULL ORDER BY channel_id"
             )
         ]
 
@@ -758,6 +820,7 @@ class Archive:
         """Take a channel off the list by its ID alone, for one that can't be seen any more. A
         thread's name goes too: nobody can say now whether the thread is private."""
         with self._write():
+            self._note_unlisting(channel_id)
             self._execute(
                 "UPDATE channels SET archived = false, listed_itself = false, sealed_name = NULL,"
                 " name_key_id = NULL, owner_id = NULL WHERE channel_id = %s",
@@ -845,6 +908,8 @@ class Archive:
                 " name_key_id = NULL, owner_id = NULL WHERE channel_id = %s",
                 (channel_id,),
             )
+            # What was passed over there can't be read any more.
+            self._execute("DELETE FROM rights.capture_gaps WHERE channel_id = %s", (channel_id,))
         return row is not None
 
     def _redact_batches(self, select: LiteralString, params: tuple[Any, ...], reason: str) -> int:
@@ -1063,7 +1128,11 @@ class Archive:
         return bool(row and row[0])
 
     def save_message(
-        self, msg: Message, source: str, attachment_data: dict[int, bytes] | None = None
+        self,
+        msg: Message,
+        source: str,
+        attachment_data: dict[int, bytes] | None = None,
+        content_known: bool = False,
     ) -> bool:
         """Store a message with its attachments; return whether anything was stored.
 
@@ -1071,6 +1140,9 @@ class Archive:
         a deletion seen early), messages of a deleted channel or past its retention, and versions
         no newer than the one in the store. A newer version replaces the text. An edit seen early
         is applied.
+
+        ``content_known``: the caller made sure that the bot could see the content when it got this
+        version. Without that a blank message isn't stored, and replaces nothing.
 
         Raises :class:`ChannelNotStoredError` when the channel has to be saved first.
         """
@@ -1086,7 +1158,7 @@ class Archive:
             if self._removed(msg.id):
                 self._settle_early_deletion(msg)
                 return False
-            if not self._takes(msg):
+            if not self._takes(msg) or (msg.is_blank and not content_known):
                 return False
             key = self._author_key(msg.author)
             row = self._execute(
@@ -1361,13 +1433,18 @@ class Archive:
         edited_at: datetime,
         payload: dict[str, Any],
         attachment_ids: set[int] | None = None,
+        content_known: bool = False,
     ) -> bool:
         """Apply an edit; return whether it was recorded (now, or early for later).
 
         ``attachment_ids`` are the attachments the message still has after the edit; any other is
         removed. Skipped for bots and webhooks (by default), excluded members, removed messages,
-        another author's message, and an edit already seen.
+        another author's message, an edit already seen, and a blank one unless ``content_known``:
+        that is also what Discord sends when the bot may not see the content.
         """
+        blank = not (payload.get("content") or payload.get("embeds") or attachment_ids)
+        if blank and not content_known:
+            return False
         if self.is_excluded(author.id):
             return False
         payload = pseudonymize(self.keyring, payload)  # once, before anything is sealed

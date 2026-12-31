@@ -4,7 +4,9 @@ Status: **approved 31 Dec 2026** by the coordinating session, the owner's veto o
 assumptions.
 
 **Promise.** A message deleted on Discord leaves the archive: within seconds while capture runs, and after a
-stop once the check below has passed it. No real data is read before that check exists and is tested.
+stop once the check below has passed it. Members' real messages are read
+only when that check exists and is tested. Made-up text on the test server may come earlier: once the points
+"before any real data" in the [plan](../PLAN.md) are merged and the discord.py adapter exists.
 
 ## 1. The check after a stop
 
@@ -30,8 +32,9 @@ read without it: Discord would send every message with empty text, no embeds and
 3. if the message comes back, keep it, and log that a page had a hole. Any other answer (no permission, an
    outage) changes nothing, and the check stays owed;
 4. a newer edit time replaces the text and removes files the edit removed, and a message we don't have is
-   stored. A version with neither text, files nor embeds never replaces one that has them unless the intent
-   is known to be there at that moment;
+   stored. A message with neither text, files nor embeds, new or edited, counts only if the intent was
+   there before and after it was read. Then the member really emptied it, and the old words go. For one that
+   comes as an event, ask for the intent and read the message again;
 5. write the position. Consecutive pages overlap by one message.
 
 If many messages turn out to be deleted, nothing pauses: each was confirmed on its own. The log warns loudly,
@@ -113,7 +116,9 @@ An opted-out member's files aren't asked for and don't count as tries; opting in
 **What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
 member decided not to be recorded then. An edit made then counts too. What was posted while a channel was off
 the admin's list (in Discord's time, from the last run that saw it listed to the first that sees it listed
-again) is read only when the operator asks for it. The operator's guide says
+again) is read only when the operator asks for it. An *edit* made in that time still reaches a message that is
+already stored: taking a channel off is the operator's choice about capturing, not a member's wish to be left
+out, and the newer text is the one members want shown. The operator's guide says
 what that means: members may have written there because it wasn't archived.
 
 ## 5. What the operator sees

@@ -1,14 +1,16 @@
 """The store against a model of what it may show, after every write. See ``store_model``.
 
 Random steps find orders nobody thought of, but don't say which rule they cover. So every rule also
-has a scenario of its own. Those of rules that aren't built yet are expected to fail, strictly: the
-change that builds one has to take its mark away.
+has a scenario of its own. Those of rules that aren't built yet must fail: the change that builds
+one has to take its mark away.
 """
 
 from __future__ import annotations
 
+import functools
 import random
 from collections import Counter
+from collections.abc import Callable
 
 import pytest
 
@@ -22,12 +24,24 @@ pytestmark = pytest.mark.pg
 
 SEEDS = range(40)
 STEPS = 70
+Scenario = Callable[[World, Member], None]
 _reached: Counter[str] = Counter()
 _ran: set[int] = set()
 
 
-def not_built(why: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"step 1: {why}")
+def not_built(rule: str, fails_with: str) -> Callable[[Scenario], Scenario]:
+    """The scenario must fail, and for the right reason."""
+
+    def mark(scenario: Scenario) -> Scenario:
+        @functools.wraps(scenario)
+        def run(world: World, sam: Member) -> None:
+            with pytest.raises(AssertionError, match=fails_with):
+                scenario(world, sam)
+            pytest.xfail(f"step 1: {rule}")
+
+        return run
+
+    return mark
 
 
 @pytest.fixture
@@ -169,6 +183,10 @@ def test_a_thread_named_after_words_that_were_replaced(world: World, sam: Member
     world.edit(post)
     world.deliver()
     world.read_name(post)
+    world.opt_in(sam)
+    world.edit(post)  # the mark goes, but not what the name says
+    world.deliver()
+    assert world.archive.channel_name(post.id) is None
     world.rename(post, "something else")
     world.read_name(post)
     assert world.archive.channel_name(post.id) == "something else"
@@ -177,7 +195,10 @@ def test_a_thread_named_after_words_that_were_replaced(world: World, sam: Member
 # ---------- one per rule that isn't ----------
 
 
-@not_built("note the ID of an edit that is refused for a wish")
+@not_built(
+    "remember an edit that is refused for a wish",
+    "shows version 0, but the archive was told of version 1",
+)
 def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.events.clear()
@@ -189,7 +210,23 @@ def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> N
     world.settle()
 
 
-@not_built("a margin for answers that lag")
+@not_built(
+    "remember an edit that is refused for a wish",
+    "shows version 0, but the archive was told of version 1",
+)
+def test_an_edit_while_out_that_is_read_before_the_first_event(world: World, sam: Member) -> None:
+    """Found by the random steps. The reader is told of the edit while the first event waits."""
+    post = world.write(sam, GENERAL)
+    world.opt_out(sam)
+    world.edit(post)
+    world.opt_in(sam)
+    world.ask_one(post)
+    world.settle()
+
+
+@not_built(
+    "a margin for answers that lag", "shows version 0, but the archive was told of version 1"
+)
 def test_an_answer_that_lags(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
@@ -199,7 +236,7 @@ def test_an_answer_that_lags(world: World, sam: Member) -> None:
     world.settle()
 
 
-@not_built("note the ID of a deletion nobody understands")
+@not_built("note the ID of a deletion nobody understands", "but it was deleted")
 def test_a_deletion_nobody_understands(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.events.clear()
@@ -209,7 +246,7 @@ def test_a_deletion_nobody_understands(world: World, sam: Member) -> None:
     world.settle()
 
 
-@not_built("thread names by the count of hidings")
+@not_built("thread names by the count of hidings", "name still says the old words")
 def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
@@ -227,9 +264,9 @@ def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member) -> None
     world.deliver()
 
 
-@not_built("the store refuses new messages off the list")
+@not_built("the store refuses new messages off the list", "off the list is stored")
 def test_a_new_message_off_the_list(world: World, sam: Member) -> None:
     world.archive.unlist(GENERAL)
     post = world.write(sam, GENERAL)
     world.deliver()
-    assert world.archive.read_message(post.id) is None
+    assert world.archive.read_message(post.id) is None, "off the list is stored"

@@ -58,6 +58,7 @@ class Post:
     # What the archive was told, by an event or by reading, whether it could store it or not.
     told: int = -1
     told_deleted: bool = False
+    taken: int = -1  # the newest version that no wish kept out when it was written
     marked: datetime | None = None  # told of an edit that its member's wish keeps out
     names: list[tuple[datetime, str]] = field(default_factory=list)  # of a thread started from it
 
@@ -231,7 +232,9 @@ class World:
         self.archive.save_message(message, source, files, content_known=True, read_at=read_at)
         newer = version > post.told
         post.told = max(post.told, version)
-        if version and newer and (post.member.out or v.while_out):
+        if not (post.member.out or v.while_out):
+            post.taken = max(post.taken, version)
+        elif version > max(post.taken, 0) and (newer or post.marked is None):
             post.marked = self.archive.now()
             self.seen["an edit against a wish"] += 1
         self.look()
@@ -296,6 +299,8 @@ class World:
         self.note("restore")
         Checks(self.archive).restored()
         self.unchecked = {p.channel for p in self.posts}
+        for post in self.posts:
+            post.taken = -1  # what the backup holds of it is older, or nothing
         self.seen["restored"] += 1
         self.look()
         for member in self.members:
@@ -460,12 +465,14 @@ class World:
         weights, calls = zip(*steps, strict=True)
         chance.choices(calls, weights)[0]()
 
-    # Until the store notes an edit it refused for a wish (step 1 of the design), a page that was
-    # asked for before must be written first. ``test_an_edit_while_out_and_a_page_on_its_way``.
-    opt_in_beside_a_page = False
+    # Until the store remembers an edit it refused for a wish (step 1 of the design), older words
+    # that are on their way must be written first: ``test_an_edit_while_out_and_a_page_on_its_way``
+    # and ``test_an_edit_while_out_that_is_read_before_the_first_event``.
+    opt_in_at_any_time = False
 
     def _may_opt_in(self, member: Member) -> bool:
-        return self.opt_in_beside_a_page or self.page is None
+        waiting = any(post.member is member for _, post, _ in self.events)
+        return self.opt_in_at_any_time or (self.page is None and not waiting)
 
     def _restore_and_check(self) -> None:
         self.restore()

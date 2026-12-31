@@ -176,7 +176,7 @@ class Check(Reader):
             known = {*stored, *await self._checks(Checks.refused_below, channel_id, before)}
             # Nothing below was ever read. If there is something, the backfill brings it.
             reached = cursor.oldest is None or (before is not None and before <= cursor.oldest)
-            if not known and not wanted:
+            if not known and (reached or not wanted):
                 break
             # Off the list, what is newer than the newest known message isn't even asked for.
             at = before if wanted else max(known) + 1

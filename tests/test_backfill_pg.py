@@ -1993,6 +1993,7 @@ def test_a_refusal_that_arrives_while_a_page_is_read(
     start(server)
     pg_conn.execute("DELETE FROM capture_cursors")
     mid = odd_id(GENERAL, 1)
-    server.during(FIRST_PAGE, lambda: second.note_refused(GENERAL, [mid], []))
+    asked = server.requests
+    server.during(asked + FIRST_PAGE, lambda: second.note_refused(GENERAL, [mid], []))
     assert start(server).messages_outdated == {GENERAL: (mid,)}
     assert contents(archive, GENERAL)[mid] is None

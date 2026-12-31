@@ -13,9 +13,13 @@ import pytest
 
 from icearchive.capture import backfill
 from icearchive.capture.backfill import Backfill, Outcome, Report
-from icearchive.capture.source import RateLimitedError, SourceUnavailableError
+from icearchive.capture.source import (
+    ChannelGoneError,
+    RateLimitedError,
+    SourceUnavailableError,
+)
 from icearchive.model import Channel, Guild, Message
-from icearchive.store.archive import Archive
+from icearchive.store.archive import Archive, StoreError
 from icearchive.store.blobs import BlobStore
 from tests.conftest import TEST_DSN
 from tests.fixture_source import Crash, FixtureSource
@@ -258,6 +262,19 @@ def test_messages_posted_meanwhile(archive: Archive, start: Runner) -> None:
     assert_complete(archive, server)
 
 
+def test_a_page_is_stored_before_its_files_are_fetched(archive: Archive, start: Runner) -> None:
+    """A page is a snapshot that gets older while files are on their way."""
+    server = make_server(messages=0)
+    for mid in (1, 2):
+        server.post(message(mid, attachments=(image(5000 + mid),)))
+    seen: list[list[int]] = []
+    server.during(FIRST_PAGE + 1, lambda: seen.append(archive.stored_ids(GENERAL)))
+    start(server)
+    assert server.log[FIRST_PAGE].startswith("file")
+    assert seen == [[1, 2]]
+    assert_complete(archive, server)
+
+
 def test_file_link_expired_or_file_gone(archive: Archive, start: Runner) -> None:
     server = make_server(messages=0)
     server.post(message(1, attachments=(image(5001),)))
@@ -288,6 +305,22 @@ def test_empty_pages_without_the_permission_finish_nothing(
     assert not archive.cursor(GENERAL).backfill_done
     server.hide_history(GENERAL, hidden=False)
     assert start(server).channels == {GENERAL: Outcome.FINISHED}
+    assert_complete(archive, server)
+
+
+def test_permission_back_just_after_an_empty_page(archive: Archive, start: Runner) -> None:
+    """The page was empty for want of the permission, but it is there again when asked for."""
+    server = make_server()
+
+    def lose_it() -> None:
+        server.hide_history(GENERAL)
+
+    def get_it_back() -> None:
+        server.hide_history(GENERAL, hidden=False)
+
+    server.during(FIRST_PAGE, lose_it)  # request 4 is empty, 5 asks for the permission
+    server.during(FIRST_PAGE + 1, get_it_back)
+    start(server)
     assert_complete(archive, server)
 
 
@@ -337,7 +370,34 @@ def _hold(conn: Conn) -> None:
     conn.execute("SELECT 1 FROM channels WHERE channel_id = %s FOR KEY SHARE", (GENERAL,))
 
 
-def test_a_deletion_is_marked_however_long_it_takes(
+def _patient(n: int) -> None:
+    assert n < 60, "one deletion must not hold up everything else for good"
+
+
+def test_a_deletion_that_cannot_be_written_yet_holds_nothing_up(
+    archive: Archive, start: Runner, held: Conn
+) -> None:
+    """A long write holds it off: the other channels are read, then it is tried once more."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+
+    def meanwhile() -> None:
+        _hold(held)
+        server.delete_channel(GENERAL)
+
+    def wait(n: int) -> None:
+        _patient(n)
+        if archive.cursor(MEDIA).backfill_done:  # only read if the deletion doesn't block it
+            held.rollback()
+
+    server.during(FIRST_PAGE, meanwhile)
+    report = start(server, [GENERAL, MEDIA], clock=Clock(wait), open_archive=_impatient(start))
+    assert report.channels == {GENERAL: Outcome.DELETED, MEDIA: Outcome.FINISHED}
+    assert report.deletions_not_written == ()
+    assert archive.open_channels() == [MEDIA]
+
+
+def test_a_deletion_never_written_is_reported_and_found_again(
     archive: Archive, start: Runner, held: Conn
 ) -> None:
     server = make_server()
@@ -347,13 +407,62 @@ def test_a_deletion_is_marked_however_long_it_takes(
         server.delete_channel(GENERAL)
 
     server.during(FIRST_PAGE, meanwhile)
-    much_later = backfill.MAX_TRIES * 2
-    clock = Clock(lambda n: held.rollback() if n == much_later else None)
+    clock = Clock(_patient)
     report = start(server, clock=clock, open_archive=_impatient(start))
-    assert report.channels == {GENERAL: Outcome.DELETED}
-    assert len(clock.waits) == much_later
-    assert max(clock.waits) <= backfill.MAX_WAIT
+    assert report.channels == {GENERAL: Outcome.DELETION_NOT_WRITTEN}
+    assert report.deletions_not_written == (GENERAL,)
+    assert sum(clock.waits) > 300  # longer than any write may take
+    held.rollback()
+    start(server)
     assert archive.open_channels() == []
+
+
+class RefusingArchive(Archive):
+    """The database refuses to remove GENERAL, for good."""
+
+    def redact_channel(self, channel_id: int) -> int | None:
+        if channel_id == GENERAL:
+            raise StoreError("database error 42501", "42501")
+        return super().redact_channel(channel_id)
+
+
+def test_a_permanent_error_is_not_waited_for(archive: Archive, start: Runner) -> None:
+    """Interrupted deletions too: the first one failing doesn't stop the second."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+    start(server, [GENERAL, MEDIA])
+    for channel in (GENERAL, MEDIA):
+        archive._mark_channel_deleted(channel)
+    clock = Clock(_patient)
+    report = Runner(archive.blobs, RefusingArchive)(server, [], clock=clock)
+    assert archive.stored_ids(MEDIA) == []
+    assert archive.stored_ids(GENERAL) != []
+    assert report.deletions_not_written == (GENERAL,)
+    assert clock.waits == []
+
+
+def test_waits_stay_finite() -> None:
+    assert backfill._wait(5000) == backfill.MAX_WAIT
+
+
+def test_one_wrong_answer_does_not_remove_a_channel(archive: Archive, start: Runner) -> None:
+    """ "Gone" from the history, but still in the list of channels."""
+    server = make_server()
+    server.fail(FIRST_PAGE + 1, ChannelGoneError(GENERAL))
+    assert start(server).channels == {GENERAL: Outcome.UNREADABLE}
+    assert archive.stored_ids(GENERAL) == [5, 6]
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_an_answer_about_another_channel_removes_nothing(archive: Archive, start: Runner) -> None:
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+    start(server, [MEDIA])
+    server.lose_access(MEDIA)  # not in the list of channels
+    server.fail(server.requests + FIRST_PAGE + 1, ChannelGoneError(MEDIA))
+    start(server)
+    assert archive.stored_ids(MEDIA) == [30]
 
 
 def test_a_restart_before_the_deletion_was_marked(
@@ -422,6 +531,35 @@ def test_a_lost_database_connection_is_replaced(
     assert start(server, open_archive=open_archive).channels == {GENERAL: Outcome.FINISHED}
     assert len(opened) == 2
     assert_complete(archive, server)
+
+
+def test_database_down_for_a_moment(archive: Archive, start: Runner) -> None:
+    """Connecting fails twice, at the start; then everything works."""
+    failures = 2
+
+    def open_archive() -> Archive:
+        nonlocal failures
+        if failures:
+            failures -= 1
+            psycopg.connect("host=127.0.0.1 port=1 user=someone connect_timeout=1")
+        return start.open()
+
+    server = make_server()
+    clock = Clock()
+    report = start(server, clock=clock, open_archive=open_archive)
+    assert report.channels == {GENERAL: Outcome.FINISHED}
+    assert clock.waits == [1, 2]
+
+
+def test_database_that_stays_down_says_nothing_about_itself(start: Runner) -> None:
+    def open_archive() -> Archive:
+        psycopg.connect("host=127.0.0.1 port=1 user=someone connect_timeout=1")
+        raise AssertionError
+
+    with pytest.raises(StoreError) as caught:
+        start(make_server(), open_archive=open_archive)
+    assert "someone" not in str(caught.value)
+    assert caught.value.__suppress_context__
 
 
 # ---------- a stop at every step ----------

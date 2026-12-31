@@ -145,7 +145,7 @@ class Check(Reader):
                 unreadable = False
             lowest = min((m.id for m in page), default=0)
             if len(stored) == STORED_AT_ONCE:  # there may be more that wasn't read before asking
-                lowest = max(lowest, min(stored))
+                pass
             page = [m for m in page if m.id >= lowest]
             if sum(isinstance(m, Malformed) for m in page) > MAX_MALFORMED:
                 understood = False
@@ -227,6 +227,8 @@ class Check(Reader):
         except MessageGoneError as gone:
             if gone.message_id != message_id:
                 raise UnexpectedDataError("answer", message_id, "about another message") from None
+            if not await self._ask(self.source.can_read_history, channel_id):
+                raise ChannelUnreadableError(channel_id) from None
             return None
         if found.id != message_id:
             raise UnexpectedDataError("answer", message_id, "about another message")

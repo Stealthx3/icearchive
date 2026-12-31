@@ -103,16 +103,19 @@ the archive; Phase 3 writes the procedure.
   its threads and refuses later ones, new threads included; then its messages and its threads' are
   redacted. If that is interrupted, `finish_deleted_channels` does the rest at start-up. Only for a
   certain deletion, never for a channel that can't be read. A channel that isn't stored is reported,
-  so the caller doesn't store it afterwards.
+  so the caller doesn't store it afterwards. `save_channel` says "deleted" and "the thread's channel
+  isn't stored yet" as two different answers, and a message of a channel that isn't stored raises
+  `ChannelNotStoredError`: neither may be taken for a deletion.
 - **A thread needs its channel stored first**, and its name is left out until its starter is known as a
   person: a bot's thread can be named after a member ("help-…"), and nothing would remove that name
   with the member's data. It's also left out for an unlisted private thread. A name changed by a
   moderator is sealed under the starter's key too, so it stays if only the moderator is erased.
 - **Mentions** in thread names and attachment descriptions become pseudonyms, as in messages.
 - **Retention on a channel covers its threads:** their messages, and the names of threads started before
-  the cutoff.
+  the cutoff. A message already past it is never stored. If an admin lengthens the retention or turns it
+  off, a thread's name can come back when the thread is saved again; removed messages stay removed.
 - **The redactions of one erasure show only the day** (UTC) in `redacted_at`, not one exact time that
-  would mark them as one person's.
+  would mark them as one person's. So `redacted_at` can lie before a message's own time that day.
 - **An erasure reaches every writer's memory:** each forgets its cached keys at its next write or
   periodic sweep.
 - **Errors say little.** Database errors surface as `StoreError` with only the SQLSTATE, and the data

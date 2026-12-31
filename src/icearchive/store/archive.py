@@ -37,6 +37,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import psycopg
@@ -84,6 +85,10 @@ class CommitUnknownError(StoreError):
     """
 
 
+class ChannelNotStoredError(StoreError):
+    """The message's channel has no row yet: save the channel, then try again. Not a deletion."""
+
+
 class SweepRefusedError(StoreError):
     """Sweeping would delete every file there is; the database is probably the wrong one."""
 
@@ -126,8 +131,22 @@ def snowflake_time(snowflake: int) -> datetime:
     return datetime.fromtimestamp(((snowflake >> 22) + DISCORD_EPOCH_MS) / 1000, tz=UTC)
 
 
+def _cutoff(*retention_days: int | None) -> datetime | None:
+    """The time before which nothing is kept, by the shortest of the limits that are set."""
+    days = [int(d) for d in retention_days if d is not None]
+    return datetime.now(UTC) - timedelta(days=min(days)) if days else None
+
+
 def _json(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")
+
+
+class ChannelSaved(Enum):
+    """What :meth:`Archive.save_channel` did."""
+
+    STORED = "stored"
+    DELETED = "deleted"  # the channel, or the thread's channel, was deleted: drop it for good
+    PARENT_NOT_STORED = "parent not stored"  # save the thread's channel first, then try again
 
 
 @dataclass(frozen=True)
@@ -417,8 +436,8 @@ class Archive:
                 (guild_id, name),
             )
 
-    def save_channel(self, channel: Channel, archived: bool | None = None) -> bool:
-        """Record a channel or thread; return whether it was. ``archived`` (on the admin's list)
+    def save_channel(self, channel: Channel, archived: bool | None = None) -> ChannelSaved:
+        """Record a channel or thread; return what was done. ``archived`` (on the admin's list)
         changes only when given; a new one starts unlisted.
 
         Nothing is stored for a deleted channel, nor for a thread whose channel is deleted or isn't
@@ -442,18 +461,18 @@ class Archive:
                 " WHERE channel_id = %s FOR KEY SHARE",
                 (channel.parent_id,),
             ).fetchone()
-            if parent is None or parent[0]:
-                return False
+            if parent is None:
+                return ChannelSaved.PARENT_NOT_STORED
+            if parent[0]:
+                return ChannelSaved.DELETED
             stored = self._execute(
-                "SELECT archived, retention_days FROM channels WHERE channel_id = %s FOR UPDATE",
+                "SELECT archived, retention_days FROM channels WHERE channel_id = %s"
+                " FOR NO KEY UPDATE",
                 (channel.id,),
             ).fetchone()
             listed = archived if archived is not None else bool(stored and stored[0])
-            limits = [parent[1], stored[1] if stored else None]
-            days = [int(d) for d in limits if d is not None]
-            expired = bool(days) and snowflake_time(channel.id) < datetime.now(UTC) - timedelta(
-                days=min(days)
-            )
+            cutoff = _cutoff(parent[1], stored[1] if stored else None)
+            expired = cutoff is not None and snowflake_time(channel.id) < cutoff
             if expired or (channel.private is not False and not listed):
                 return self._store_channel(channel, None, archived, drop_name=True)
             if author is None:
@@ -473,7 +492,7 @@ class Archive:
         archived: bool | None,
         sealed_name: tuple[int, str, bytes] | None = None,
         drop_name: bool = False,
-    ) -> bool:
+    ) -> ChannelSaved:
         """Write the row. A sealed name already stored stays unless ``drop_name``."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
@@ -504,7 +523,7 @@ class Archive:
                 drop_name,
             ),
         ).fetchone()
-        return row is not None
+        return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
 
     def _thread_owner(self, owner_id: int | None) -> Author | None:
         """The thread's starter, locked, if they are known as a person whose words may be stored."""
@@ -528,21 +547,38 @@ class Archive:
             self._open(str(row[2]), row[3]), bytes(row[1]), f"channel:{channel_id}:name".encode()
         ).decode()
 
-    def _channel_deleted(self, channel_id: int) -> bool:
-        """Inside a write: hold off a deletion of the channel, or of a thread's parent, and see if
-        one already happened."""
+    def _takes(self, msg: Message) -> bool:
+        """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
+        and see whether they still take this message: not once one was deleted, and not when the
+        message is past the retention, because the next run would only remove it again."""
         row = self._execute(
-            "SELECT deleted_at IS NOT NULL, CASE WHEN kind = 'thread' THEN parent_id END"
+            "SELECT deleted_at IS NOT NULL, retention_days,"
+            " CASE WHEN kind = 'thread' THEN parent_id END"
             " FROM channels WHERE channel_id = %s FOR KEY SHARE",
-            (channel_id,),
+            (msg.channel_id,),
         ).fetchone()
-        if row is None or row[0] or row[1] is None:
-            return bool(row and row[0])
-        parent = self._execute(
-            "SELECT deleted_at IS NOT NULL FROM channels WHERE channel_id = %s FOR KEY SHARE",
-            (row[1],),
-        ).fetchone()
-        return bool(parent and parent[0])
+        if row is None:
+            raise ChannelNotStoredError("the message's channel isn't stored yet")
+        parent = None
+        if row[2] is not None:
+            parent = self._execute(
+                "SELECT deleted_at IS NOT NULL, retention_days FROM channels"
+                " WHERE channel_id = %s FOR KEY SHARE",
+                (row[2],),
+            ).fetchone()
+        if row[0] or (parent and parent[0]):
+            return False
+        cutoff = _cutoff(row[1], parent[1] if parent else None)
+        return cutoff is None or msg.created_at >= cutoff
+
+    def open_channels(self) -> list[int]:
+        """Every stored channel and thread that isn't marked deleted, listed or not."""
+        return [
+            int(r[0])
+            for r in self._execute(
+                "SELECT channel_id FROM channels WHERE deleted_at IS NULL ORDER BY channel_id"
+            )
+        ]
 
     def redact_channel(self, channel_id: int) -> int | None:
         """A channel was **certainly** deleted on Discord: replace its messages, and those of its
@@ -823,8 +859,11 @@ class Archive:
         """Store a message with its attachments; return whether anything was stored.
 
         Not stored: bots and webhooks (by default), excluded members, removed messages (including
-        a deletion seen early), messages of a deleted channel, and versions no newer than the one
-        in the store. A newer version replaces the text. An edit seen early is applied.
+        a deletion seen early), messages of a deleted channel or past its retention, and versions
+        no newer than the one in the store. A newer version replaces the text. An edit seen early
+        is applied.
+
+        Raises :class:`ChannelNotStoredError` when the channel has to be saved first.
         """
         if source not in ("backfill", "live"):
             raise ValueError("source is 'backfill' or 'live'")
@@ -838,7 +877,7 @@ class Archive:
             if self._removed(msg.id):
                 self._settle_early_deletion(msg)
                 return False
-            if self._channel_deleted(msg.channel_id):
+            if not self._takes(msg):
                 return False
             key = self._author_key(msg.author)
             row = self._execute(
@@ -998,7 +1037,7 @@ class Archive:
             key[1],
             _json(
                 {
-                    "filename": att.filename,
+                    "filename": pseudonymize_text(self.keyring, att.filename),
                     "description": None
                     if att.description is None
                     else pseudonymize_text(self.keyring, att.description),

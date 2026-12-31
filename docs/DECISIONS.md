@@ -69,3 +69,6 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Retention on a channel covers its threads, names included; an erasure's redactions keep only the day (coordinating session's rulings, the owner may overrule)
 - **2026-12-31** · decision · No thread name is stored until its starter is known as a person, never for a bot's thread, and neither name nor owner for an unlisted private thread (coordinating session's review)
 - **2026-12-31** · note · A thread name changed by a moderator is sealed under the starter's key and stays when the moderator is erased; with the owner in row 87
+- **2026-12-31** · decision · Messages already past their channel's retention aren't stored at all (coordinating session's ruling, veto open)
+- **2026-12-31** · decision · The backfill stores a message first and fetches its files after, so a large file never holds up a deletion; it asks for no file of a member who opted out or was erased (by claude)
+- **2026-12-31** · decision · Source and store failures are tried 8 times (about two minutes) before a channel waits for the next run; a rate limit isn't a failure; writing down a certain deletion never gives up (by claude)

@@ -11,8 +11,9 @@
 * **repeated and reordered events**: ``repeat_last()``, and ``held()`` with an order;
 * **a gap after a disconnect**: ``disconnected()`` loses its events and ends with ``Gap``;
 * **short pages that aren't the last**: ``short_pages = n``;
-* **a lost permission** (``lose_access``) as opposed to a deletion, and **expired file links**
-  (``expire_links``) as opposed to deleted files;
+* **a lost permission** as opposed to a deletion, with an error (``lose_access``) or, as Discord
+  does for the history permission, with empty pages (``hide_history``);
+* **expired file links** (``expire_links``) as opposed to deleted files;
 * **rate limits and failures**: ``fail(n, error)`` makes the nth request fail, doing nothing;
 * **a restart at every step**: raise :class:`Crash` with ``fail`` or from ``during``, for each n in
   ``range(1, source.requests + 1)``, taking ``requests`` from an undisturbed run.
@@ -55,6 +56,7 @@ class FixtureSource:
         self._files: dict[int, bytes] = {}
         self._links: dict[int, str] = {}  # each attachment's address that works now
         self._unreadable: set[int] = set()
+        self._hidden: set[int] = set()
         self._listeners: list[asyncio.Queue[Event | None]] = []
         self._closed = False
         self.short_pages = MAX_PAGE  # no page holds more than this, whatever the limit
@@ -115,6 +117,10 @@ class FixtureSource:
 
     def regain_access(self, channel_id: int) -> None:
         self._unreadable.discard(channel_id)
+
+    def hide_history(self, channel_id: int, hidden: bool = True) -> None:
+        """Take the history permission away (or give it back): pages are empty, without an error."""
+        (self._hidden.add if hidden else self._hidden.discard)(channel_id)
 
     def expire_links(self) -> None:
         """Every file address handed out so far stops working; reading history gives new ones."""
@@ -234,12 +240,16 @@ class FixtureSource:
         await self._on_the_way(request)
         return answer
 
+    async def can_read_history(self, channel_id: int) -> bool:
+        await self._on_the_way(self._ask(f"may read {channel_id}"))
+        return channel_id in self._channels and channel_id not in self._unreadable | self._hidden
+
     async def history_before(
         self, channel_id: int, before: int | None, limit: int = MAX_PAGE
     ) -> Sequence[Message]:
         request = self._ask(f"before {channel_id} {before}")
         self._check(channel_id, limit)
-        page = [m for m in self.current(channel_id)[::-1] if before is None or m.id < before]
+        page = [m for m in self._visible(channel_id)[::-1] if before is None or m.id < before]
         await self._on_the_way(request)
         return page[: min(limit, self.short_pages)]
 
@@ -248,9 +258,12 @@ class FixtureSource:
     ) -> Sequence[Message]:
         request = self._ask(f"after {channel_id} {after}")
         self._check(channel_id, limit)
-        page = [m for m in self.current(channel_id) if m.id > after]
+        page = [m for m in self._visible(channel_id) if m.id > after]
         await self._on_the_way(request)
         return page[: min(limit, self.short_pages)]
+
+    def _visible(self, channel_id: int) -> list[Message]:
+        return [] if channel_id in self._hidden else self.current(channel_id)
 
     def _check(self, channel_id: int, limit: int) -> None:
         if channel_id not in self._channels:

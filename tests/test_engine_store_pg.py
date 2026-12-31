@@ -20,6 +20,8 @@ from icearchive.policy import CapturePolicy
 from icearchive.store import archive as store
 from icearchive.store.archive import (
     Archive,
+    ChannelNotStoredError,
+    ChannelSaved,
     CommitUnknownError,
     Cursor,
     StoreError,
@@ -296,6 +298,42 @@ def test_every_write_can_be_repeated_after_an_unknown_commit(
     assert proxy.server_confirmed.is_set()
     call(archive)
     assert holds(archive)
+
+
+@pytest.mark.parametrize("nth", range(1, 6))
+@pytest.mark.parametrize("name", ["redact_channel", "apply_retention"])
+def test_later_commits_of_a_long_removal_can_be_unknown_too(
+    archive: Archive,
+    proxy: BreakingProxy,
+    pg_conn: Conn,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    nth: int,
+) -> None:
+    """Both take several transactions; any of their first five commits may go unreported."""
+    monkeypatch.setattr(store, "_BATCH", 2)
+    archive.save_channel(THREAD)
+    for mid in (1, 2, 3):
+        msg, data = with_file(mid, 5000 + mid)
+        archive.save_message(msg, "live", data)
+    archive.save_message(message(4, channel=THREAD.id), "live")
+    pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
+
+    def remove(a: Archive) -> object:
+        if name == "redact_channel":
+            return a.redact_channel(GENERAL)
+        return a.apply_retention(T0 + timedelta(days=100))
+
+    broken = Archive(proxy.connect(), KEYRING, archive.blobs)
+    proxy.cut, proxy.skip = "after", nth - 1
+    with pytest.raises(CommitUnknownError):
+        remove(broken)
+    remove(archive)
+    archive.sweep()
+    assert archive.stored_ids(GENERAL) == archive.stored_ids(THREAD.id) == []
+    assert archive.finish_deleted_channels() == 0
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == 4
+    assert blob_files(archive.blobs.root) == []
 
 
 def _live(mid: int, aid: int) -> tuple[Message, str, dict[int, bytes]]:
@@ -622,8 +660,18 @@ def test_an_erasures_redactions_show_only_the_day(archive: Archive, pg_conn: Con
 def test_unknown_channels_are_reported(archive: Archive) -> None:
     assert archive.redact_channel(MEDIA) is None
     assert archive.redact_channel(GENERAL) == 0
-    assert not archive.save_channel(replace(THREAD, parent_id=MEDIA))  # save the channel first
-    assert not archive.save_channel(Channel(GENERAL, GUILD, "general"))
+    unplaced = archive.save_channel(replace(THREAD, parent_id=MEDIA))
+    assert unplaced is ChannelSaved.PARENT_NOT_STORED
+    assert archive.save_channel(Channel(GENERAL, GUILD, "general")) is ChannelSaved.DELETED
+    assert archive.save_channel(THREAD) is ChannelSaved.DELETED
+    assert archive.save_channel(Channel(MEDIA, GUILD, "media")) is ChannelSaved.STORED
+
+
+def test_message_of_a_channel_not_stored_yet(archive: Archive) -> None:
+    with pytest.raises(ChannelNotStoredError):
+        archive.save_message(message(1, channel=MEDIA), "live")
+    archive.save_channel(Channel(MEDIA, GUILD, "media"))
+    assert archive.save_message(message(1, channel=MEDIA), "live")
 
 
 @pytest.mark.parametrize("first", ["erasure", "batch"])
@@ -659,7 +707,7 @@ def test_listed_private_thread_in_an_unlisted_channel(archive: Archive, pg_conn:
     """The channel's row is needed, but nothing of the channel itself is captured."""
     private = replace(THREAD, id=MEDIA + 500, parent_id=MEDIA, private=True)
     picked = select([Channel(MEDIA, GUILD, "media"), private], [private.id])
-    for channel in getattr(picked, "parents", ()):
+    for channel in picked.parents:
         archive.save_channel(channel, archived=False)
     for channel in picked.chosen:
         archive.save_channel(channel, archived=True)

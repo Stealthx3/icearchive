@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The backfill (`icearchive.capture.backfill`): resumable per channel, waits out rate limits, checks the
+  history permission before believing an empty page, and finds channels deleted while it was stopped.
 - The store, ready for the engine (migration 0003): sealed thread names, safe handling of a commit whose
   outcome is unknown, newer versions of stored messages, time limits, expiry of early markers, batch
   retention, channel deletion, files attached later, cursors and stored-ID ranges.

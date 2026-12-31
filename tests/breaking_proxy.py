@@ -24,6 +24,7 @@ class BreakingProxy:
         self._upstream = (str(host), int(port))
         self._server = socket.create_server(("127.0.0.1", 0))
         self.cut: str | None = None
+        self.skip = 0  # commits to let through first
         self.server_confirmed = threading.Event()
         self._waiting = False
         threading.Thread(target=self._accept, daemon=True).start()
@@ -57,7 +58,9 @@ class BreakingProxy:
     def _to_server(self, client: socket.socket, server: socket.socket) -> None:
         try:
             while data := client.recv(65536):
-                if self.cut and b"COMMIT" in data:
+                if self.cut and b"COMMIT" in data and self.skip:
+                    self.skip -= 1
+                elif self.cut and b"COMMIT" in data:
                     if self.cut == "before":
                         break
                     self._waiting = True

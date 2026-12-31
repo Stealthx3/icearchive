@@ -94,14 +94,17 @@ Each channel and thread adds at least one page, however few messages it has: 1,0
 deleted message adds three requests: after a purge of 10,000 messages, about 8 hours more. They leave the archive one by one
 during that time, not at the end.
 
-After a stop: the rest of the stop, plus one check. If another gap falls into that check: two. While Discord
-or the permission is missing, until it is back; `status` shows how long each channel has been owed a check.
+After a stop: the rest of the stop, plus one check. If another gap falls into that check: two, and up to an hour*
+between them. While Discord or the permission is missing, until it is back; `status` shows how long each channel has
+been owed a check.
 
 **Books** (Phase 5). A channel that is owed a check isn't printed until it is done, so no book holds a message
 deleted during a stop. This is per channel: an unreadable one is left out, and the book says so; the others
 don't wait for it. A routine check holds nothing up.
 
 ## 2. Events, and their order with the backfill
+
+In detail, and changed in places: [live capture](live-capture.md).
 
 Events are subscribed to **before** anything is read, and handled one at a time in the order they arrive. The
 reader (catching up, checking, backfilling) works beside them on its own database connection.

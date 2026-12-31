@@ -173,6 +173,19 @@ def test_an_edit_while_out_that_arrives_after_the_opt_in(world: World, sam: Memb
     world.settle()
 
 
+def test_an_older_edit_that_arrives_after_the_opt_in(world: World, sam: Member) -> None:
+    """Written before the opt-out, so no wish keeps it out. But Sam replaced it, too."""
+    post = world.write(sam, GENERAL)
+    world.deliver()
+    world.edit(post)
+    world.opt_out(sam)
+    world.edit(post)
+    world.ask_one(post)
+    world.opt_in(sam)
+    world.deliver()
+    world.settle()
+
+
 def test_an_erasure_before_the_event_is_written(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
@@ -225,6 +238,27 @@ def test_a_thread_named_after_words_that_were_replaced(
     world.rename(post, "something else")
     world.read_name(post)
     assert world.archive.channel_name(world.ids[post.number][0]) == "something else"
+
+
+def test_a_restore_of_a_hidden_name_whose_mark_is_gone(
+    world: World, sam: Member, robin: Member
+) -> None:
+    post = world.write(sam, GENERAL)
+    world.deliver()
+    world.write(robin, GENERAL)
+    world.deliver()
+    world.rename(post, post.versions[0].words)
+    world.read_name(post)
+    world.backup()
+    world.opt_out(sam)
+    world.edit(post)
+    world.deliver()
+    world.opt_in(sam)
+    world.edit(post)
+    world.deliver()
+    world.restore()
+    world.settle()
+    world.check_names()
 
 
 # ---------- one per rule that isn't ----------

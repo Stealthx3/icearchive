@@ -35,12 +35,12 @@ KINDS = {
     "write": 6,
     "edit": 8,
     "delete": 2,
-    "name": 4,
+    "name": 6,
     "event": 14,
     "page": 5,
     "row": 14,
     "ask": 2,
-    "out": 1,
+    "out": 2,
     "in": 3,
     "expire": 1,
     "backup": 1,
@@ -58,7 +58,9 @@ def plan(chance: random.Random, length: int) -> list[Step]:
             posts += 1
         elif kind in ("edit", "delete", "name", "ask"):
             if posts:
-                steps.append((kind, (chance.randrange(posts), *_some(chance, 5, 3))))
+                # Half of the time one of the first three, so more than one thing happens to them.
+                post = chance.choice([chance.randrange(posts), chance.randrange(min(posts, 3))])
+                steps.append((kind, (post, *_some(chance, 5, 3))))
         else:
             steps.append((kind, (chance.randrange(2),)))
     if chance.random() < 0.4:
@@ -166,7 +168,7 @@ class World:
             self.restore()
             for each in CHANNELS:
                 self.check(each)
-            self._check_names()
+            self.check_names()
 
     def _may_opt_in(self, member: Member) -> bool:
         waiting = any(post.member is member for _, post, _ in self.events)
@@ -417,7 +419,7 @@ class World:
                 post.unchecked = False
         self.look()
 
-    def _check_names(self) -> None:
+    def check_names(self) -> None:
         checks = Checks(self.archive)
         for post in self.posts.values():
             if post.names and not post.deleted:

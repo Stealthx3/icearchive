@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from icearchive.crypto import open_sealed
 from icearchive.model import Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store import archive as store
@@ -25,7 +27,7 @@ from icearchive.store.archive import (
 from tests.breaking_proxy import BreakingProxy
 from tests.conftest import TEST_DSN
 from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, blocked, count, in_thread
-from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
 
 pytestmark = pytest.mark.pg
 THREAD = Channel(
@@ -37,6 +39,12 @@ THREAD = Channel(
     private=False,
     owner_id=ROBIN.id,
 )
+
+
+def know(archive: Archive, *members: Author) -> None:
+    """Make members known as people, as their first stored item does."""
+    for member in members:
+        assert archive.save_profile(member, T0)
 
 
 def dump(conn: Conn) -> str:
@@ -57,6 +65,7 @@ def make_old(path: Path) -> None:
 
 
 def test_thread_name_is_sealed(archive: Archive, pg_conn: Conn) -> None:
+    know(archive, ROBIN)
     archive.save_channel(THREAD, archived=True)
     assert "private title" not in dump(pg_conn)
     assert archive.channel_name(THREAD.id) == THREAD.name
@@ -66,6 +75,7 @@ def test_thread_name_is_sealed(archive: Archive, pg_conn: Conn) -> None:
 
 
 def test_thread_name_goes_with_its_owner(archive: Archive, pg_conn: Conn) -> None:
+    know(archive, ROBIN)
     archive.save_channel(THREAD)
     archive.erase(ROBIN.id)
     assert archive.channel_name(THREAD.id) is None
@@ -82,6 +92,7 @@ def test_thread_name_goes_with_its_owner(archive: Archive, pg_conn: Conn) -> Non
 def test_thread_name_left_out_when_the_owner_is_unknown_or_opted_out(
     archive: Archive, pg_conn: Conn
 ) -> None:
+    know(archive, SAM)
     archive.save_channel(replace(THREAD, owner_id=None))
     assert archive.channel_name(THREAD.id) is None
     archive.opt_out(SAM.id)
@@ -89,7 +100,6 @@ def test_thread_name_left_out_when_the_owner_is_unknown_or_opted_out(
     archive.save_channel(other)
     assert archive.channel_name(other.id) is None
     assert count(pg_conn, "SELECT count(*) FROM channels") == 3
-    assert count(pg_conn, "SELECT count(*) FROM authors") == 0
 
 
 def test_database_refuses_a_thread_name_in_clear(archive: Archive, pg_conn: Conn) -> None:
@@ -98,6 +108,63 @@ def test_database_refuses_a_thread_name_in_clear(archive: Archive, pg_conn: Conn
             "INSERT INTO channels (channel_id, guild_id, kind, name) VALUES (5, %s, 'thread', 'x')",
             (GUILD,),
         )
+
+
+def test_no_name_until_the_starter_is_known_as_a_person(archive: Archive) -> None:
+    """A ticket bot's thread "help-sam" is about Sam, and would outlive Sam's erasure."""
+    archive.save_channel(replace(THREAD, name="help-sam", owner_id=BOT.id))
+    assert archive.channel_name(THREAD.id) is None
+    other = replace(THREAD, id=THREAD.id + 1)
+    archive.save_channel(other)  # ROBIN hasn't been seen: person or bot isn't known
+    assert archive.channel_name(other.id) is None
+    archive.save_message(message(1, author=ROBIN), "live")
+    archive.save_channel(other)
+    assert archive.channel_name(other.id) == THREAD.name
+
+
+def test_captured_bots_still_name_no_thread(archive: Archive) -> None:
+    archive.policy = CapturePolicy(capture_bots=True)
+    archive.save_message(message(1, author=BOT), "live")
+    archive.save_channel(replace(THREAD, name="help-sam", owner_id=BOT.id))
+    assert archive.channel_name(THREAD.id) is None
+
+
+def test_thread_names_and_descriptions_hold_no_member_id(archive: Archive, pg_conn: Conn) -> None:
+    know(archive, ROBIN)
+    archive.save_channel(replace(THREAD, name=f"for <@{SAM.id}>"))
+    assert archive.channel_name(THREAD.id) == f"for <@~{KEYRING.mention(SAM.id)}>"
+    pic = replace(image(5001), description=f"drawn by <@!{SAM.id}>")
+    archive.save_message(message(1, attachments=(pic,)), "live")
+    row = pg_conn.execute("SELECT sealed_meta FROM attachments").fetchone()
+    assert row is not None
+    opened = open_sealed(archive._keys[ALEX.id][1], bytes(row[0]), b"attachment:5001:meta")
+    assert str(SAM.id).encode() not in opened
+    assert KEYRING.mention(SAM.id).encode() in opened
+
+
+@pytest.mark.parametrize("private", [True, None])
+def test_unlisted_private_thread_leaves_no_name_or_owner(
+    archive: Archive, pg_conn: Conn, private: bool | None
+) -> None:
+    know(archive, ROBIN)
+    thread = replace(THREAD, private=private)
+
+    def owner() -> object:
+        row = pg_conn.execute(
+            "SELECT owner_id FROM channels WHERE channel_id = %s", (thread.id,)
+        ).fetchone()
+        return row and row[0]
+
+    archive.save_channel(thread)
+    assert archive.channel_name(thread.id) is None
+    assert owner() is None
+    archive.save_channel(thread, archived=True)  # listed by its own ID
+    assert archive.channel_name(thread.id) == thread.name
+    archive.save_channel(thread)  # still listed
+    assert archive.channel_name(thread.id) == thread.name
+    archive.save_channel(thread, archived=False)  # taken off the list
+    assert archive.channel_name(thread.id) is None
+    assert owner() is None
 
 
 # ---------- commits whose outcome is unknown ----------
@@ -339,7 +406,9 @@ def test_deleted_channel_goes_with_its_threads(
 ) -> None:
     monkeypatch.setattr(store, "_BATCH", 2)
     archive.save_channel(Channel(MEDIA, GUILD, "media", parent_id=GENERAL))  # not a thread
+    know(archive, ROBIN)
     archive.save_channel(THREAD)
+    assert archive.channel_name(THREAD.id) is not None
     for mid in (1, 2, 3):
         archive.save_message(message(mid), "live")
     archive.save_message(*_live(4, 5001))
@@ -352,6 +421,7 @@ def test_deleted_channel_goes_with_its_threads(
     assert blob_files(tmp_path / "blobs") == []
     # A page that was on its way, and a late sighting of the thread, bring nothing back.
     assert not archive.save_message(message(7), "backfill")
+    assert not archive.save_message(message(8, channel=THREAD.id), "backfill")
     archive.save_channel(THREAD)
     assert archive.channel_name(THREAD.id) is None
     assert archive.redact_channel(GENERAL) == 0
@@ -365,6 +435,99 @@ def test_channel_deletion_waits_for_a_save_in_flight(archive: Archive, second: A
     t.join(5)
     assert out == [1]
     assert archive.stored_ids(GENERAL) == []
+
+
+def test_thread_first_seen_after_its_channel_was_deleted(archive: Archive) -> None:
+    """It was listed, its channel was deleted, and only then is it stored."""
+    archive.redact_channel(GENERAL)
+    archive.save_channel(THREAD)
+    with suppress(StoreError):  # refused either way: no such channel, or a deleted one
+        archive.save_message(message(1, channel=THREAD.id), "backfill")
+    assert archive.read_message(1) is None
+    archive.save_channel(THREAD)
+    assert archive.channel_name(THREAD.id) is None
+
+
+def test_channel_deletion_waits_for_a_new_thread_in_flight(
+    archive: Archive, second: Archive
+) -> None:
+    with second._write():
+        second.save_channel(THREAD)
+        t, _ = in_thread(lambda: archive.redact_channel(GENERAL))
+        assert blocked(t), "the thread in flight must not be missed"
+    t.join(5)
+    assert not archive.save_message(message(1, channel=THREAD.id), "backfill")
+
+
+def test_threads_of_a_deleted_channel_take_no_message_after_a_crash(
+    archive: Archive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The process stopped after marking the channel, before marking its thread."""
+    archive.save_channel(THREAD)
+    archive.save_message(message(1, channel=THREAD.id), "live")
+    mark = archive._mark_channel_deleted
+
+    def stop_at_the_thread(channel_id: int) -> bool:
+        if channel_id == THREAD.id:
+            raise KeyboardInterrupt
+        return bool(mark(channel_id))
+
+    monkeypatch.setattr(archive, "_mark_channel_deleted", stop_at_the_thread)
+    with pytest.raises(KeyboardInterrupt):
+        archive.redact_channel(GENERAL)
+    monkeypatch.undo()
+    assert not archive.save_message(message(2, channel=THREAD.id), "backfill")
+
+
+def test_interrupted_channel_deletion_is_finished(
+    archive: Archive, second: Archive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The process stopped between two batches; the next one starts up."""
+    monkeypatch.setattr(store, "_BATCH", 2)
+    archive.save_channel(THREAD)
+    for mid in range(1, 6):
+        archive.save_message(message(mid), "live")
+    archive.save_message(message(6, channel=THREAD.id), "live")
+
+    def stop(paths: list[str] | None = None) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(archive, "sweep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        archive.redact_channel(GENERAL)
+    assert second.stored_ids(GENERAL) == [3, 4, 5]
+    assert second.finish_deleted_channels() == 4
+    assert second.stored_ids(GENERAL) == second.stored_ids(THREAD.id) == []
+    assert second.finish_deleted_channels() == 0
+
+
+def test_retention_covers_threads_and_their_names(archive: Archive, pg_conn: Conn) -> None:
+    know(archive, ROBIN)
+    archive.save_channel(THREAD)
+    now = T0 + timedelta(days=100)  # THREAD's ID is from years earlier
+    for mid, days in ((1, 40), (2, 5)):
+        old = replace(message(mid, channel=THREAD.id), created_at=now - timedelta(days=days))
+        archive.save_message(old, "live")
+    pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
+    assert archive.apply_retention(now) == 1
+    assert archive.stored_ids(THREAD.id) == [2]
+    assert archive.channel_name(THREAD.id) is None
+    archive.save_channel(THREAD)  # listed again: the old name stays away
+    assert archive.channel_name(THREAD.id) is None
+
+
+def test_an_erasures_redactions_show_only_the_day(archive: Archive, pg_conn: Conn) -> None:
+    archive.save_message(message(1), "live")
+    archive.save_message(message(2, author=SAM), "live")
+    archive.erase(ALEX.id)
+    archive.delete_message(2, GENERAL)
+    rows = dict(
+        pg_conn.execute(
+            "SELECT message_id, redacted_at = date_trunc('day', redacted_at, 'UTC')"
+            " AND redacted_at <= now() AND redacted_at > now() - interval '1 day' FROM redactions"
+        ).fetchall()
+    )
+    assert rows == {1: True, 2: False}
 
 
 # ---------- progress and files ----------

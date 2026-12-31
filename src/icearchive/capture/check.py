@@ -186,7 +186,7 @@ class Check(Reader):
             if at is not None and any(m.id >= at for m in page):  # it would never come to an end
                 raise UnexpectedDataError("page", channel_id, "not older than asked for")
             if unreadable:
-                await self._checks(Checks.unreadable, channel_id, False)
+                await self._checks(Checks.unreadable, channel_id, True)
                 unreadable = False
             lowest = min((m.id for m in page), default=0)
             if len(stored) == STORED_AT_ONCE:  # there may be more that wasn't read before asking
@@ -253,8 +253,8 @@ class Check(Reader):
     ) -> tuple[Message | Malformed | None, datetime]:
         """The message as it is now; None if it was certainly deleted. A blank one is certainly
         blank, as in :meth:`_read_page`."""
-        found = await self._ask_for(channel_id, message_id)
         read_at = await self._store(Archive.now)
+        found = await self._ask_for(channel_id, message_id)
         if isinstance(found, Message) and found.is_blank:
             await self._need_content()
             found = await self._ask_for(channel_id, message_id)

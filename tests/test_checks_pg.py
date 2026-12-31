@@ -38,7 +38,7 @@ def test_a_gap_is_owed_until_a_later_check_is_done(checks: Checks) -> None:
     assert checks.begin(GENERAL).running
     checks.advance(GENERAL, 1)
     assert checks.state(GENERAL).owed_since == owed
-    done = checks.finish(GENERAL)
+    done = checks.finish(GENERAL, name_seen=True)
     assert (done.owed_since, done.running, done.before_id) == (None, False, None)
     assert done.covered_until is not None
     assert done.covered_until > owed
@@ -53,21 +53,21 @@ def test_a_gap_during_a_check_neither_restarts_nor_covers_it(checks: Checks) -> 
     checks.owe([GENERAL])
     during = checks.state(GENERAL)
     assert (during.running, during.before_id, during.owed_since) == (True, 50, first)
-    after = checks.finish(GENERAL)
+    after = checks.finish(GENERAL, name_seen=True)
     assert after.owed_since is not None  # one more check
     assert first is not None
     assert after.owed_since > first  # since the second gap
     assert after.covered_until is not None
     assert after.covered_until < after.owed_since
     checks.begin(GENERAL)
-    assert checks.finish(GENERAL).owed_since is None
+    assert checks.finish(GENERAL, name_seen=True).owed_since is None
 
 
 def test_a_gap_during_a_routine_check_is_owed(checks: Checks) -> None:
     checks.begin(GENERAL)
     assert checks.state(GENERAL).owed_since is None
     checks.owe([GENERAL])
-    assert checks.finish(GENERAL).owed_since is not None
+    assert checks.finish(GENERAL, name_seen=True).owed_since is not None
 
 
 def test_a_running_check_goes_on_after_a_restart(checks: Checks, second: Archive) -> None:
@@ -82,7 +82,7 @@ def test_order_of_what_is_due(checks: Checks, archive: Archive, pg_conn: Conn) -
     assert [c.channel_id for c in checks.due()] == [GENERAL, MEDIA]  # never checked; not the empty
     for channel in (GENERAL, MEDIA):
         checks.begin(channel)
-        checks.finish(channel)
+        checks.finish(channel, name_seen=True)
     assert checks.due() == []
     pg_conn.execute(
         "UPDATE capture_checks SET covered_until = now() - interval '8 days' WHERE channel_id = %s",
@@ -158,7 +158,7 @@ def test_a_first_message_that_could_not_be_stored(checks: Checks, archive: Archi
     assert checks.owe([empty]) == 1
     assert empty in [c.channel_id for c in checks.due()]
     checks.begin(empty)
-    checks.finish(empty)
+    checks.finish(empty, name_seen=True)
     assert empty not in [c.channel_id for c in checks.due(timedelta(0))]
 
 
@@ -166,7 +166,10 @@ REPEATED: dict[str, tuple[Callable[[Checks], object], Callable[[CheckState], boo
     "owe": (lambda c: c.owe([GENERAL]), lambda s: s.owed_since is not None),
     "begin": (lambda c: c.begin(GENERAL), lambda s: s.running),
     "advance": (lambda c: c.advance(GENERAL, 5), lambda s: s.before_id == 5),
-    "finish": (lambda c: c.finish(GENERAL), lambda s: not s.running and s.owed_since is not None),
+    "finish": (
+        lambda c: c.finish(GENERAL, name_seen=True),
+        lambda s: not s.running and s.owed_since is not None,
+    ),
     "restored": (
         lambda c: c.restored(),
         lambda s: s.owed_since is not None and not s.running,
@@ -231,7 +234,7 @@ def test_a_check_that_changes_nothing_isnt_owed_again(checks: Checks, pictured: 
     pictured.note_refused(GENERAL, [5], [])
     checks.begin(GENERAL)
     pictured.note_refused(GENERAL, [5], [])
-    assert checks.finish(GENERAL).owed_since is None
+    assert checks.finish(GENERAL, name_seen=True).owed_since is None
     assert pictured.read_message(5) == HIDDEN
 
 
@@ -269,7 +272,7 @@ def test_an_event_takes_no_refusal_back(checks: Checks, archive: Archive) -> Non
     can't be."""
     archive.note_refused(GENERAL, [1, 6], [])
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     assert archive.save_message(message(6), "live")
     assert archive.read_message(6) == HIDDEN
     assert archive.outdated_messages() == {GENERAL: (1, 6)}
@@ -286,7 +289,7 @@ def test_a_newer_version_as_an_event_owes_a_check(
     """The last check found the malformed version still. Now there is something to find."""
     archive.note_refused(GENERAL, [1], [])
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     new = edited(NEW, minutes(6), author=ALEX)
     assert new.edited_at is not None
     if by_page:
@@ -458,7 +461,7 @@ def test_an_odd_event_from_a_channel_nobody_stored(checks: Checks, archive: Arch
     """The caller is told, so that it lists the channels again."""
     assert checks.unclear(GENERAL, [])
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     assert not checks.unclear(MEDIA + 9, [6])
     assert owed(checks) == set()
     assert archive.refused_messages() == {}
@@ -492,7 +495,7 @@ def test_after_a_restore_a_channel_is_hidden_until_it_was_checked(
     checks.begin(GENERAL)
     checks.advance(GENERAL, 5)
     assert pictured.read_message(5) == UNCHECKED  # not page by page
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     assert shown(pictured, 5) == OLD
     assert pictured.read_attachment(5001) == b"P" * 1024
     assert pictured.read_message(2) == UNCHECKED  # each channel for itself
@@ -509,7 +512,7 @@ def test_a_check_from_the_backup_starts_again(checks: Checks, archive: Archive) 
     assert (state.running, state.before_id, state.covered_until) == (False, None, None)
     assert state.owed_since is not None
     assert checks.begin(GENERAL).before_id is None
-    assert checks.finish(GENERAL).owed_since is None
+    assert checks.finish(GENERAL, name_seen=True).owed_since is None
     assert shown(archive) is not None
 
 
@@ -518,7 +521,7 @@ def test_another_gap_does_not_hide_a_checked_channel(checks: Checks, archive: Ar
     checks.restored()
     checks.begin(GENERAL)
     checks.owe([GENERAL])
-    assert checks.finish(GENERAL).owed_since is not None
+    assert checks.finish(GENERAL, name_seen=True).owed_since is not None
     assert shown(archive) is not None
 
 
@@ -536,7 +539,7 @@ def test_a_thread_has_no_name_until_it_was_checked(checks: Checks, archive: Arch
     assert archive.channel_name(77) is None
     assert archive.channel_name(GENERAL) == "general"  # the admin's words, and no member's
     checks.begin(77)
-    checks.finish(77)
+    checks.finish(77, name_seen=True)
     assert archive.channel_name(77) == "a name"
 
 
@@ -549,7 +552,7 @@ def test_what_is_stored_meanwhile_is_hidden_too(checks: Checks, archive: Archive
     assert archive.attach_file(6, 5006, b"P" * 1024)
     assert archive.read_attachment(5006) is None
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     assert shown(archive, 6) is not None
 
 
@@ -560,7 +563,7 @@ def test_a_check_after_a_restore_lifts_no_mark(
     pictured.note_refused(GENERAL, [1], [])
     checks.restored()
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     assert pictured.read_message(5) == {"withheld": True}
     assert pictured.read_message(1) == HIDDEN
 
@@ -578,7 +581,7 @@ def test_a_channel_that_was_checked_before_is_hidden_too(checks: Checks, archive
     """Nearly every channel has a finished check when a restore comes."""
     checks.unreadable(GENERAL)
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     checks.unreadable(GENERAL)
     checks.restored()
     assert archive.read_message(1) == UNCHECKED
@@ -594,10 +597,10 @@ def test_a_threads_name_waits_for_the_message_it_was_started_from(
     archive.save_channel(thread, True)
     checks.restored()
     checks.begin(1)
-    checks.finish(1)
+    checks.finish(1, name_seen=True)
     assert archive.channel_name(1) is None
     checks.begin(GENERAL)
-    checks.finish(GENERAL)
+    checks.finish(GENERAL, name_seen=True)
     assert archive.channel_name(1) == "quotes it"
 
 

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
@@ -12,9 +13,14 @@ import pytest
 from icearchive.capture import check as check_module
 from icearchive.capture.check import Check
 from icearchive.capture.reader import MAX_TRIES, Outcome, Report
-from icearchive.capture.source import RateLimitedError, SourceUnavailableError
-from icearchive.model import Channel
-from icearchive.store.archive import Archive
+from icearchive.capture.source import (
+    Malformed,
+    MessageGoneError,
+    RateLimitedError,
+    SourceUnavailableError,
+)
+from icearchive.model import Channel, Message
+from icearchive.store.archive import Archive, StoreError
 from icearchive.store.checks import Checks
 from tests.fixture_source import Crash, FixtureSource
 from tests.pg import Conn
@@ -139,7 +145,11 @@ def test_nothing_happened(archive: Archive, start: Runner, check: CheckRunner) -
     asked = len(server.log)
     report = check(server)
     assert report.messages_deleted == {}
-    assert not [q for q in server.log[asked:] if q.startswith("message")]
+    assert server.log[asked:] == [
+        "may see content",
+        "channels",
+        *(f"before {GENERAL} {before}" for before in (None, 5, 3)),
+    ]
     assert contents(archive, GENERAL) == truth(server)
 
 
@@ -162,6 +172,10 @@ def test_a_check_ends_where_the_backfill_has_not_been(archive: Archive, check: C
     archive.save_message(server.current(GENERAL)[5], "live")
     remove(server, 6)
     assert check(server).messages_deleted == {GENERAL: 1}
+    gone, may_read = f"message {GENERAL} 6", f"may read {GENERAL}"
+    page = f"before {GENERAL} None"
+    assert server.log == ["may see content", "channels", page, gone, may_read, gone]
+    assert archive.stored_ids(GENERAL) == [4, 5]
     assert not owed(archive)
     assert not archive.cursor(GENERAL).backfill_done
 
@@ -229,6 +243,59 @@ def test_an_answer_about_another_message(
     monkeypatch.setattr(server, "message", lambda channel_id, _: ask(channel_id, 3))
     assert check(server).channels == {GENERAL: Outcome.FAILED}
     assert contents(archive, GENERAL) == before
+    # Nor does a message that is there stand for one that isn't.
+    monkeypatch.setattr(server, "message", lambda channel_id, _: ask(channel_id, 5))
+    report = check(server)
+    assert report.channels == {GENERAL: Outcome.FAILED}
+    assert report.holes == 0
+    assert owed(archive)
+
+
+def test_the_permission_is_missing_only_for_the_question(
+    archive: Archive, start: Runner, check: CheckRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever Discord says without the permission, "unknown message" must be said with it."""
+    server = make_server()
+    start(server)
+    server.left_out = {6}
+    ask, answers = server.message, 0
+
+    async def wrong_at_first(channel_id: int, message_id: int) -> Message | Malformed:
+        nonlocal answers
+        answers += 1
+        if answers == 1:
+            raise MessageGoneError(message_id)
+        return await ask(channel_id, message_id)
+
+    monkeypatch.setattr(server, "message", wrong_at_first)
+    report = check(server)
+    assert (report.messages_deleted, report.holes) == ({}, 1)
+    assert 6 in archive.stored_ids(GENERAL)
+
+
+def test_a_page_that_goes_the_wrong_way(
+    archive: Archive, start: Runner, check: CheckRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = make_server()
+    start(server)
+    ask = server.history_before
+    monkeypatch.setattr(server, "history_before", lambda channel_id, _: ask(channel_id, None))
+    assert check(server).channels == {GENERAL: Outcome.FAILED}
+    assert owed(archive)
+
+
+def test_an_outage_ends_the_pass(archive: Archive, start: Runner, check: CheckRunner) -> None:
+    """Not every channel has to wait through all the tries on its own."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(21, channel=MEDIA))
+    start(server, (GENERAL, MEDIA))
+    for n in range(MAX_TRIES + 1):
+        server.fail(server.requests + FIRST_PAGE + n, SourceUnavailableError(503))
+    report = check(server, (GENERAL, MEDIA))
+    assert report.ended_early is not None
+    assert report.channels == {GENERAL: Outcome.FAILED}
+    assert owed(archive)
+    assert owed(archive, MEDIA)
 
 
 @pytest.mark.parametrize("request_no", [None, 1, 2, FIRST_PAGE, FIRST_PAGE + 1])
@@ -348,6 +415,21 @@ def test_a_check_does_not_let_the_backfill_pass_them(
     assert archive.cursor(GENERAL).newest == newest
 
 
+def test_a_refusal_while_the_answer_is_on_its_way(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    """The answer may be older than the event nobody understood, so it takes nothing back."""
+    server = make_server()
+    start(server)
+    server.left_out = {6}
+    server.during(server.requests + FIRST_PAGE + 1, lambda: Checks(archive).unclear(GENERAL, [6]))
+    check(server)
+    assert archive.outdated_messages() == {GENERAL: (6,)}
+    assert owed(archive)
+    check(server)
+    assert archive.outdated_messages() == {}
+
+
 def test_a_message_that_was_passed_is_read_again(
     archive: Archive, start: Runner, check: CheckRunner
 ) -> None:
@@ -373,20 +455,54 @@ def test_a_channel_off_the_list(archive: Archive, start: Runner, check: CheckRun
     stored = archive.stored_ids(GENERAL)
     remove(server, 2)
     server.edit(server.current(GENERAL)[0], "edited")
-    server.post(message(8))
+    for mid in range(8, 20):
+        server.post(message(mid))
+    asked = len(server.log)
     assert check(server, ()).messages_deleted == {GENERAL: 1}
+    pages = [q for q in server.log[asked:] if q.startswith("before")]
+    # Nothing is read that is newer than what is stored, and nothing below it.
+    assert pages == [f"before {GENERAL} {before}" for before in (7, 5, 3)]
     now = contents(archive, GENERAL)
     assert sorted(now) == [mid for mid in stored if mid != 2]
     assert now[1] == "edited"
 
 
+def test_a_channel_that_could_not_be_taken_off(
+    archive: Archive, start: Runner, check: CheckRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = make_server()
+    start(server)
+    server.post(message(8))
+
+    def refuse(self: Archive, channel_id: int) -> None:
+        raise StoreError("database error 42501", "42501")
+
+    monkeypatch.setattr(Archive, "unlist", refuse)
+    check(server, ())
+    assert 8 not in archive.stored_ids(GENERAL)
+
+
+def test_a_channel_deletion_that_was_interrupted(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    server = make_server()
+    start(server)
+    server.delete_channel(GENERAL)
+    archive._mark_channel_deleted(GENERAL)
+    check(server)
+    assert archive.stored_ids(GENERAL) == []
+
+
 def test_a_deleted_channel(archive: Archive, start: Runner, check: CheckRunner) -> None:
-    server = make_server(GENERAL_CH, MEDIA_CH)
+    server = make_server(GENERAL_CH, THREAD, MEDIA_CH)
+    server.post(message(50, author=ROBIN, channel=THREAD.id))
     start(server, (GENERAL, MEDIA))
     server.delete_channel(GENERAL)
     report = check(server, (GENERAL, MEDIA))
     assert report.channels.get(GENERAL) is Outcome.DELETED
+    assert report.channels.get(THREAD.id) is Outcome.DELETED
     assert archive.stored_ids(GENERAL) == []
+    assert archive.stored_ids(THREAD.id) == []
 
 
 def test_a_channel_that_cannot_be_read_holds_up_no_other(
@@ -402,6 +518,71 @@ def test_a_channel_that_cannot_be_read_holds_up_no_other(
     assert report.channels == {GENERAL: Outcome.UNREADABLE, MEDIA: Outcome.FINISHED}
     assert archive.stored_ids(MEDIA) == [22]
     assert len(archive.stored_ids(GENERAL)) == 6
+
+
+def test_it_can_be_read_again_but_not_to_the_end(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    server = make_server()
+    start(server)
+    server.lose_access(GENERAL)
+    check(server)
+    server.regain_access(GENERAL)
+    for n in range(MAX_TRIES):
+        server.fail(server.requests + FIRST_PAGE + 1 + n, SourceUnavailableError(503))
+    assert check(server).channels == {GENERAL: Outcome.FAILED}
+    assert Checks(archive).state(GENERAL).unreadable_since is None
+
+
+# ---------- a member acts meanwhile ----------
+
+
+def test_an_opt_out_during_a_check(archive: Archive, start: Runner, check: CheckRunner) -> None:
+    server = make_server()
+    start(server)
+    server.edit(server.current(GENERAL)[4], "new words")  # Sam's
+    server.post(message(7, author=SAM))
+    server.short_pages = 100
+    server.during(server.requests + FIRST_PAGE, lambda: archive.opt_out(SAM.id))
+    assert check(server).channels == {GENERAL: Outcome.FINISHED}
+    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6]
+    assert archive.read_message(5) == {"withheld": True}
+
+
+def test_an_erasure_during_a_check(archive: Archive, start: Runner, check: CheckRunner) -> None:
+    server = make_server()
+    start(server)
+    server.edit(server.current(GENERAL)[4], "new words")
+    server.post(message(7, author=SAM))
+    server.short_pages = 100
+    server.during(server.requests + FIRST_PAGE, lambda: archive.erase(SAM.id))
+    assert check(server).channels == {GENERAL: Outcome.FINISHED}
+    assert archive.stored_ids(GENERAL) == [2, 4, 6]  # Alex's
+
+
+def test_a_thread_renamed_to_words_that_are_withheld_later(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    """During the stop a thread got its message's words as a name, and then the message's member
+    opted out and edited it. The new name must be stored before the message is compared, or it
+    looks like a rename that came after."""
+    thread = Channel(1, GUILD, "plan", "thread", GENERAL, private=False, owner_id=ROBIN.id)
+    server = make_server(GENERAL_CH, thread)
+    server.post(message(50, author=ROBIN, channel=1))
+    start(server)
+    assert archive.channel_name(1) == "plan"
+    first = server.current(GENERAL)[0]
+    assert first.author == SAM
+    server._channels[1] = replace(thread, name=first.content)
+    archive.opt_out(SAM.id)
+    server.edit(first, "new words")
+    check(server)
+    assert archive.read_message(1) == {"withheld": True}
+    archive.opt_in(SAM.id)
+    server.edit(first, "newer words", at=datetime.now(UTC) + timedelta(minutes=1))
+    check(server)
+    assert contents(archive, GENERAL)[1] == "newer words"
+    assert archive.channel_name(1) is None
 
 
 # ---------- after a restore ----------
@@ -447,7 +628,7 @@ def test_a_gap_inside_a_check(archive: Archive, start: Runner, check: CheckRunne
     server.during(server.requests + FIRST_PAGE + 1, gap)
     check(server)
     pages = [q for q in server.log[asked:] if q.startswith("before")]
-    assert len(pages) == len(set(pages)) + 1  # only the last, empty one twice
+    assert len(pages) == len(set(pages)) == 3
     assert 6 in archive.stored_ids(GENERAL)
     assert owed(archive)
     check(server)

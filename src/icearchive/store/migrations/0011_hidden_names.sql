@@ -48,5 +48,7 @@ CREATE TRIGGER channels_remember_hidden_name AFTER INSERT OR UPDATE ON channels
 
 -- Names hidden before this migration. If rights knows the thread already, this is an older archive: its row keeps
 -- the count 0, so that it doesn't look newer than it is. The day isn't known, so it is today, which is only longer.
-INSERT INTO rights.hidden_names SELECT channel_id, 1, now()::date FROM channels WHERE name_hidden ON CONFLICT DO NOTHING;
-UPDATE channels c SET name_hidings = h.hidings FROM rights.hidden_names h WHERE h.thread_id = c.channel_id;
+UPDATE channels c SET name_hidings = 1 WHERE c.name_hidden
+    AND NOT EXISTS (SELECT 1 FROM rights.hidden_names h WHERE h.thread_id = c.channel_id);
+INSERT INTO rights.hidden_names
+    SELECT channel_id, name_hidings, (now() AT TIME ZONE 'UTC')::date FROM channels WHERE name_hidings > 0;

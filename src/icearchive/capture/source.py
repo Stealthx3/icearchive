@@ -88,6 +88,14 @@ class ChannelUnreadableError(SourceError):
         self.channel_id = channel_id
 
 
+class MessageGoneError(SourceError):
+    """This one message was certainly deleted: Discord doesn't know it, in a channel it knows."""
+
+    def __init__(self, message_id: int) -> None:
+        super().__init__(f"message {_number(message_id)} was deleted")
+        self.message_id = message_id
+
+
 class AttachmentGoneError(SourceError):
     """The file was deleted, or its message was."""
 
@@ -241,6 +249,11 @@ class Source(Protocol):
         self, channel_id: int, after: int, limit: int = MAX_PAGE
     ) -> Sequence[Message | Malformed]:
         """Up to ``limit`` messages newer than ``after``, **oldest first**. Empty at the end."""
+        ...
+
+    async def message(self, channel_id: int, message_id: int) -> Message | Malformed:
+        """This one message, as it is now. Raises :class:`MessageGoneError` only if Discord says
+        that it doesn't know the message; without the permission it says something else."""
         ...
 
     async def fetch_attachment(self, attachment: Attachment, max_bytes: int) -> bytes:

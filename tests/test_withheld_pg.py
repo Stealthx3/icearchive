@@ -663,7 +663,7 @@ def test_a_restore_remembers_that_a_threads_name_is_hidden(
     checks.restored()
     for channel in (GENERAL, 1):
         checks.begin(channel)
-        checks.finish(channel)
+        checks.finish(channel, name_seen=True)
     assert edit_event(stored, edited(LATER, minutes(91)))  # the mark goes
     assert marks(pg_conn) == []
     # A post's title is a text of its own.
@@ -694,7 +694,7 @@ def restore(archive: Archive, conn: Conn, row: tuple[Any, ...] | None) -> None:
     checks.restored()
     for channel in (GENERAL, 1) if row is not None else (GENERAL,):
         checks.begin(channel)
-        checks.finish(channel)
+        checks.finish(channel, name_seen=True)
 
 
 def remembered(conn: Conn) -> list[int]:

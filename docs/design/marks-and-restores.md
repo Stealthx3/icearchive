@@ -105,7 +105,9 @@ older one. So rows that had ended come back, for the same time again.
   comes back would keep those of deleted threads for ever.
 - Without any restore: a thread is renamed to the words of its message, and the archive hasn't noticed that when the
   message is marked. It hides the name it knows, and then takes the quote for a rename. Reading the list of channels
-  regularly keeps that time short.
+  regularly keeps that time short. Two cases stay whatever else is done: a thread that wasn't in the list and comes back
+  later under the quoted words, and one renamed after the list was read. A time for when a name was read doesn't help
+  there: that reading really is later than the hiding.
 
 **A row can outlast its message's mark:** a restore counts as a new day, and a thread can be first stored after its
 message was removed, while the mark is still there. The privacy policy draft names both.

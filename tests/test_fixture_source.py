@@ -21,6 +21,7 @@ from icearchive.capture.source import (
     Malformed,
     MessageCreated,
     MessageEdited,
+    MessageGoneError,
     MessagesDeleted,
     RateLimitedError,
     Source,
@@ -350,3 +351,19 @@ def test_source_errors_refuse_text_and_hide_what_was_underneath(
         with pytest.raises(error) as caught:
             fail(careful)
         assert SECRET not in "".join(traceback.format_exception(caught.value))
+
+
+def test_one_message_is_there_or_gone_or_cannot_be_asked_for(server: FixtureSource) -> None:
+    async def run() -> None:
+        first, second = server.post(message(1)), server.post(message(2))
+        server.left_out = {first.id}
+        assert first not in await server.history_before(GENERAL, None)
+        assert await server.message(GENERAL, first.id) == first
+        server.delete(second)
+        with pytest.raises(MessageGoneError):
+            await server.message(GENERAL, second.id)
+        server.hide_history(GENERAL)
+        with pytest.raises(ChannelUnreadableError):
+            await server.message(GENERAL, second.id)
+
+    asyncio.run(run())

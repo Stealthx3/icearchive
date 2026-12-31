@@ -12,8 +12,9 @@ from typing import Any
 import psycopg
 import pytest
 
-from icearchive.capture import backfill
-from icearchive.capture.backfill import Backfill, Outcome, Report
+from icearchive.capture import reader
+from icearchive.capture.backfill import Backfill
+from icearchive.capture.reader import Outcome, Report
 from icearchive.capture.source import (
     AttachmentGoneError,
     ChannelGoneError,
@@ -417,7 +418,7 @@ def test_a_deletion_never_written_is_reported_and_found_again(
     assert report.channels == {GENERAL: Outcome.DELETION_NOT_WRITTEN}
     assert report.deletions_not_written == (GENERAL,)
     assert sum(clock.waits) > 300  # longer than any write may take
-    assert len(clock.waits) == backfill.MARK_TRIES - 1  # and one single try at the end
+    assert len(clock.waits) == reader.MARK_TRIES - 1  # and one single try at the end
     held.rollback()
     start(server)
     assert archive.open_channels() == []
@@ -449,7 +450,7 @@ def test_a_permanent_error_is_not_waited_for(
 
 
 def test_waits_stay_finite() -> None:
-    assert backfill._wait(5000) == backfill.MAX_WAIT
+    assert reader._wait(5000) == reader.MAX_WAIT
 
 
 def test_one_wrong_answer_does_not_remove_a_channel(archive: Archive, start: Runner) -> None:
@@ -499,7 +500,7 @@ def test_a_restart_before_the_deletion_was_marked(
 
 def test_rate_limits_are_waited_out(archive: Archive, start: Runner) -> None:
     server = make_server()
-    limits = backfill.MAX_TRIES + 3  # a rate limit is not a failure
+    limits = reader.MAX_TRIES + 3  # a rate limit is not a failure
     for n in range(FIRST_PAGE, FIRST_PAGE + limits):
         server.fail(n, RateLimitedError(7.5))
     clock = Clock()
@@ -510,7 +511,7 @@ def test_rate_limits_are_waited_out(archive: Archive, start: Runner) -> None:
 
 def test_an_outage_ends_the_channel_for_this_run_only(archive: Archive, start: Runner) -> None:
     server = make_server()
-    for n in range(FIRST_PAGE + 1, FIRST_PAGE + 1 + backfill.MAX_TRIES):
+    for n in range(FIRST_PAGE + 1, FIRST_PAGE + 1 + reader.MAX_TRIES):
         server.fail(n, SourceUnavailableError(503))
     clock = Clock()
     assert start(server, clock=clock).channels == {GENERAL: Outcome.FAILED}
@@ -617,7 +618,7 @@ def test_a_discord_outage_keeps_the_report(archive: Archive, start: Runner) -> N
     server = make_server(GENERAL_CH, MEDIA_CH)
     start(server)
     archive._mark_channel_deleted(GENERAL)
-    for n in range(1, backfill.MAX_TRIES + 1):
+    for n in range(1, reader.MAX_TRIES + 1):
         server.fail(server.requests + n, SourceUnavailableError(503))
     calls = 0
     redact = Archive.redact_channel
@@ -704,7 +705,7 @@ def test_one_bad_file_holds_nothing_up(archive: Archive, start: Runner, pg_conn:
     server = make_server(messages=0)
     server.post(message(1, attachments=(image(5001),)))
     server.post(message(2, attachments=(image(5002),)))
-    for n in range(FIRST_PAGE + 1, FIRST_PAGE + 1 + backfill.FILE_TRIES):
+    for n in range(FIRST_PAGE + 1, FIRST_PAGE + 1 + reader.FILE_TRIES):
         server.fail(n, SourceUnavailableError(500))
     report = start(server)
     assert report.channels == {GENERAL: Outcome.FINISHED}
@@ -821,7 +822,7 @@ def test_words_from_an_opt_out_are_never_read(archive: Archive, start: Runner) -
 
 def _outage(server: FixtureSource, request: int) -> None:
     """Discord stops answering at that request of the next run."""
-    for n in range(backfill.MAX_TRIES):
+    for n in range(reader.MAX_TRIES):
         server.fail(server.requests + request + n, SourceUnavailableError(503))
 
 

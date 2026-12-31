@@ -164,11 +164,23 @@ class Checks:
                 (before_id, channel_id),
             )
 
-    def finish(self, channel_id: int) -> CheckState:
+    def finish(self, channel_id: int, name_seen: bool) -> CheckState:
         """The running check reached the channel's first message. If there was another gap
-        meanwhile, a check stays owed, since that gap. What a restore hid is shown again."""
+        meanwhile, a check stays owed, since that gap. What a restore hid is shown again.
+
+        ``name_seen``: whether the channel's current name was stored in this pass. After a restore
+        the stored name of a thread may be an old one, and then it stays hidden until the thread
+        is renamed."""
         a = self._archive
         with a._write():
+            if not name_seen:
+                a._execute(
+                    "UPDATE channels c SET name_hidden = true FROM capture_checks k"
+                    " WHERE c.channel_id = %s AND k.channel_id = c.channel_id"
+                    " AND c.kind = 'thread' AND NOT c.name_hidden"
+                    " AND k.started_at IS NOT NULL AND k.restored_at IS NOT NULL",
+                    (channel_id,),
+                )
             a._execute(
                 "UPDATE capture_checks SET covered_until = started_at, owed_since = owed_again,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, unreadable_since = NULL,"
@@ -216,6 +228,17 @@ class Checks:
                 " ORDER BY k.owed_since IS NULL, k.started_at IS NULL, k.owed_since,"
                 " k.covered_until NULLS FIRST, c.channel_id",
                 (routine,),
+            )
+        ]
+
+    def refused_below(self, channel_id: int, before_id: int | None) -> list[int]:
+        """Refused messages of this channel below ``before_id``, stored or not."""
+        return [
+            int(r[0])
+            for r in self._archive._execute(
+                "SELECT message_id FROM refused_messages WHERE channel_id = %s"
+                " AND (%s::bigint IS NULL OR message_id < %s::bigint) ORDER BY message_id",
+                (channel_id, before_id, before_id),
             )
         ]
 

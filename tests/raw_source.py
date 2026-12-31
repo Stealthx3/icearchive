@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from icearchive.capture import discord_data as discord
-from icearchive.capture.source import MAX_PAGE, ChannelGoneError, ChannelList
+from icearchive.capture.source import MAX_PAGE, ChannelGoneError, ChannelList, Malformed
 from icearchive.model import Channel, Guild, Message
 from tests.fixture_source import FixtureSource
 from tests.synthetic import GUILD
@@ -48,6 +48,11 @@ class RawSource(FixtureSource):
     ) -> Sequence[Any]:
         page = await super().history_after(channel_id, after, limit)
         return discord.messages([self._raw(m) for m in page])
+
+    async def message(self, channel_id: int, message_id: int) -> Message | Malformed:
+        found = await super().message(channel_id, message_id)
+        assert isinstance(found, Message)
+        return discord.message_or_malformed(self._raw(found))
 
     def _raw_channel(self, c: Channel) -> dict[str, Any]:
         raw: dict[str, Any] = {"id": str(c.id), "type": 0, "name": c.name, "parent_id": None}

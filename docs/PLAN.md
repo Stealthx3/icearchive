@@ -171,18 +171,23 @@ is open, no real message is read. Whatever a later review adds goes here too.
 - [x] What the reviews of 31 Dec asked for: every point ticked above.
 - [x] The IDs of threads whose name was hidden are kept in `rights` (its own PR),
       so that a restore of an older backup can't bring such a name back after its mark is gone.
-- [ ] **The check after a stop**, on the fixture source ([design](design/live-engine.md)):
-  - [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
+- [x] **The check after a stop**, on the fixture source ([design](design/live-engine.md)):
+  - [x] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
         by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
         with `read_at`).
-  - [ ] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
-  - [ ] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
+  - [x] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
+  - [x] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
         stays hidden. After a restore the stored name may be an old one.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
+  - [ ] A check is owed at the program's start and at a gap, not at every pass: `owe()` moves out of `Check`.
+  - [ ] **Before live events:** a thread's name has a time of its own, "name read at", from the database's clock, taken
+        before the list of channels is asked for. An older reading never changes a name, nor counts as a rename. A
+        thread event brings no name of its own, because it may have waited; it triggers a fresh reading. (`listed_at`
+        isn't enough: events don't set it, and it decides about gaps.)
   - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
         in `due()`, which would otherwise stay first.
   - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to

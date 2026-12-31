@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The check after a stop (`icearchive.capture.check`): everything stored is compared with Discord, and what was deleted
+  there is removed. Each message is asked for on its own before it counts as deleted.
 - `[backups] archive_days`: how long archive backups are kept. The marks of withheld messages end three days after the
   last backup that could bring them back (migration 0010). An unknown section in the settings is an error now.
 - A hidden thread name stays hidden after a restore of a backup that is older than that (migration 0011).

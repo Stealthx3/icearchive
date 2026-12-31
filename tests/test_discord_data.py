@@ -14,8 +14,10 @@ from icearchive.capture.source import (
     ChannelDeleted,
     ChannelGoneError,
     ChannelUnreadableError,
+    Malformed,
     MessageCreated,
     MessageEdited,
+    MessageGoneError,
     MessagesDeleted,
     RateLimitedError,
     SourceUnavailableError,
@@ -461,6 +463,23 @@ def test_only_an_unknown_channel_is_a_deleted_one() -> None:
         assert isinstance(discord.channel_refusal(5, status, code), ChannelUnreadableError)
     for status in (401, 500, 502, 503):
         assert isinstance(discord.channel_refusal(5, status, 10003), SourceUnavailableError)
+
+
+def test_only_an_unknown_message_is_a_deleted_one() -> None:
+    gone = discord.message_refusal(5, 7, 404, 10008)
+    assert isinstance(gone, MessageGoneError)
+    assert gone.message_id == 7
+    for status, code in ((404, 0), (403, 10008), (403, 50001), (403, 50013), (400, 10008)):
+        assert isinstance(discord.message_refusal(5, 7, status, code), ChannelUnreadableError)
+    assert isinstance(discord.message_refusal(5, 7, 404, 10003), ChannelGoneError)
+    assert isinstance(discord.message_refusal(5, 7, 503, 10008), SourceUnavailableError)
+    assert isinstance(discord.message_refusal(5, 7, 429, 10008), RateLimitedError)
+
+
+def test_one_message_keeps_its_id_when_it_makes_no_sense() -> None:
+    assert discord.message_or_malformed({"id": "7"}) == Malformed(7, "no type")
+    with pytest.raises(UnexpectedDataError):
+        discord.message_or_malformed({"type": 0})
 
 
 def test_rate_limits() -> None:

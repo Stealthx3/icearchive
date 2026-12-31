@@ -49,3 +49,8 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Exclusion lists move to a `rights` schema with check values for the pepper and KEK; capture refuses to start without them or on a mismatch (`icearchive rights init`); the rights schema is backed up on its own, and a restore always uses its newest copy (coordinating session's review; by claude)
 - **2026-12-31** · change · Members'-rights defaults until the owner decides, each one setting or function: keep only an edited message's latest text; an attachment removed by an edit is removed here; mentions stored as keyed pseudonyms; bots and webhooks not captured; attachments over 100 MB or of the wrong size keep metadata only (coordinating session's review, on the owner's standing "keep pushing" instruction; questions parked for the owner)
 - **2026-12-31** · note · Migration 0002 was replaced in place (0002_capture_rights) before any database outside CI's scratch runs applied it
+- **2026-12-31** · decision · Edited messages: only the latest text is archived, no earlier versions (owner: "Keep all five", relayed by the coordinating session)
+- **2026-12-31** · decision · An attachment removed by an edit is removed from the archive too (owner)
+- **2026-12-31** · decision · Mentions of members are stored as keyed pseudonyms that erasure breaks; words of an erased member that others quoted stay, as part of the other member's message (owner)
+- **2026-12-31** · decision · Bot and webhook messages aren't captured (owner)
+- **2026-12-31** · decision · The newest opt-out and erasure lists always win over a restored backup; capture never starts without them (owner)

@@ -13,7 +13,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `keystore.author_keys` | Each author's data key, wrapped by the key-encryption key; a destroyed key keeps only its ID and time. In its own schema, backed up separately | No |
 | `author_profiles` | Profile snapshots (user name, display name, avatar), sealed | Sealed |
 | `messages` | Message metadata: channel, author, time, reply target, how it was captured | No text |
-| `message_revisions` | Every version of the content; revision 0 is the original, each edit adds one | Sealed |
+| `message_revisions` | The message's content: only the latest version (the owner's decision, 31 Dec); an edit replaces it under the next revision number | Sealed |
 | `attachments` | Attachment metadata (sealed name and description), size, type, and the sealed file's path and hash | Sealed |
 | `redactions` | What stands where a message was removed: message ID, channel, original time, reason, when | **Never** |
 | `rights.erasures` | Keyed hashes of erased members, so the bot doesn't capture them again | No ID |
@@ -87,20 +87,20 @@ the archive; Phase 3 writes the procedure.
 - **Errors say little.** Database errors surface as `StoreError` with only the SQLSTATE, and the data
   records' `repr` shows IDs only, so no member's words or values reach a log.
 
-## Members' rights defaults (until the owner decides)
+## Members' rights decisions (the owner, 31 Dec 2026)
 
-Where the plan doesn't settle a members'-rights question, capture uses the most protective option, each
-behind a single setting (`[capture]` in the settings file, `icearchive.policy.CapturePolicy`) or a
-single function, so a different answer changes one place. Chosen by the coordinating session's review,
-31 Dec; the questions are parked for the owner.
+The coordinating session's review proposed the most protective option for five members'-rights
+questions, and the owner kept all five ("Keep all five", 31 Dec 2026). Each sits behind a single setting
+(`[capture]` in the settings file, `icearchive.policy.CapturePolicy`) or a single function, so a later
+change touches one place.
 
-| Question | Default now | Where |
+| Question | Decided | Where |
 | --- | --- | --- |
-| Edited messages: keep earlier versions? | No: only the latest text is kept | `capture.keep_edit_history` |
+| Edited messages: keep earlier versions? | No: only the latest text is kept. Earlier versions aren't archived | `capture.keep_edit_history` (false) |
 | An attachment removed by an edit | Removed here too, file included | `Archive._record_edit` |
-| An erased member mentioned in others' messages | Mentions are stored as keyed pseudonyms, never the ID or a name, so erasure breaks the link. Quoted words stay an open question | `Keyring.mention`, `Archive._pseudonymize` |
-| Bots and webhooks | Not captured: they can repost an excluded member's words | `capture.capture_bots` |
-| Restoring an old backup | Exclusion lists live in the `rights` schema, backed up apart from the archive; the newest copy always wins; capture never starts without it | *Backups*, `Archive.check_rights` |
+| An erased member mentioned in others' messages | Mentions are stored as keyed pseudonyms, never the ID or a name, so erasure breaks the link. Words of theirs that others quoted stay, as part of the other member's message | `Keyring.mention`, `Archive._pseudonymize` |
+| Bots and webhooks | Not captured: they can repost an excluded member's words | `capture.capture_bots` (false) |
+| Restoring an old backup | Exclusion lists live in the `rights` schema, backed up apart from the archive; the newest opt-out and erasure lists always win over a restored backup; capture never starts without them | *Backups*, `Archive.check_rights` |
 
 ## What an opt-out does
 
@@ -119,10 +119,10 @@ single function, so a different answer changes one place. Chosen by the coordina
 1. **Messages stored before the opt-out.** Recommendation: they stay unless the member also asks for
    them to go, and the opt-out command offers that in the same step ("stop archiving me" or "stop and
    erase what's stored").
-2. **Replies and quotes by others that contain the member's words.** Recommendation: other members'
-   messages stay as their authors wrote them. A reply to a message that isn't in the archive shows as
-   a reply to "a message not in the archive". A member can ask for a specific quote to be removed,
-   handled as a moderator redaction.
+2. **Replies and quotes by others that contain the member's words.** *Quoted words stay (the owner,
+   31 Dec), as part of the other member's message.* Still open: whether a reply to a message that isn't
+   in the archive shows as a reply to "a message not in the archive" (recommended), and whether a member
+   can ask for a specific quote to be removed as a moderator redaction (recommended).
 3. **Mentions of the member in others' messages.** Recommendation: books never print Discord IDs. A
    mention of an opted-out or erased member shows as "@a member", without a name.
 

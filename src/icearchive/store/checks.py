@@ -52,22 +52,39 @@ class Checks:
         catching up reads them anyway. A named channel always counts: perhaps it was its first
         message that couldn't be stored, and only the check brings that back.
         """
+        with self._archive._write():
+            return self._archive._owe(channel_ids)
+
+    def unclear(
+        self, channel_id: int | None, message_ids: Sequence[int], deleted: bool = False
+    ) -> None:
+        """An event nobody understands, or one the database refused: something changed. What it
+        names isn't shown any more, and the channel owes a check, in one step.
+
+        ``channel_id``: None if the event didn't say. The store knows where its own messages are;
+        if that isn't enough, every channel owes a check. ``deleted``: a message that isn't stored
+        isn't missing then."""
         a = self._archive
-        ids = None if channel_ids is None else list(channel_ids)
+        ids = sorted(set(message_ids))
         with a._write():
-            return a._execute(
-                "INSERT INTO capture_checks AS k (channel_id, owed_since)"
-                " SELECT c.channel_id, now() FROM channels c WHERE c.deleted_at IS NULL"
-                " AND (%s::bigint[] IS NULL OR c.channel_id = ANY(%s::bigint[]))"
-                " AND (%s::bigint[] IS NOT NULL"
-                " OR EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id))"
-                " ORDER BY c.channel_id"
-                " ON CONFLICT (channel_id) DO UPDATE SET"
-                " owed_since = coalesce(k.owed_since, now()),"
-                " owed_again = CASE WHEN k.started_at IS NOT NULL"
-                " THEN coalesce(k.owed_again, now()) END",
-                (ids, ids, ids),
-            ).rowcount
+            for mid in ids:
+                a._lock_message(mid)
+            placed: dict[int, list[int]] = {}
+            for mid, where in a._execute(
+                "SELECT message_id, channel_id FROM messages WHERE message_id = ANY(%s)", (ids,)
+            ):
+                placed.setdefault(int(where), []).append(int(mid))
+            unplaced = sorted(set(ids) - {mid for found in placed.values() for mid in found})
+            known = a._execute(
+                "SELECT 1 FROM channels WHERE channel_id = %s", (channel_id,)
+            ).fetchone()
+            if channel_id is not None and known and not deleted:
+                placed.setdefault(channel_id, []).extend(unplaced)
+            everywhere = channel_id is None and (bool(unplaced) or not ids)
+            for where, found in sorted(placed.items()):
+                a._note_refused(where, found, (), None)
+            named = set(placed) if channel_id is None else {*placed, channel_id}
+            a._owe(None if everywhere else sorted(named))
 
     def begin(self, channel_id: int) -> CheckState:
         """Start a check, or go on with the one that is running."""

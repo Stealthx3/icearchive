@@ -158,6 +158,18 @@ class MessagesDeleted:
 
     channel_id: int
     message_ids: tuple[int, ...]
+    incomplete: bool = False  # it named more, but not in a way anybody understands
+
+
+@dataclass(frozen=True)
+class NotUnderstood:
+    """An event about messages or channels in an unexpected shape: something changed, and this is
+    all that is certain. For ``Checks.unclear``."""
+
+    channel_id: int | None
+    message_ids: tuple[int, ...]
+    deleted: bool
+    problem: str  # which field, or what kind of error; never a value
 
 
 @dataclass(frozen=True)
@@ -172,7 +184,7 @@ class Gap:
     """The connection was lost and events were missed: creations, edits and deletions."""
 
 
-Event = MessageCreated | MessageEdited | MessagesDeleted | ChannelDeleted | Gap
+Event = MessageCreated | MessageEdited | MessagesDeleted | ChannelDeleted | NotUnderstood | Gap
 
 
 @dataclass(frozen=True)

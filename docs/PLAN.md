@@ -152,9 +152,13 @@ too ([design](design/live-engine.md)).
       moves the cursor, and every report names it until the message is stored. Malformed messages in a row count
       across pages and channels. An entry without an ID in the list of channels doesn't end the run; no channel
       counts as deleted in that run.
-- [ ] With the check: a stored message whose newer version is malformed leaves its channel owed a check, and its
-      text isn't shown until that is done. IDs of malformed messages count as present. The check also reads the
-      messages in `refused_messages` again, and hands what it refuses to the store (`note_refused`), like live capture.
+- [x] A stored message whose newer version is malformed isn't shown, and leaves its channel owed a check; so does an
+      event nobody understands (`Checks.unclear`).
+- [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
+      by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
+      with `read_at`).
+- [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
+      `Checks.unclear`.
 - [ ] Later: read the cursor again after claiming the reader's lock on a new
       connection; a test that a stopped migration leaves nothing behind.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.

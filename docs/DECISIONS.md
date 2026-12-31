@@ -107,3 +107,6 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · A refused message's ID is stored in the step that moves the cursor and named in every report until the message is stored; malformed messages in a row count across pages and channels (coordinating session's ruling)
 - **2026-12-31** · change · An entry without an ID in the list of channels no longer ends the run; no channel counts as deleted in that run (coordinating session's ruling)
 - **2026-12-31** · decision · A refused message stops being named, too, once it is deleted, past the retention, or read properly and not wanted (by claude)
+- **2026-12-31** · decision · A stored message whose newer version is malformed isn't shown, and its channel owes a check; the report names it apart from messages that were never stored (coordinating session's ruling, the owner's veto open)
+- **2026-12-31** · decision · Such a message stays hidden after the check, too, until it was read properly; a check that finds the same malformed version owes no further one (by claude)
+- **2026-12-31** · decision · An event nobody understands ends nothing: what it names is hidden and its channel owes a check, or every channel if none is named (by claude)

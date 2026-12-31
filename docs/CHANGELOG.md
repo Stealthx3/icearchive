@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A stored message whose newer version nobody understands isn't shown until it was read properly, and its channel
+  owes a check. The report names it (`messages_outdated`).
 - The store part for checks (`icearchive.store.checks`, migration 0009): which channels are owed a comparison with
   Discord after a gap, and how far each has come.
 - Messages that can't be stored are remembered, and every report names them until they are (migration 0008).

@@ -20,3 +20,19 @@ CREATE TABLE capture_checks (
 -- For reading a channel's stored messages stretch by stretch, by ID. Without it every stretch would sort
 -- the whole channel.
 CREATE INDEX messages_channel_id_idx ON messages (channel_id, message_id);
+
+-- A stored message whose newer version was refused (0008) isn't shown: its text is out of date, and perhaps
+-- what the member wanted gone. Unlike a mark in rights.withheld this ends as soon as the message was read
+-- properly. Whatever shows content asks this function, in the same query; the rule about marks alone stays
+-- in is_withheld.
+CREATE OR REPLACE FUNCTION is_hidden(p_message_id bigint) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT is_withheld(p_message_id)
+        OR EXISTS (SELECT 1 FROM refused_messages r WHERE r.message_id = p_message_id)
+$$;
+COMMENT ON FUNCTION is_hidden(bigint) IS 'Must stay STABLE, for the reason given at is_withheld.';
+
+-- What was refused before this migration.
+INSERT INTO capture_checks (channel_id, owed_since)
+SELECT DISTINCT m.channel_id, now() FROM refused_messages r JOIN messages m USING (message_id)
+ON CONFLICT DO NOTHING;

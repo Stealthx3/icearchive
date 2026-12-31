@@ -38,7 +38,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Any, LiteralString
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import psycopg
 
@@ -824,12 +824,13 @@ class Archive:
 
         A thread started from a message has the message's ID, and often its words as a name. None
         while that message is withheld, and after that until the thread is renamed: the name stays
-        as it is when the message is edited (``name_hidden``, migration 0007).
+        as it is when the message is edited (``name_hidden``, migration 0007). None, too, while the
+        message has a newer version nobody understands, but no longer.
         """
         row = self._execute(
             "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
             " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
-            " AND NOT c.name_hidden AND NOT is_withheld(c.channel_id) WHERE c.channel_id = %s",
+            " AND NOT c.name_hidden AND NOT is_hidden(c.channel_id) WHERE c.channel_id = %s",
             (channel_id,),
         ).fetchone()
         if row is None or row[2] is None:
@@ -1060,14 +1061,15 @@ class Archive:
         backfill_done: bool = False,
         refused: Sequence[int] = (),
         understood: Sequence[int] = (),
+        read_at: datetime | None = None,
     ) -> Cursor:
         """Widen what was seen. It never narrows, and a finished backfill stays finished, so
         repeating or reordering calls does no harm. Call it after the messages are stored.
 
-        ``refused`` and ``understood`` as in :meth:`note_refused`. In the same transaction: a stop
-        can't leave a message behind the cursor that nobody knows of."""
+        ``refused``, ``understood`` and ``read_at`` as in :meth:`note_refused`. In the same
+        transaction: a stop can't leave a message behind the cursor that nobody knows of."""
         with self._write():
-            self._note_refused(channel_id, refused, understood)
+            self._note_refused(channel_id, refused, understood, read_at)
             self._execute(
                 "INSERT INTO capture_cursors AS c"
                 " (channel_id, oldest_message_id, newest_message_id, backfill_done)"
@@ -1080,39 +1082,113 @@ class Archive:
         return self.cursor(channel_id)
 
     def note_refused(
-        self, channel_id: int, refused: Sequence[int], understood: Sequence[int]
+        self,
+        channel_id: int,
+        refused: Sequence[int],
+        understood: Sequence[int],
+        read_at: datetime | None = None,
+        passed: bool = True,
     ) -> None:
         """After messages were read: remember those that couldn't be stored, and forget those that
-        were read properly this time, whether the archive wanted them or not."""
+        were read properly this time, whether the archive wanted them or not. A stored message that
+        is refused has a newer version: its text isn't shown until then, and its channel owes a
+        check.
+
+        ``read_at``: :meth:`now` from before Discord was asked for them. A page can be older than a
+        refusal that came in meanwhile, and then it takes nothing back.
+        ``passed``: False if reading stopped in front of them. Then only stored ones matter; the
+        others are read again."""
         with self._write():
-            self._note_refused(channel_id, refused, understood)
+            self._note_refused(channel_id, refused, understood, read_at, passed)
 
     def _note_refused(
-        self, channel_id: int, refused: Sequence[int], understood: Sequence[int]
+        self,
+        channel_id: int,
+        refused: Sequence[int],
+        understood: Sequence[int],
+        read_at: datetime | None,
+        passed: bool = True,
     ) -> None:
-        for mid in sorted(set(refused)):
+        refused = sorted(set(refused))
+        for mid in refused:
             self._lock_message(mid)  # a deletion on its way must not come in between
-        for mid in sorted(set(refused)):
+        stored = {
+            int(r[0])
+            for r in self._execute(
+                "SELECT message_id FROM messages WHERE message_id = ANY(%s)", (refused,)
+            )
+        }
+        outdated = False
+        for mid in refused:
+            if not passed and mid not in stored:
+                continue
             # Not missing: what is deleted, past the retention, or was passed over with a gap.
-            if not self._removed(mid) and self._takes(channel_id, mid, snowflake_time(mid)):
-                self._execute(
-                    "INSERT INTO refused_messages (message_id, channel_id) VALUES (%s, %s)"
-                    " ON CONFLICT DO NOTHING",
-                    (mid, channel_id),
-                )
-        if understood:
+            if self._removed(mid) or not self._takes(channel_id, mid, snowflake_time(mid)):
+                continue
+            row = self._execute(
+                "INSERT INTO refused_messages AS r (message_id, channel_id) VALUES (%s, %s)"
+                " ON CONFLICT (message_id) DO UPDATE"
+                " SET refused_at = greatest(r.refused_at, now())"
+                " RETURNING xmax = 0",  # whether the row is new
+                (mid, channel_id),
+            ).fetchone()
+            outdated |= bool(row and row[0]) and mid in stored
+        self._understood(understood, read_at)
+        if outdated:
+            # Only the first time: a check that finds the same version again must come to an end.
+            self._owe([channel_id])
+
+    def _understood(self, message_ids: Sequence[int], read_at: datetime | None) -> None:
+        """Forget that these were refused, unless that happened after ``read_at``: then what was
+        read may be older than what was refused."""
+        if message_ids:
             self._execute(
-                "DELETE FROM refused_messages WHERE message_id = ANY(%s)", (list(understood),)
+                "DELETE FROM refused_messages WHERE message_id = ANY(%s)"
+                " AND (%s::timestamptz IS NULL OR refused_at < %s::timestamptz)",
+                (list(message_ids), read_at, read_at),
             )
 
     def refused_messages(self) -> dict[int, tuple[int, ...]]:
         """Channel → IDs of messages that were read and passed, but never stored."""
+        return self._refused_where(stored=False)
+
+    def outdated_messages(self) -> dict[int, tuple[int, ...]]:
+        """Channel → IDs of stored messages that have a newer version nobody could store. They
+        aren't shown."""
+        return self._refused_where(stored=True)
+
+    def _refused_where(self, stored: bool) -> dict[int, tuple[int, ...]]:
         found: dict[int, tuple[int, ...]] = {}
         for channel_id, message_id in self._execute(
-            "SELECT channel_id, message_id FROM refused_messages ORDER BY channel_id, message_id"
+            "SELECT r.channel_id, r.message_id FROM refused_messages r WHERE %s ="
+            " EXISTS (SELECT 1 FROM messages m WHERE m.message_id = r.message_id)"
+            " ORDER BY r.channel_id, r.message_id",
+            (stored,),
         ):
             found[int(channel_id)] = (*found.get(int(channel_id), ()), int(message_id))
         return found
+
+    def now(self) -> datetime:
+        """The database's clock. Ask before reading from Discord; see :meth:`note_refused`."""
+        return cast(datetime, self._execute("SELECT clock_timestamp()").fetchall()[0][0])
+
+    def _owe(self, channel_ids: Sequence[int] | None) -> int:
+        """Inside a write: :meth:`icearchive.store.checks.Checks.owe`. Call it last, so that rows
+        are always locked in the same order."""
+        ids = None if channel_ids is None else list(channel_ids)
+        return self._execute(
+            "INSERT INTO capture_checks AS k (channel_id, owed_since)"
+            " SELECT c.channel_id, now() FROM channels c WHERE c.deleted_at IS NULL"
+            " AND (%s::bigint[] IS NULL OR c.channel_id = ANY(%s::bigint[]))"
+            " AND (%s::bigint[] IS NOT NULL"
+            " OR EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id))"
+            " ORDER BY c.channel_id"
+            " ON CONFLICT (channel_id) DO UPDATE SET"
+            " owed_since = coalesce(k.owed_since, now()),"
+            " owed_again = CASE WHEN k.started_at IS NOT NULL"
+            " THEN coalesce(k.owed_again, now()) END",
+            (ids, ids, ids),
+        ).rowcount
 
     def stored_ids(
         self, channel_id: int, after: int = 0, before: int | None = None, limit: int = 1000
@@ -1236,7 +1312,8 @@ class Archive:
     # outlives its message, so an old archive backup doesn't show them again.
     #
     # Whether a message is withheld is decided in one place, the SQL function `is_withheld`
-    # (migration 0006). Whatever reads content asks it **in the same query** as the content:
+    # (migration 0006). Whatever reads content asks `is_hidden` (migration 0009), which adds the
+    # messages with a newer version nobody understands, **in the same query** as the content:
     # between two queries the mark could go, and the old words would slip through. For the same
     # reason the function must stay STABLE (migration 0007 says why).
 
@@ -1300,6 +1377,7 @@ class Archive:
         source: str,
         attachment_data: dict[int, bytes] | None = None,
         content_known: bool = False,
+        read_at: datetime | None = None,
     ) -> bool:
         """Store a message with its attachments; return whether anything was stored.
 
@@ -1310,6 +1388,10 @@ class Archive:
 
         ``content_known``: the caller made sure that the bot could see the content when it got this
         version. Without that a blank message isn't stored, and replaces nothing.
+
+        ``read_at`` as in :meth:`note_refused`; None for an event. A message that is stored here
+        isn't refused any more. If it was refused after ``read_at``, it is hidden and its channel
+        owes a check, because this version may be the older one.
 
         Raises :class:`ChannelNotStoredError` when the channel has to be saved first.
         """
@@ -1355,13 +1437,22 @@ class Archive:
                 ),
             ).fetchone()
             if row is None:
-                return self._store_newer_version(msg, key, payload, attachment_data, written)
+                newer = self._store_newer_version(msg, key, payload, attachment_data, written)
+                if newer:
+                    self._understood([msg.id], read_at)
+                return newer
             self._lift_mark(msg.id)
             self._seal_revision(msg.id, 0, None, key, payload)
             for att in msg.attachments:
                 data = (attachment_data or {}).get(att.id)
                 self._insert_attachment(msg.id, att, key, data, written)
             self._apply_early_edit(msg, key)
+            self._understood([msg.id], read_at)
+            refused = self._execute(
+                "SELECT 1 FROM refused_messages WHERE message_id = %s", (msg.id,)
+            ).fetchone()
+            if refused is not None:
+                self._owe([msg.channel_id])
         return True
 
     def _store_newer_version(
@@ -1447,7 +1538,7 @@ class Archive:
                 " JOIN messages m USING (message_id)"
                 " WHERE m.channel_id = %s AND a.attachment_id > %s"
                 " AND coalesce(a.size_bytes, 0) <= %s"
-                " AND NOT is_withheld(m.message_id)"
+                " AND NOT is_hidden(m.message_id)"
                 " AND ((a.fetch_state = 'waiting' AND coalesce(a.fetch_next_at, now()) <= now())"
                 " OR (a.fetch_state = 'too_large' AND a.fetch_cap < %s))"
                 " ORDER BY a.attachment_id LIMIT %s",
@@ -1503,7 +1594,7 @@ class Archive:
             str(r[0]): int(r[1])
             for r in self._execute(
                 "SELECT fetch_state, count(*) FROM attachments WHERE fetch_state <> 'stored'"
-                " AND NOT is_withheld(message_id)"
+                " AND NOT is_hidden(message_id)"
                 " GROUP BY fetch_state ORDER BY fetch_state"
             )
         }
@@ -1528,7 +1619,7 @@ class Archive:
             self._lock_message(message_id)
             row = self._execute(
                 "SELECT size_bytes FROM attachments WHERE attachment_id = %s AND message_id = %s"
-                " AND blob_path IS NULL AND NOT is_withheld(message_id) FOR UPDATE",
+                " AND blob_path IS NULL AND NOT is_hidden(message_id) FOR UPDATE",
                 (attachment_id, message_id),
             ).fetchone()
             if row is None or not self._file_fits(data, row[0]):
@@ -1653,6 +1744,7 @@ class Archive:
                     message_id, author, edited_at, key, payload, attachment_ids
                 )
             self._record_edit(message_id, edited_at, key, payload, attachment_ids)
+            self._understood([message_id], None)
         return True
 
     def _save_early_edit(
@@ -1803,9 +1895,11 @@ class Archive:
 
         Of a withheld message it returns only ``{"withheld": True}``: a book treats it like a
         removed one, and the member's own export tells them that it is withheld, and why.
+        ``until_understood`` is added if only a newer version nobody understands hides it.
         """
         row = self._execute(
-            "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key, is_withheld(r.message_id)"
+            "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key,"
+            " is_withheld(r.message_id), is_hidden(r.message_id)"
             " FROM message_revisions r JOIN keystore.author_keys k USING (key_id)"
             " WHERE r.message_id = %s ORDER BY r.revision DESC LIMIT 1",
             (message_id,),
@@ -1814,6 +1908,8 @@ class Archive:
             return None
         if row[4]:
             return {"withheld": True}
+        if row[5]:
+            return {"withheld": True, "until_understood": True}
         opened = crypto.open_sealed(
             self._open(str(row[2]), row[3]),
             bytes(row[1]),
@@ -1829,7 +1925,7 @@ class Archive:
 
     def read_attachment(self, attachment_id: int) -> bytes | None:
         row = self._execute(
-            "SELECT a.blob_path, k.key_id::text, k.wrapped_key, is_withheld(a.message_id)"
+            "SELECT a.blob_path, k.key_id::text, k.wrapped_key, is_hidden(a.message_id)"
             " FROM attachments a"
             " JOIN keystore.author_keys k USING (key_id) WHERE a.attachment_id = %s",
             (attachment_id,),

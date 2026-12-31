@@ -35,6 +35,9 @@ read without it: Discord would send every message with empty text, no embeds and
    stored. A message with neither text, files nor embeds, new or edited, counts only if the intent was
    there before and after it was read. Then the member really emptied it, and the old words go. For one that
    comes as an event, ask for the intent and read the message again;
+   **A message in a shape nobody understands is there**: its ID counts as present, and it is never taken for
+   deleted. If it is stored, its text isn't shown until it was read properly (`note_refused`), also after this
+   check is done;
 5. write the position. Consecutive pages overlap by one message.
 
 If many messages turn out to be deleted, nothing pauses: each was confirmed on its own. The log warns loudly,
@@ -79,6 +82,7 @@ reader (catching up, checking, backfilling) works beside them on its own databas
 | Event for a message past the retention, or of an excluded member | the store refuses it (built) |
 | **New message while catching up isn't finished** | stored, but `newest` doesn't move: it means "everything up to here was read". Live events move it only once the channel has caught up since the last gap |
 | Unknown channel | drop the event, list the channels again (once a minute* at most), select again; a newly selected channel is backfilled |
+| **An event nobody understands**, or one the database refuses | `Checks.unclear`: the messages it names aren't shown, and their channel owes a check; every channel, if nothing says which. The same for the rest of a bulk deletion with an unusable ID; its other messages are deleted at once |
 | Channel or thread deleted | confirmed (gone from its history **and** from a fresh channel list), then marked |
 | `Gap`, or more than 10,000* events waiting | every channel owes catching up and a check |
 

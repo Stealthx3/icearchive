@@ -151,6 +151,15 @@ the archive; Phase 3 writes the procedure.
 - **A message that was passed is remembered** (`refused_messages`: its ID, its channel, a time), whether nobody
   understood it or the database refused it. That happens in the step that moves the cursor. Every report names it
   (`messages_not_stored`) until it was read properly, was deleted, or is past the retention.
+- **If the refused message is stored in an older version,** that text is out of date, and perhaps what its member
+  wanted gone. In the same step it stops being shown (`is_hidden`, together with its files and the name of a thread
+  started from it), and its channel owes a check. The report names it apart (`messages_outdated`). It is shown again
+  once the message was read properly, or a newer version was stored; not because a check ended. A page that was
+  asked for before the refusal takes nothing back (`read_at`).
+- **An event nobody understands** isn't an error, which would end the stream, but says what is certain
+  (`NotUnderstood`), and `Checks.unclear` acts on it: the messages it names are hidden, their channel owes a check.
+  Without a channel, and with nothing stored to tell, every channel owes one. In a bulk deletion the usable IDs are
+  deleted, and the channel owes a check for the rest (`incomplete`).
 - **An entry without an ID in the list of channels** could be any channel that seems to be missing. The run goes on,
   and no channel counts as deleted in it.
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't

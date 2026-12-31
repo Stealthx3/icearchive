@@ -115,8 +115,7 @@ class Checks:
             # and right: the thread may have been renamed since. (Where this hides a name, the
             # trigger counts once more.)
             a._execute(
-                "UPDATE channels c SET name_hidden = true, name_hidings = h.hidings,"
-                " sealed_name = NULL, name_key_id = NULL"
+                "UPDATE channels c SET name_hidden = true, name_hidings = h.hidings"
                 " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
                 " AND c.name_hidings < h.hidings"
             )

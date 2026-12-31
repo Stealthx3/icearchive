@@ -14,6 +14,7 @@ from icearchive.model import Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive
+from icearchive.store.checks import Checks
 from tests.pg import KEYRING, Conn, blocked, count, in_thread
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, image, message
 from tests.test_backfill_pg import Runner, make_server
@@ -594,6 +595,22 @@ def test_a_mark_without_message_or_record(
             "INSERT INTO restores VALUES (now() - %s::interval)", (timedelta(days=restored),)
         )  # the last one counts
     assert stored.expire_marks(35) == gone
+
+
+@pytest.mark.parametrize("brought_back", ["an older table", "none"])
+def test_a_second_restore_only_makes_it_later(
+    stored: Archive, pg_conn: Conn, brought_back: str
+) -> None:
+    """The backup holds the notes from back then, or none at all. The restore itself counts."""
+    marked(stored, pg_conn)
+    pg_conn.execute("DELETE FROM messages WHERE message_id = 1")
+    if brought_back == "an older table":
+        pg_conn.execute("INSERT INTO restores VALUES (now() - interval '40 days')")
+    Checks(stored).restored()
+    assert stored.expire_marks(35) == 0
+    assert marks(pg_conn) == [1]
+    pg_conn.execute("UPDATE restores SET restored_at = restored_at - interval '37 days'")
+    assert stored.expire_marks(35) == 1
 
 
 def test_a_threads_name_stays_hidden_after_the_mark(stored: Archive, pg_conn: Conn) -> None:

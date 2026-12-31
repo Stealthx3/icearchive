@@ -1,6 +1,6 @@
 # Design: when marks end, and what a restore hides
 
-Status: **draft** by the IceArchive session, for the coordinating session. Built on migration 0009.
+Status: **approved 31 Dec 2026** by the coordinating session, the owner's veto open. Built on migration 0009.
 
 **Promise.** The number of a withheld message is kept only while an archive backup can still hold its old words.
 After a restore, nothing of a channel is shown before the channel was compared with Discord.
@@ -22,7 +22,8 @@ Deleting a mark shows nothing: a thread's hidden name stays hidden by itself (`n
 
 **The setting:** `[backups] archive_days = 35`. It must be at least what the backup service really keeps. If it is
 too small, a restore can show words that a member replaced. An unknown key in `[backups]` is an error, because a
-misspelt one would silently mean 35. Lower it only once the older backups are gone.
+misspelt one would silently mean 35. Lower it only once the older backups are gone. Raising it later doesn't bring
+back marks that already ended, so set it before the first real message (for the operator's guide, too).
 
 **The job** runs daily with the orphan sweep and the retention (schedule: with the live engine). So a mark is gone
 at the latest two days after the backups are: 37 days with the default. The privacy policy draft says so.
@@ -37,7 +38,9 @@ else. In one step, for every channel and thread that isn't deleted:
 - **a check that was running in the backup starts again from the newest message.** Its stored position would skip
   everything above it, and that is where the newest deletions are.
 
-It also notes the time (`restores`), for the second row of the table above.
+It also notes the time (`restores`), for the second row of the table above. The latest one counts. With none noted,
+such a mark stays. A second restore may bring back an older `restores` table, or none; because `restored()` adds its
+own time, that only makes the marks end later, never earlier.
 
 `is_hidden` covers it, so text and files need nothing new. `read_message` says `until_checked`. A thread's name is
 hidden too, by its own channel. Messages stored during that time are hidden with the rest, and their files wait.
@@ -49,7 +52,7 @@ A channel that can't be read stays hidden; `status` shows since when it has been
   the command (Phase 3). Until then nobody calls `restored()`.
 - Profiles belong to no channel. An older name can be stored after a restore until the member's next message is read.
 
-## Open for the coordinating session
+## Decided
 
-1. The second row of the table goes beyond the ruling's query, which would keep such a mark for ever.
-2. `restores` holds nothing but times.
+- The second row of the table, and `restores`, which holds nothing but times (coordinating session).
+- A check that was running in the backup starts again (coordinating session).

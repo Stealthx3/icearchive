@@ -665,11 +665,11 @@ def test_a_stop_at_every_request_and_every_write(archive: Archive, pg_conn: Conn
 
 def test_stopped_again_and_again_it_still_finishes(archive: Archive, start: Runner) -> None:
     """Every start gets a little further, on the same database."""
-    server = make_server(messages=20)
+    server = make_server(messages=40)
     starts, finished = 0, False
     while not finished and starts < 30:
         starts += 1
-        server.fail(server.requests + 7, Crash())
+        server.fail(server.requests + 14, Crash())
         with suppress(Crash):
             start(server)
             finished = True

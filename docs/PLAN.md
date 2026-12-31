@@ -114,6 +114,10 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
       Only an empty page ends a channel; when the **first** page is empty, the history permission is
       checked before the channel is marked finished. Tested by stopping at every request and every
       store write.
+- [ ] Before the live engine, from the backfill's review (its own PR): one run at a time; unlist a channel the
+      bot can't see; one bad file or message doesn't hold up its channel; file sizes and refused files; a
+      count of missing files; a channel put back on the list is captured from that moment; a second busy
+      server stopped at every step of the second run.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.

@@ -73,9 +73,15 @@ class StoreError(Exception):
 
     @classmethod
     def of(cls, exc: psycopg.Error) -> StoreError:
-        if exc.sqlstate is None:
-            return cls("database connection lost")
+        # No SQLSTATE: the connection itself. 08: connection errors. 57P: the server is stopping,
+        # starting, or ended this session.
+        if exc.sqlstate is None or exc.sqlstate.startswith(("08", "57P")):
+            return ConnectionLostError("database connection lost", exc.sqlstate)
         return cls(f"database error {exc.sqlstate}", exc.sqlstate, exc.sqlstate in _RETRYABLE)
+
+
+class ConnectionLostError(StoreError):
+    """No connection to the database, or not any more. Try again on a new one."""
 
 
 class CommitUnknownError(StoreError):
@@ -610,18 +616,25 @@ class Archive:
             "deleted_on_discord",
         )
 
+    def unfinished_deletions(self) -> list[int]:
+        """Channels marked deleted that still have messages, or threads not marked yet."""
+        return [
+            int(r[0])
+            for r in self._execute(
+                "SELECT c.channel_id FROM channels c WHERE c.deleted_at IS NOT NULL AND ("
+                " EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id)"
+                " OR EXISTS (SELECT 1 FROM channels t WHERE t.parent_id = c.channel_id"
+                " AND t.kind = 'thread' AND t.deleted_at IS NULL)) ORDER BY c.channel_id"
+            )
+        ]
+
     def finish_deleted_channels(self) -> int:
         """Finish channel deletions that were interrupted; return how many messages were removed.
 
-        For start-up and the periodic run.
+        For start-up and the periodic run. Stops at the first that fails; a caller that wants to go
+        on with the others calls :meth:`redact_channel` for each of :meth:`unfinished_deletions`.
         """
-        unfinished = self._execute(
-            "SELECT c.channel_id FROM channels c WHERE c.deleted_at IS NOT NULL AND ("
-            " EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id)"
-            " OR EXISTS (SELECT 1 FROM channels t WHERE t.parent_id = c.channel_id"
-            " AND t.kind = 'thread' AND t.deleted_at IS NULL)) ORDER BY c.channel_id"
-        ).fetchall()
-        return sum(self.redact_channel(int(r[0])) or 0 for r in unfinished)
+        return sum(self.redact_channel(c) or 0 for c in self.unfinished_deletions())
 
     def _mark_channel_deleted(self, channel_id: int) -> bool:
         """Mark it, and return whether it is stored. One channel per transaction, so this never

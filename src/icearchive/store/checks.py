@@ -107,7 +107,7 @@ class Checks:
                 " ORDER BY channel_id"
                 " ON CONFLICT (channel_id) DO UPDATE SET"
                 " owed_since = coalesce(k.owed_since, now()), restored_at = now(),"
-                " covered_until = NULL"
+                " owed_again = NULL, started_at = NULL, before_id = NULL, covered_until = NULL"
             )
 
     def begin(self, channel_id: int) -> CheckState:

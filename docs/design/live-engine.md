@@ -14,6 +14,19 @@ only when that check exists and is tested. Made-up text on the test server may c
 stop, and Discord keeps no list of deletions we could ask for. So the length of the stop doesn't matter;
 only comparing the whole stored history finds them all.
 
+**Malformed messages: two rules side by side.**
+
+| | Reading what is new (backfill, catching up) | The check |
+| --- | --- | --- |
+| Asks | what does the message say? | is the message still there? |
+| Needs | the content | the ID |
+| More than two on a page, or in a row | stops in front of them, and the cursor doesn't pass. Discord's format has rather changed | goes on, because the IDs are enough to find deletions |
+| Each of them | nothing stored | a stored one isn't shown until it was read properly; one that isn't stored is remembered by its ID |
+
+The check moves no cursor, so it never helps the reading past them. And with more than two it doesn't end as *finished*
+but as *not understood*, with their number in the report. The check itself is done then: every deletion was found, and
+what nobody understands is hidden. So it isn't owed again for the same messages.
+
 **Off the admin's list** a channel is checked, too: it loses what was deleted and gets newer versions of what is
 stored, but no message the archive lacks.
 

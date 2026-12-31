@@ -67,7 +67,8 @@ def truth(server: FixtureSource, channel_id: int = GENERAL) -> dict[int, object]
 
 
 def remove(server: FixtureSource, *ids: int, channel_id: int = GENERAL) -> None:
-    server.delete(*[m for m in server.current(channel_id) if m.id in ids])
+    if ids:
+        server.delete(*[m for m in server.current(channel_id) if m.id in ids])
 
 
 def owed(archive: Archive, channel_id: int = GENERAL) -> bool:
@@ -94,6 +95,25 @@ def test_deletions_during_a_stop(
     assert report.messages_deleted == {GENERAL: len(gone)}
     assert contents(archive, GENERAL) == truth(server)
     assert not owed(archive)
+
+
+@pytest.mark.parametrize("page", [2, 3])
+@pytest.mark.parametrize("gone", [*((n,) for n in range(1, 8)), *((n, n + 1) for n in range(1, 7))])
+def test_a_deletion_at_the_edge_of_a_page(
+    archive: Archive, start: Runner, check: CheckRunner, page: int, gone: tuple[int, ...]
+) -> None:
+    """Pages don't overlap. Each message is once the last of a page or the first of the next, and
+    so is each pair. What lies below the newest page is deleted while that page is on its way."""
+    server = make_server(messages=7)
+    start(server)
+    server.short_pages = page
+    lowest = 8 - page  # of the newest page
+    remove(server, *(n for n in gone if n >= lowest))
+    below = [n for n in gone if n < lowest]
+    server.during(server.requests + FIRST_PAGE, lambda: remove(server, *below))
+    report = check(server)
+    assert report.messages_deleted == {GENERAL: len(gone)}
+    assert contents(archive, GENERAL) == truth(server)
 
 
 def test_edits_and_new_messages_during_a_stop(
@@ -257,17 +277,51 @@ def test_malformed_messages_are_there(archive: Archive, start: Runner, check: Ch
     odd = spoil(server, GENERAL, 4, 5, 6)
     remove(server, odd_id(GENERAL, 1))
     report = check(server)
-    assert report.channels == {GENERAL: Outcome.FINISHED}
+    assert report.channels == {GENERAL: Outcome.NOT_UNDERSTOOD}
+    assert report.messages_refused == {GENERAL: 3}
+    assert report.messages_outdated == {GENERAL: tuple(odd)}
     assert report.messages_deleted == {GENERAL: 1}
-    assert archive.outdated_messages() == {GENERAL: tuple(odd)}
     assert [archive.read_message(mid) for mid in odd] == [
         {"withheld": True, "until_understood": True}
     ] * 3
     assert owed(archive)  # one more check, since these were noticed in this one
+    again = check(server)
+    assert again.channels == {GENERAL: Outcome.NOT_UNDERSTOOD}  # also if that is known already
+    assert not owed(archive)  # but it must come to an end
     server.spoiled.clear()
-    check(server)
+    assert check(server).channels == {GENERAL: Outcome.FINISHED}
     assert archive.outdated_messages() == {}
     assert contents(archive, GENERAL) == truth(server)
+
+
+def test_three_in_a_row_across_pages_count_too(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    server = raw_server(GENERAL_CH, messages=6)
+    start(server)
+    server.short_pages = 1
+    spoil(server, GENERAL, 3, 4)
+    assert check(server).channels == {GENERAL: Outcome.FINISHED}
+    spoil(server, GENERAL, 5)
+    assert check(server).channels == {GENERAL: Outcome.NOT_UNDERSTOOD}
+
+
+def test_a_check_does_not_let_the_backfill_pass_them(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    """Reading what is new still stops in front of them, also after a check has seen them."""
+    server = raw_server(GENERAL_CH, messages=3)
+    start(server)
+    newest = archive.cursor(GENERAL).newest
+    for n in (4, 5, 6):
+        server.post(message(odd_id(GENERAL, n)))
+    odd = spoil(server, GENERAL, 4, 5, 6)
+    report = check(server)
+    assert report.channels == {GENERAL: Outcome.NOT_UNDERSTOOD}
+    assert report.messages_not_stored == {GENERAL: tuple(odd)}
+    assert archive.cursor(GENERAL).newest == newest
+    assert start(server).channels == {GENERAL: Outcome.FAILED}
+    assert archive.cursor(GENERAL).newest == newest
 
 
 def test_a_message_that_was_passed_is_read_again(

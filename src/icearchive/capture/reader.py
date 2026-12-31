@@ -59,6 +59,9 @@ CLOCKS_APART = timedelta(hours=1)  # Discord's time and this machine's; more is 
 
 class Outcome(Enum):
     FINISHED = "finished"  # everything readable is stored; see also the report's counts
+    # A check only: compared to the end, but more messages than the backfill would pass were in a
+    # shape nobody understands. The report names how many; stored ones among them aren't shown.
+    NOT_UNDERSTOOD = "not understood"
     DELETED = "deleted"
     DELETION_BEGUN = "deletion begun"  # takes nothing new, but messages are still stored
     DELETION_NOT_WRITTEN = "deletion not written"  # deleted, but the store doesn't know yet
@@ -146,6 +149,15 @@ class Reader:
         for channel in await self._try_to_store("unlisting", Archive.stored_channels) or ():
             if channel.listed and not is_listed(channel, frozenset(self.listed)):
                 await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
+
+    async def _name_refused(self) -> None:
+        """Every report names what isn't stored, or not shown, because nobody understands it."""
+        self.report.messages_not_stored = (
+            await self._try_to_store("refused messages", Archive.refused_messages) or {}
+        )
+        self.report.messages_outdated = (
+            await self._try_to_store("outdated messages", Archive.outdated_messages) or {}
+        )
 
     async def _settle_outcomes(self) -> None:
         """Say of a deleted channel what is true now, at the end of the run."""

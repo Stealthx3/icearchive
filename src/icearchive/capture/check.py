@@ -14,7 +14,7 @@ look like a missing one.
 
 **A message in a shape nobody understands is there.** It is never taken for deleted, and many of
 them don't stop a check, as they stop the backfill: the older messages must still lose what was
-deleted.
+deleted. Such a channel doesn't end as finished, though, but as not understood.
 
 **Off the admin's list** a channel loses what was deleted and gets newer versions of what is
 stored, but no message that the archive doesn't have.
@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Concatenate, ParamSpec, TypeVar
 
 from icearchive.capture.channels import is_listed
-from icearchive.capture.reader import Outcome, Page, Reader
+from icearchive.capture.reader import MAX_MALFORMED, Outcome, Page, Reader
 from icearchive.capture.source import (
     ChannelGoneError,
     ChannelUnreadableError,
@@ -74,6 +74,7 @@ class Check(Reader):
             for channel_id in again:
                 await self._mark_deleted(channel_id, tries=1)
             await self._settle_outcomes()
+            await self._name_refused()
 
     async def _checks(
         self, call: Callable[Concatenate[Checks, P], T], *args: P.args, **kwargs: P.kwargs
@@ -86,7 +87,7 @@ class Check(Reader):
         if channel.is_thread and channel.parent_id in self._deleted:
             return Outcome.DELETED
         try:
-            await self._compare(channel, state, seen)
+            understood = await self._compare(channel, state, seen)
         except ChannelGoneError as gone:
             if not await self._certainly_deleted(channel.id, gone):
                 await self._checks(Checks.unreadable, channel.id)
@@ -109,11 +110,21 @@ class Check(Reader):
                     channel.id,
                     deleted,
                 )
+        if not understood:
+            log.warning(
+                "channel %s was compared to its end, but %s messages can't be understood",
+                channel.id,
+                self.report.messages_refused.get(channel.id, 0),
+            )
+            return Outcome.NOT_UNDERSTOOD
         return Outcome.FINISHED
 
     async def _compare(
         self, channel: StoredChannel, state: CheckState, seen: Channel | None
-    ) -> None:
+    ) -> bool:
+        """Returns False if too many messages were in a shape nobody understands, by the measure
+        that stops the backfill: more than two on one page, or in a row."""
+        row, understood = 0, True
         before = (await self._checks(Checks.begin, channel.id)).before_id
         cursor = await self._store(Archive.cursor, channel.id)
         unreadable = state.unreadable_since is not None
@@ -136,6 +147,11 @@ class Check(Reader):
             if len(stored) == STORED_AT_ONCE:  # there may be more that wasn't read before asking
                 lowest = max(lowest, min(stored))
             page = [m for m in page if m.id >= lowest]
+            if sum(isinstance(m, Malformed) for m in page) > MAX_MALFORMED:
+                understood = False
+            for one in page:
+                row = row + 1 if isinstance(one, Malformed) else 0
+                understood = understood and row <= MAX_MALFORMED
             await self._newer(channel, page, stored, read_at)
             for mid in sorted(known - {m.id for m in page}, reverse=True):
                 if mid >= lowest:
@@ -153,6 +169,7 @@ class Check(Reader):
                 None if is_listed(seen, frozenset(self.listed)) else False,
             )
         await self._checks(Checks.finish, channel.id, name_seen=name_seen)
+        return understood
 
     async def _newer(
         self,

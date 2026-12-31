@@ -91,12 +91,7 @@ class Backfill(Reader):
             await self._mark_deleted(channel_id, tries=1)
         await self._settle_outcomes()
         self.report.passed_over = await self._try_to_store("gaps", Archive.gaps) or []
-        self.report.messages_not_stored = (
-            await self._try_to_store("refused messages", Archive.refused_messages) or {}
-        )
-        self.report.messages_outdated = (
-            await self._try_to_store("outdated messages", Archive.outdated_messages) or {}
-        )
+        await self._name_refused()
         if failed is not None:
             raise failed
 

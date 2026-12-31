@@ -973,3 +973,40 @@ def test_names_hidden_before_that_migration(
     else:
         restore(stored, pg_conn, before)
     assert stored.channel_name(1) is None
+
+
+def test_a_restore_counts_a_name_that_was_hidden_already(stored: Archive, pg_conn: Conn) -> None:
+    """Two restores: first a backup from the first hiding, then one from after the second. In
+    between, the thread's name was hidden for a new reason, which only the first restore noted."""
+    hidden_without_mark(stored, pg_conn)
+    first = backup(pg_conn)
+    stored.save_channel(RENAMED, True)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    stored.save_channel(ANOTHER, True)
+    second = backup(pg_conn)
+    assert hidings(pg_conn) == (2, 2)
+    restore(stored, pg_conn, first)
+    assert hidings(pg_conn) == (3, 3)
+    stored.save_channel(ANOTHER, True)
+    restore(stored, pg_conn, second)
+    assert stored.channel_name(1) is None
+
+
+def test_an_archive_newer_than_the_rights_tells_them(stored: Archive, pg_conn: Conn) -> None:
+    """The rights backup is from before the name was hidden, the archive's from after it."""
+    before = hidden_without_mark(stored, pg_conn)
+    after = backup(pg_conn)
+    pg_conn.execute("DELETE FROM rights.hidden_names")
+    restore(stored, pg_conn, after)
+    assert remembered(pg_conn) == [1]
+    restore(stored, pg_conn, before)
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
+
+
+def test_calling_restored_again_counts_nothing_twice(stored: Archive, pg_conn: Conn) -> None:
+    before = hidden_without_mark(stored, pg_conn)
+    restore(stored, pg_conn, before)
+    counted = hidings(pg_conn)
+    Checks(stored).restored()
+    assert hidings(pg_conn) == counted

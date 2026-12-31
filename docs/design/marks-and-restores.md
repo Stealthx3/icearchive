@@ -43,7 +43,8 @@ such a mark stays. A second restore may bring back an older `restores` table, or
 own time, that only makes the marks end later, never earlier.
 
 `is_hidden` covers it, so text and files need nothing new. `read_message` says `until_checked`. A thread's name is
-hidden too, by its own channel. Messages stored during that time are hidden with the rest, and their files wait.
+hidden too, by its own channel. Messages stored during that time are hidden with the rest;
+their files are fetched and stored as usual.
 A channel that can't be read stays hidden; `status` shows since when it has been owed a check.
 
 ## Not here

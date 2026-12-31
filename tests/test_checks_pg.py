@@ -537,9 +537,13 @@ def test_a_thread_has_no_name_until_it_was_checked(checks: Checks, archive: Arch
 
 
 def test_what_is_stored_meanwhile_is_hidden_too(checks: Checks, archive: Archive) -> None:
+    """Its file is fetched at once all the same, or it would be asked for twice."""
     checks.restored()
-    assert archive.save_message(message(6), "live")
+    assert archive.save_message(message(6, attachments=(image(5006),)), "live")
     assert archive.read_message(6) == UNCHECKED
+    assert archive.files_missing(GENERAL) == [(6, 5006)]
+    assert archive.attach_file(6, 5006, b"P" * 1024)
+    assert archive.read_attachment(5006) is None
     checks.begin(GENERAL)
     checks.finish(GENERAL)
     assert shown(archive, 6) is not None

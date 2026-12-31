@@ -179,6 +179,7 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [x] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
         stays hidden. After a restore the stored name may be an old one.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
+  - [ ] The [design](design/live-capture.md) is reviewed. Where it differs from the points below, it counts.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.

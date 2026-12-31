@@ -74,3 +74,12 @@ Then:
       keeps no text of it.
 - [ ] What an automatic moderation note holds, and whose words they are. Until then nothing of it is kept.
 - [ ] What a reply, a forwarded message and a poll look like, with and without the message content intent.
+- [ ] Does an edit's event hold the whole message: author, time written, text, all files?
+- [ ] Asked right after an event, does Discord already answer with the new state? If not, a reading that begins after a
+      refusal could still bring the old words, and must wait.
+- [ ] Do a message's events always arrive in order: written, edited, deleted?
+- [ ] After a short break, are missed events sent again, and does the library say when they aren't?
+- [ ] What arrives when the bot loses the right to see a channel, and when it gets it back?
+- [ ] What arrives when a thread is created, renamed, archived or made private?
+- [ ] When a member is banned and their messages are deleted with it, do deletion events arrive for all of them?
+- [ ] How many requests does the whole channel list take, archived threads included?

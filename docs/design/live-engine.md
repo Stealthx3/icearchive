@@ -103,6 +103,8 @@ don't wait for it. A routine check holds nothing up.
 
 ## 2. Events, and their order with the backfill
 
+In detail, and changed in places: [live capture](live-capture.md), proposed.
+
 Events are subscribed to **before** anything is read, and handled one at a time in the order they arrive. The
 reader (catching up, checking, backfilling) works beside them on its own database connection.
 

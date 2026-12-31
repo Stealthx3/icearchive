@@ -115,7 +115,7 @@ class Checks:
                 " ON CONFLICT (channel_id) DO UPDATE SET"
                 " owed_since = CASE WHEN EXCLUDED.owed_since IS NOT NULL"
                 " THEN coalesce(k.owed_since, EXCLUDED.owed_since) END,"
-                " unreadable_since = NULL,"
+                " restored_at = EXCLUDED.restored_at, unreadable_since = NULL,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, covered_until = NULL"
             )
 

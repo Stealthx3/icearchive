@@ -180,7 +180,7 @@ class Check(Reader):
     ) -> None:
         """Store what the archive lacks, and newer versions of what it has."""
         if not channel.listed:
-            page = [m for m in page if m.id in stored]
+            pass
         same = [
             m.id
             for m in page
@@ -218,7 +218,7 @@ class Check(Reader):
             await self._need_content()
             found = await self._ask_for(channel_id, message_id)
             if isinstance(found, Message) and found.is_blank:
-                pass
+                await self._need_content()
         return found, read_at
 
     async def _ask_for(self, channel_id: int, message_id: int) -> Message | Malformed | None:

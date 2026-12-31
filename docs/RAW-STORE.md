@@ -22,6 +22,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `early_deletions` | Deletions seen before their message was stored: message ID, channel, reason | No |
 | `early_edits` | Edits seen before their message was stored, sealed with the author's key | Sealed |
 | `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
+| `rights.withheld` | IDs of stored messages whose words their member replaced while opted out | No |
 | `rights.capture_gaps` | When a channel was off the list, in Discord's time | No |
 | `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
@@ -102,6 +103,13 @@ the archive; Phase 3 writes the procedure.
 - **What is never read later:** words from an opt-out, also after opting in again. A message counts by when
   it was written *and* when it was last edited; a thread's name by when the thread was started. A stored
   message keeps the text it had.
+- **Withheld words.** If a member edits a stored message and the new words may not be kept, because they had
+  opted out, the old words appear nowhere from then on: they may be what the member wanted gone. That also
+  counts for an edit from before the opt-out that the archive learns of too late. `read_message` returns only
+  that something is withheld, and its files aren't given out. The mark is the message's ID and nothing else.
+  Emptying the message counts as editing it. A message that is deleted is removed as always; its mark stays, for
+  the case that an old archive backup brings the message back.
+  The words stay sealed; an edit from after the opt-in brings the message back with its newest text.
 - **What was posted while a channel was off the admin's list** is passed over: a gap, from when a run last
   confirmed the channel as listed to when a run first saw it listed again. Both times are Discord's, never
   this machine's. It holds for the channel's threads too, except those listed by their own ID. What was

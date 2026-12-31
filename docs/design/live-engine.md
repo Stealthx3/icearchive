@@ -114,7 +114,9 @@ error's text:
 An opted-out member's files aren't asked for and don't count as tries; opting in again resumes them.
 
 **What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
-member decided not to be recorded then. An edit made then counts too. What was posted while a channel was off
+member decided not to be recorded then. An edit made then counts too, and it hides the
+older words that are stored: the live engine passes on *that* an opted-out member edited a message, and keeps
+nothing of what. What was posted while a channel was off
 the admin's list (in Discord's time, from the last run that saw it listed to the first that sees it listed
 again) is read only when the operator asks for it. An *edit* made in that time still reaches a message that is
 already stored: taking a channel off is the operator's choice about capturing, not a member's wish to be left

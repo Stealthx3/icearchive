@@ -926,7 +926,8 @@ def _nothing_claimed_falsely(archive: Archive, server: FixtureSource) -> None:
         if channel in server.channel_ids and archive.cursor(channel).backfill_done:
             stored = archive.stored_ids(channel)
             read = archive.cursor(channel).newest or 0
-            assert stored == [m.id for m in server.current(channel) if m.id <= read]
+            claimed = {m.id for m in server.current(channel) if m.id <= read}
+            assert claimed <= set(stored)  # more may be stored: noting it comes after
 
 
 def _crash() -> None:

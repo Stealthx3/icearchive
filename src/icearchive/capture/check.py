@@ -168,7 +168,7 @@ class Check(Reader):
                 seen,
                 None if is_listed(seen, frozenset(self.listed)) else False,
             )
-        await self._checks(Checks.finish, channel.id, name_seen=name_seen)
+        await self._checks(Checks.finish, channel.id, name_seen=True)
         return understood
 
     async def _newer(
@@ -180,7 +180,7 @@ class Check(Reader):
     ) -> None:
         """Store what the archive lacks, and newer versions of what it has."""
         if not channel.listed:
-            pass
+            page = [m for m in page if m.id in stored]
         same = [
             m.id
             for m in page

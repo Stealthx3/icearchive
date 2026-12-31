@@ -576,6 +576,8 @@ def test_a_thread_renamed_to_words_that_are_withheld_later(
     server._channels[1] = replace(thread, name=first.content)
     archive.opt_out(SAM.id)
     server.edit(first, "new words")
+    # Really a channel's ID is lower than its threads', so its check comes first. Not here.
+    Checks(archive).owe([GENERAL])
     check(server)
     assert archive.read_message(1) == {"withheld": True}
     archive.opt_in(SAM.id)

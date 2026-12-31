@@ -230,6 +230,13 @@ Phases 3 to 8, smallest first; their full lists stay there.
 
 - [ ] **The operator's commands** for what the store can already do: a member stops being archived, and starts again;
       a message is deleted; a member is erased.
+  - [x] `member stop`, `start` and `erase`.
+  - [ ] `message delete`, for a member or a moderator. It says so if a thread was started from the message, and hides
+        that thread's name.
+  - [ ] A list in `rights` of messages deleted on request: the store refuses them for good, and a restore removes them
+        again. Without it a restore brings them back while they are still on Discord, and a message that wasn't stored
+        yet is refused for only 24 hours. First version: it keeps the IDs for good, and the privacy policy says so.
+  - [ ] Later: an ID leaves that list once Discord has confirmed that the message is gone, and the marks' time is over.
 - [ ] **The backups and the restore command** (Phase 3): the three streams, and a restore that hides every channel until
       it is checked and erases again who was erased.
   - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.

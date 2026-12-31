@@ -23,8 +23,23 @@ def test_same_content_same_path(tmp_path: Path) -> None:
     assert store.put(b"x")[0] == store.put(b"x")[0]
 
 
+GOOD = "ab/cd/abcd" + "0" * 60 + ".bin"
+
+
 @pytest.mark.parametrize(
-    "bad", ["../etc/passwd", "ab/cd/../x.bin", "ab/x.bin", "ab/cd/x.txt", "/ab/cd/x.bin"]
+    "bad",
+    [
+        "../etc/passwd",
+        "ab/cd/../x.bin",
+        "ab/x.bin",
+        "/ab/x.bin",
+        "/etc/x.bin",
+        "/ab/cd/x.bin",
+        "ab/cd/x.txt",
+        "ab/cd/" + "0" * 64 + ".bin",  # folders don't match the name
+        GOOD.upper(),
+        GOOD + "\n",
+    ],
 )
 def test_paths_outside_refused(tmp_path: Path, bad: str) -> None:
     with pytest.raises(BlobError):

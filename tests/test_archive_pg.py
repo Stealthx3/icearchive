@@ -13,8 +13,9 @@ from typing import Any
 
 import psycopg
 import pytest
+from psycopg import sql
 
-from icearchive.crypto import new_key
+from icearchive.crypto import new_key, open_sealed
 from icearchive.policy import CapturePolicy
 from icearchive.store.archive import Archive, Keyring, RightsNotReadyError, StoreError
 from icearchive.store.blobs import BlobStore
@@ -170,6 +171,24 @@ def test_rights_init_is_idempotent_and_refuses_lists_without_checks(
         Archive.initialize_rights(pg_conn, KEYRING)
 
 
+@pytest.mark.parametrize("left", ["messages", "authors", "redactions"])
+def test_rights_init_refuses_an_archive_that_lost_its_lists(
+    archive: Archive, pg_conn: Conn, left: str
+) -> None:
+    """Archive data restored without the rights backup must not start with empty lists."""
+    if left == "authors":
+        archive.save_profile(ROBIN)
+    else:
+        archive.save_message(message(1, author=ROBIN), "live")
+    if left == "redactions":
+        archive.erase(ROBIN.id)
+    for table in ("key_checks", "erasures", "opt_outs"):
+        pg_conn.execute(sql.SQL("DELETE FROM rights.{}").format(sql.Identifier(table)))
+    with pytest.raises(RightsNotReadyError, match="newest rights backup"):
+        Archive.initialize_rights(pg_conn, KEYRING)
+    assert count(pg_conn, "SELECT count(*) FROM rights.key_checks") == 0
+
+
 # ---------- exclusions ----------
 
 
@@ -287,6 +306,22 @@ def test_save_waits_for_a_delete_in_flight(
     assert count(pg_conn, "SELECT count(*) FROM messages") == 0
 
 
+def test_delete_waits_for_a_save_in_flight(archive: Archive, second: Archive) -> None:
+    with second._write():
+        assert second.save_message(message(1), "backfill")  # stored, not committed yet
+        t, out = in_thread(lambda: archive.delete_message(1, GENERAL))
+        assert blocked(t), "the deletion must wait for the save in flight"
+    t.join(5)
+    assert out == [True]
+    assert archive.read_message(1) is None
+
+
+def test_unknown_deletion_reason_refused(archive: Archive) -> None:
+    with pytest.raises(StoreError):
+        archive.delete_message(1, GENERAL, "because")
+    assert archive.save_message(message(1), "live")
+
+
 def test_database_refuses_a_removed_message(archive: Archive, pg_conn: Conn) -> None:
     archive.save_message(message(1), "live")
     archive.delete_message(1, GENERAL)
@@ -349,6 +384,20 @@ def test_edit_before_the_message_is_stored(archive: Archive, pg_conn: Conn) -> N
     assert row[0] == when
 
 
+def test_early_edit_holds_no_member_id(archive: Archive, pg_conn: Conn) -> None:
+    payload = {"content": f"hi <@{SAM.id}>", "embeds": [], "mentions": [SAM.id]}
+    assert archive.save_edit(1, ALEX, T0 + timedelta(hours=1), payload)
+    raw = pg_conn.execute("SELECT sealed FROM early_edits WHERE message_id = 1").fetchone()
+    assert raw is not None
+    opened = open_sealed(archive._keys[ALEX.id][1], bytes(raw[0]), b"early-edit:1")
+    assert str(SAM.id).encode() not in opened
+    assert archive.save_message(message(1), "backfill")
+    got = archive.read_message(1)
+    assert got is not None
+    assert got["content"] == f"hi <@~{KEYRING.mention(SAM.id)}>"
+    assert got["mentions"] == [KEYRING.mention(SAM.id)]
+
+
 def test_edit_of_a_foreign_message_refused(archive: Archive) -> None:
     archive.save_message(message(1), "live")
     assert not archive.save_edit(1, SAM, T0 + timedelta(minutes=1), PAYLOAD)
@@ -407,12 +456,25 @@ def test_too_large_or_cut_off_files_keep_metadata_only(archive: Archive, tmp_pat
     assert blob_files(tmp_path / "blobs") == []
 
 
-def test_failed_write_leaves_no_files(archive: Archive, tmp_path: Path) -> None:
-    pic = image(5001)
-    bad = replace(message(1, attachments=(pic,)), channel_id=999)
+def test_failed_write_leaves_no_files(
+    archive: Archive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The attachment's own insert fails, after its file was written."""
+    pic = replace(image(5001), width=2**40)  # too big for the column
+    written: list[str] = []
+    put = archive.blobs.put
+
+    def recording_put(sealed: bytes) -> tuple[str, bytes]:
+        out = put(sealed)
+        written.append(out[0])
+        return out
+
+    monkeypatch.setattr(archive.blobs, "put", recording_put)
     with pytest.raises(StoreError):
-        archive.save_message(bad, "live", {pic.id: b"z" * 1024})
+        archive.save_message(message(1, attachments=(pic,)), "live", {pic.id: b"z" * 1024})
+    assert len(written) == 1, "the file must have been written before the failure"
     assert blob_files(tmp_path / "blobs") == []
+    assert archive.read_message(1) is None
 
 
 def test_attachment_id_conflict_queues_the_new_file(

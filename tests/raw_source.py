@@ -33,8 +33,7 @@ class RawSource(FixtureSource):
         if (self.spoiled | self.nameless).isdisjoint(c.id for c in seen):
             return replace(answer, channels=seen)
         raw = [self._raw_channel(c) for c in seen]
-        good, malformed = discord.channels(raw, GUILD)
-        return replace(answer, channels=good, malformed=malformed)
+        return discord.channel_list(raw, GUILD, answer.at)
 
     async def history_before(
         self, channel_id: int, before: int | None, limit: int = MAX_PAGE

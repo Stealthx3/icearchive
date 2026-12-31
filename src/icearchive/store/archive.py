@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 DISCORD_EPOCH_MS = 1_420_070_400_000
 _MEMBER_LOCK = 0x1CEA_0001
+_READER_LOCK = 0x1CEA_0003  # 0x1CEA_0002 is a message's, in SQL (lock_message)
 LOCK_TIMEOUT = "10s"  # waiting for another writer
 TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
 ORPHAN_GRACE = timedelta(hours=1)
@@ -66,18 +67,36 @@ _USER_MENTION = re.compile(r"<@!?(\d{15,21})>")
 class StoreError(Exception):
     """A database error, reported by SQLSTATE only."""
 
-    def __init__(self, text: str, sqlstate: str | None = None, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        text: str,
+        sqlstate: str | None = None,
+        retryable: bool = False,
+        refused: bool = False,
+    ) -> None:
         super().__init__(text)
         self.sqlstate = sqlstate
         self.retryable = retryable  # nothing was written; the same call may work now, as it is
+        self.refused = refused  # these values can never be stored; others can
 
     @classmethod
     def of(cls, exc: psycopg.Error) -> StoreError:
-        # No SQLSTATE: the connection itself. 08: connection errors. 57P: the server is stopping,
-        # starting, or ended this session.
-        if exc.sqlstate is None or exc.sqlstate.startswith(("08", "57P")):
-            return ConnectionLostError("database connection lost", exc.sqlstate)
-        return cls(f"database error {exc.sqlstate}", exc.sqlstate, exc.sqlstate in _RETRYABLE)
+        # 08: connection errors. 57P: the server is stopping, starting, or ended this session.
+        # Without an SQLSTATE the error is the client's own: about the connection, or about values
+        # it won't even send (a NUL character, for example).
+        state = exc.sqlstate
+        if state is None:
+            if isinstance(exc, psycopg.OperationalError | psycopg.InterfaceError):
+                return ConnectionLostError("database connection lost")
+            return cls("the database client refused the values", refused=True)
+        if state.startswith(("08", "57P")):
+            return ConnectionLostError("database connection lost", state)
+        return cls(
+            f"database error {state}",
+            state,
+            retryable=state in _RETRYABLE,
+            refused=state.startswith(("22", "23")),  # data that doesn't fit, or breaks a rule
+        )
 
 
 class ConnectionLostError(StoreError):
@@ -93,6 +112,10 @@ class CommitUnknownError(StoreError):
 
 class ChannelNotStoredError(StoreError):
     """The message's channel has no row yet: save the channel, then try again. Not a deletion."""
+
+
+class AlreadyReadingError(StoreError):
+    """Another process is reading into this store. Two at once could leave a gap for good."""
 
 
 class SweepRefusedError(StoreError):
@@ -153,6 +176,46 @@ class ChannelSaved(Enum):
     STORED = "stored"
     DELETED = "deleted"  # the channel, or the thread's channel, was deleted: drop it for good
     PARENT_NOT_STORED = "parent not stored"  # save the thread's channel first, then try again
+    TIME_NOT_LATER = "time not later"  # not put back: what was missed can't be told by these times
+
+
+class FileProblem(Enum):
+    """Why a file isn't stored."""
+
+    DELETED = "deleted"  # certainly; never asked for again
+    TOO_LARGE = "too_large"  # asked for again once the cap is raised
+    UNAVAILABLE = "unavailable"
+    WRONG_SIZE = "wrong_size"
+    NOT_STORED = "not_stored"  # fetched, but the file volume or the database refused it
+
+
+# How long to wait after the first, second … failed try; after the last, only when asked to.
+FILE_WAITS = (timedelta(hours=1), timedelta(days=1), timedelta(days=7), timedelta(days=30))
+
+
+@dataclass(frozen=True)
+class StoredChannel:
+    id: int
+    parent_id: int | None
+    is_thread: bool
+    listed: bool
+
+
+@dataclass(frozen=True)
+class Listing:
+    """A run saw the channel on the admin's list."""
+
+    at: datetime  # Discord's time of the list of channels, to the second, rounded down
+    itself: bool  # by its own ID, not only through its channel
+
+
+@dataclass(frozen=True)
+class Gap:
+    """What was posted in a channel and its threads in this stretch of Discord's time isn't read."""
+
+    channel_id: int
+    start: datetime
+    end: datetime
 
 
 @dataclass(frozen=True)
@@ -399,6 +462,16 @@ class Archive:
             self._keys.clear()
             self._erasures_seen = count
 
+    def _written_while_out(self, author_id: int, *times: datetime | None) -> bool:
+        """Whether any of these times lies in an opt-out of the member that has ended."""
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM rights.opt_out_periods,"
+            " unnest(%s::timestamptz[]) AS t(at) WHERE author_hash = %s"
+            " AND t.at BETWEEN opted_out_at AND opted_in_at)",
+            ([t for t in times if t is not None], self.keyring.author_hash(author_id)),
+        ).fetchone()
+        return bool(row and row[0])
+
     def opt_out(self, author_id: int) -> None:
         """Stop archiving a member from now on. Waits for their writes already in flight."""
         with self._write():
@@ -410,9 +483,16 @@ class Archive:
         self._keys.pop(author_id, None)
 
     def opt_in(self, author_id: int) -> None:
-        """Archive a member again (an opt-out can be undone; an erasure can't)."""
+        """Archive a member again from now on (an opt-out can be undone; an erasure can't). What
+        they wrote while they were out is never read later."""
         with self._write():
             self._lock_member(author_id, exclusive=True)
+            self._execute(
+                "INSERT INTO rights.opt_out_periods (author_hash, opted_out_at, opted_in_at)"
+                " SELECT author_hash, opted_out_at, now() FROM rights.opt_outs"
+                " WHERE author_hash = %s ON CONFLICT DO NOTHING",
+                (self.keyring.author_hash(author_id),),
+            )
             self._execute(
                 "DELETE FROM rights.opt_outs WHERE author_hash = %s",
                 (self.keyring.author_hash(author_id),),
@@ -429,6 +509,10 @@ class Archive:
                     (author_id, self.keyring.author_hash(author_id)),
                 )
             ]
+            self._execute(
+                "DELETE FROM rights.opt_out_periods WHERE author_hash = %s",
+                (self.keyring.author_hash(author_id),),
+            )
         self._keys.pop(author_id, None)
         return self.sweep(paths)
 
@@ -442,9 +526,18 @@ class Archive:
                 (guild_id, name),
             )
 
-    def save_channel(self, channel: Channel, archived: bool | None = None) -> ChannelSaved:
+    def save_channel(
+        self,
+        channel: Channel,
+        archived: bool | None = None,
+        listing: Listing | None = None,
+    ) -> ChannelSaved:
         """Record a channel or thread; return what was done. ``archived`` (on the admin's list)
         changes only when given; a new one starts unlisted.
+
+        ``listing`` comes with ``archived=True``, from a run that saw the channel listed. If it had
+        been off the list since an earlier run, the time in between becomes a :class:`Gap`, in this
+        same transaction: a stop can't leave the one without the other.
 
         Nothing is stored for a deleted channel, nor for a thread whose channel is deleted or isn't
         stored: save the channel first.
@@ -456,11 +549,16 @@ class Archive:
           something of theirs is stored;
         * they were erased or opted out;
         * the thread is private, or not known to be public, and isn't listed;
+        * it was started during an opt-out of theirs, or in a gap: it is what they wrote then;
         * the thread is older than its channel's retention.
+
+        Books show a thread without a name under a neutral one.
         """
         with self._write():
             if not channel.is_thread:
-                return self._store_channel(channel, channel.name, archived)
+                if not self._note_listing(channel.id, listing):
+                    return ChannelSaved.TIME_NOT_LATER
+                return self._store_channel(channel, channel.name, archived, listing=listing)
             author = self._thread_owner(channel.owner_id)  # locks the member before any row
             parent = self._execute(
                 "SELECT deleted_at IS NOT NULL, retention_days FROM channels"
@@ -471,25 +569,38 @@ class Archive:
                 return ChannelSaved.PARENT_NOT_STORED
             if parent[0]:
                 return ChannelSaved.DELETED
+            if not self._note_listing(channel.id, listing):
+                return ChannelSaved.TIME_NOT_LATER
             stored = self._execute(
-                "SELECT archived, retention_days FROM channels WHERE channel_id = %s"
-                " FOR NO KEY UPDATE",
+                "SELECT archived, retention_days, listed_itself FROM channels"
+                " WHERE channel_id = %s FOR NO KEY UPDATE",
                 (channel.id,),
             ).fetchone()
+            itself = listing.itself if listing else bool(stored and stored[2])
+            started = snowflake_time(channel.id)
             listed = archived if archived is not None else bool(stored and stored[0])
             cutoff = _cutoff(parent[1], stored[1] if stored else None)
-            expired = cutoff is not None and snowflake_time(channel.id) < cutoff
+            expired = cutoff is not None and started < cutoff
             if expired or (channel.private is not False and not listed):
-                return self._store_channel(channel, None, archived, drop_name=True)
-            if author is None:
-                return self._store_channel(channel, None, archived)
-            key_id, data_key = self._author_key(author)
+                return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
+            if (
+                author is None
+                or self._written_while_out(author.id, started)
+                or self._in_gap(channel.id, None if itself else channel.parent_id, started)
+            ):
+                return self._store_channel(channel, None, archived, listing=listing)
+            try:
+                key_id, data_key = self._author_key(author)
+            except crypto.CryptoError:  # a damaged key costs the name, not the thread
+                return self._store_channel(channel, None, archived, listing=listing)
             sealed = crypto.seal(
                 data_key,
                 pseudonymize_text(self.keyring, channel.name).encode(),
                 f"channel:{channel.id}:name".encode(),
             )
-            return self._store_channel(channel, None, archived, (author.id, key_id, sealed))
+            return self._store_channel(
+                channel, None, archived, (author.id, key_id, sealed), listing=listing
+            )
 
     def _store_channel(
         self,
@@ -498,15 +609,18 @@ class Archive:
         archived: bool | None,
         sealed_name: tuple[int, str, bytes] | None = None,
         drop_name: bool = False,
+        listing: Listing | None = None,
     ) -> ChannelSaved:
         """Write the row. A sealed name already stored stays unless ``drop_name``."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
-            " owner_id, name_key_id, sealed_name)"
-            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s)"
+            " owner_id, name_key_id, sealed_name, listed_at, listed_itself)"
+            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s)"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
+            " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
+            " listed_itself = coalesce(%s, c.listed_itself),"
             " owner_id = CASE WHEN %s THEN NULL ELSE coalesce(EXCLUDED.owner_id, c.owner_id) END,"
             " name_key_id = CASE WHEN %s THEN NULL"
             " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
@@ -523,13 +637,60 @@ class Archive:
                 owner,
                 key_id,
                 sealed,
+                listing.at if listing else None,
+                bool(listing and listing.itself),
                 archived,
+                listing.itself if listing else None,
                 drop_name,
                 drop_name,
                 drop_name,
             ),
         ).fetchone()
         return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
+
+    def _note_listing(self, channel_id: int, listing: Listing | None) -> bool:
+        """Inside a write, before the row changes: if this puts the channel back on the list, note
+        what was missed. The end is rounded up, because the time given is only exact to a second.
+
+        Returns False, with nothing written, if the time isn't later than the one the channel was
+        last seen listed at: one of the two is wrong, and the gap would be too."""
+        if listing is None:
+            return True
+        row = self._execute(
+            "SELECT listed_at FROM channels WHERE channel_id = %s AND NOT archived"
+            " AND listed_at IS NOT NULL AND deleted_at IS NULL FOR NO KEY UPDATE",
+            (channel_id,),
+        ).fetchone()
+        if row is None:
+            return True
+        if listing.at <= row[0]:
+            return False
+        self._execute(
+            "INSERT INTO rights.capture_gaps (channel_id, started_at, ended_at)"
+            " VALUES (%s, %s, %s) ON CONFLICT (channel_id, started_at) DO UPDATE"
+            " SET ended_at = greatest(rights.capture_gaps.ended_at, EXCLUDED.ended_at)",
+            (channel_id, row[0], listing.at + timedelta(seconds=1)),
+        )
+        return True
+
+    def _in_gap(self, channel_id: int, parent_id: int | None, when: datetime) -> bool:
+        ids = [c for c in (channel_id, parent_id) if c is not None]
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM rights.capture_gaps WHERE channel_id = ANY(%s)"
+            " AND started_at < %s AND ended_at >= %s)",
+            (ids, when, when),
+        ).fetchone()
+        return bool(row and row[0])
+
+    def gaps(self) -> list[Gap]:
+        """Everything that was passed over because a channel was off the list."""
+        return [
+            Gap(int(r[0]), r[1], r[2])
+            for r in self._execute(
+                "SELECT channel_id, started_at, ended_at FROM rights.capture_gaps"
+                " ORDER BY channel_id, started_at"
+            )
+        ]
 
     def _thread_owner(self, owner_id: int | None) -> Author | None:
         """The thread's starter, locked, if they are known as a person whose words may be stored."""
@@ -555,11 +716,13 @@ class Archive:
 
     def _takes(self, msg: Message) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
-        and see whether they still take this message: not once one was deleted, and not when the
-        message is past the retention, because the next run would only remove it again."""
+        and see whether they still take this message. Not once one was deleted; not when the message
+        is past the retention, because the next run would only remove it again; not when it was
+        posted while the channel was off the list; and not when it was written, or last edited,
+        during an opt-out: its text is then from that time."""
         row = self._execute(
             "SELECT deleted_at IS NOT NULL, retention_days,"
-            " CASE WHEN kind = 'thread' THEN parent_id END"
+            " CASE WHEN kind = 'thread' THEN parent_id END, listed_itself"
             " FROM channels WHERE channel_id = %s FOR KEY SHARE",
             (msg.channel_id,),
         ).fetchone()
@@ -574,8 +737,41 @@ class Archive:
             ).fetchone()
         if row[0] or (parent and parent[0]):
             return False
+        if self._in_gap(msg.channel_id, None if row[3] else row[2], msg.created_at):
+            return False
+        if self._written_while_out(msg.author.id, msg.created_at, msg.edited_at):
+            return False
         cutoff = _cutoff(row[1], parent[1] if parent else None)
         return cutoff is None or msg.created_at >= cutoff
+
+    def stored_channels(self) -> list[StoredChannel]:
+        """Every stored channel and thread that isn't marked deleted."""
+        return [
+            StoredChannel(int(r[0]), r[1], bool(r[2]), bool(r[3]))
+            for r in self._execute(
+                "SELECT channel_id, parent_id, kind = 'thread', archived FROM channels"
+                " WHERE deleted_at IS NULL ORDER BY channel_id"
+            )
+        ]
+
+    def unlist(self, channel_id: int) -> None:
+        """Take a channel off the list by its ID alone, for one that can't be seen any more. A
+        thread's name goes too: nobody can say now whether the thread is private."""
+        with self._write():
+            self._execute(
+                "UPDATE channels SET archived = false, listed_itself = false, sealed_name = NULL,"
+                " name_key_id = NULL, owner_id = NULL WHERE channel_id = %s",
+                (channel_id,),
+            )
+
+    def claim_reading(self) -> None:
+        """Make this connection the only one that reads into the store, until it closes."""
+        row = self._execute("SELECT pg_try_advisory_lock(%s, 0)", (_READER_LOCK,)).fetchone()
+        if not (row and row[0]):
+            raise AlreadyReadingError("another process is reading into this store", retryable=True)
+
+    def release_reading(self) -> None:
+        self._execute("SELECT pg_advisory_unlock(%s, 0)", (_READER_LOCK,))
 
     def open_channels(self) -> list[int]:
         """Every stored channel and thread that isn't marked deleted, listed or not."""
@@ -983,21 +1179,83 @@ class Archive:
     def _file_fits(self, data: bytes, size: int | None) -> bool:
         return len(data) <= self.policy.max_attachment_bytes and size in (None, len(data))
 
+    def _put(self, sealed: bytes) -> tuple[str, bytes]:
+        try:
+            return self.blobs.put(sealed)
+        except OSError as exc:  # its text can name paths; the number says enough (28: disk full)
+            raise StoreError(f"the file volume refused a file (error {exc.errno})") from None
+
     def files_missing(
         self, channel_id: int, after: int = 0, limit: int = 100
     ) -> list[tuple[int, int]]:
-        """(message ID, attachment ID) of files whose bytes aren't stored and may still be, in
-        attachment order from ``after``. Files over the size cap aren't listed."""
+        """(message ID, attachment ID) of files to ask for now, in attachment order from ``after``:
+        not fetched yet, or due for another try, or too large under a smaller cap than today's."""
+        cap = self.policy.max_attachment_bytes
         return [
             (int(r[0]), int(r[1]))
             for r in self._execute(
                 "SELECT a.message_id, a.attachment_id FROM attachments a"
                 " JOIN messages m USING (message_id)"
-                " WHERE m.channel_id = %s AND a.blob_path IS NULL AND a.attachment_id > %s"
-                " AND coalesce(a.size_bytes, 0) <= %s ORDER BY a.attachment_id LIMIT %s",
-                (channel_id, after, self.policy.max_attachment_bytes, limit),
+                " WHERE m.channel_id = %s AND a.attachment_id > %s"
+                " AND coalesce(a.size_bytes, 0) <= %s"
+                " AND ((a.fetch_state = 'waiting' AND coalesce(a.fetch_next_at, now()) <= now())"
+                " OR (a.fetch_state = 'too_large' AND a.fetch_cap < %s))"
+                " ORDER BY a.attachment_id LIMIT %s",
+                (channel_id, after, cap, cap, limit),
             )
         ]
+
+    def author_of(self, message_id: int) -> int | None:
+        row = self._execute(
+            "SELECT author_id FROM messages WHERE message_id = %s", (message_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    def file_failed(self, attachment_id: int, problem: FileProblem) -> None:
+        """Note why a file isn't stored, and when to ask again: later each time, then not at all.
+        A deleted file is never asked for again."""
+        with self._write():
+            row = self._execute(
+                "SELECT fetch_tries FROM attachments WHERE attachment_id = %s"
+                " AND fetch_state <> 'stored' FOR UPDATE",
+                (attachment_id,),
+            ).fetchone()
+            if row is None:
+                return
+            tries, wait, cap = int(row[0]) + 1, None, None
+            if problem is FileProblem.DELETED:
+                state = "gone"
+            elif problem is FileProblem.TOO_LARGE:
+                state, cap = "too_large", self.policy.max_attachment_bytes
+            elif tries > len(FILE_WAITS):
+                state = "given_up"
+            else:
+                state, wait = "waiting", FILE_WAITS[tries - 1]
+            self._execute(
+                "UPDATE attachments SET fetch_state = %s, fetch_reason = %s, fetch_tries = %s,"
+                " fetch_next_at = now() + %s, fetch_cap = %s WHERE attachment_id = %s",
+                (state, problem.value, tries, wait, cap, attachment_id),
+            )
+
+    def retry_files(self, channel_id: int) -> int:
+        """The operator asks again for the files that were given up; return how many."""
+        with self._write():
+            return self._execute(
+                "UPDATE attachments a SET fetch_state = 'waiting', fetch_tries = 0,"
+                " fetch_next_at = NULL FROM messages m WHERE m.message_id = a.message_id"
+                " AND m.channel_id = %s AND a.fetch_state IN ('waiting', 'given_up')",
+                (channel_id,),
+            ).rowcount
+
+    def file_counts(self) -> dict[str, int]:
+        """How many files aren't stored, by state."""
+        return {
+            str(r[0]): int(r[1])
+            for r in self._execute(
+                "SELECT fetch_state, count(*) FROM attachments WHERE fetch_state <> 'stored'"
+                " GROUP BY fetch_state ORDER BY fetch_state"
+            )
+        }
 
     def attach_file(self, message_id: int, attachment_id: int, data: bytes) -> bool:
         """Store the bytes of a file whose metadata is stored already; return whether they were.
@@ -1025,13 +1283,14 @@ class Archive:
             if row is None or not self._file_fits(data, row[0]):
                 return False
             key_id, data_key = self._author_key(author)
-            path, digest = self.blobs.put(
+            path, digest = self._put(
                 crypto.seal(data_key, data, f"attachment:{attachment_id}:blob".encode())
             )
             written.append(path)
             self._execute(
                 "UPDATE attachments SET key_id = %s, blob_path = %s, blob_sha256 = %s,"
-                " fetched_at = now() WHERE attachment_id = %s",
+                " fetched_at = now(), fetch_state = 'stored', fetch_reason = NULL,"
+                " fetch_next_at = NULL, fetch_cap = NULL WHERE attachment_id = %s",
                 (key_id, path, digest, attachment_id),
             )
         return True
@@ -1058,17 +1317,20 @@ class Archive:
             ),
             f"attachment:{att.id}:meta".encode(),
         )
+        cap = self.policy.max_attachment_bytes
+        large = att.size is not None and att.size > cap
         path: str | None = None
         digest: bytes | None = None
         if data is not None:
-            path, digest = self.blobs.put(
+            path, digest = self._put(
                 crypto.seal(key[1], data, f"attachment:{att.id}:blob".encode())
             )
             written.append(path)
         row = self._execute(
             "INSERT INTO attachments (attachment_id, message_id, key_id, sealed_meta, content_type,"
-            " size_bytes, width, height, blob_path, blob_sha256, fetched_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " size_bytes, width, height, blob_path, blob_sha256, fetched_at, fetch_state,"
+            " fetch_reason, fetch_cap)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (attachment_id) DO NOTHING RETURNING attachment_id",
             (
                 att.id,
@@ -1082,6 +1344,9 @@ class Archive:
                 path,
                 digest,
                 datetime.now(UTC) if path else None,
+                "stored" if path else "too_large" if large else "waiting",
+                "too_large" if large and not path else None,
+                cap if large and not path else None,
             ),
         ).fetchone()
         if row is None and path is not None:  # already stored: the new file isn't needed
@@ -1109,6 +1374,8 @@ class Archive:
         with self._write():
             if not self._admit(author):
                 return False
+            if self._written_while_out(author.id, edited_at):
+                return False  # an event that arrives after they opted in again
             self._lock_message(message_id)
             if self._removed(message_id):
                 return False

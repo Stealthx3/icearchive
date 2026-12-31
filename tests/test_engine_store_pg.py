@@ -24,6 +24,8 @@ from icearchive.store.archive import (
     ChannelSaved,
     CommitUnknownError,
     Cursor,
+    Gap,
+    Listing,
     StoreError,
     SweepRefusedError,
 )
@@ -271,6 +273,17 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: a.save_profile(SAM, T0),
         lambda a: count(a.conn, "SELECT count(*) FROM author_profiles") == 1,
     ),
+    "save_channel, back on the list": (
+        lambda a: a.save_channel(Channel(GENERAL, GUILD, "general"), True, Listing(T0, True)),
+        lambda a: (
+            a.gaps() == [Gap(GENERAL, T0 - timedelta(days=1), T0 + timedelta(seconds=1))]
+            and [c.listed for c in a.stored_channels()] == [True]
+        ),
+    ),
+    "unlist": (
+        lambda a: a.unlist(GENERAL),
+        lambda a: not any(c.listed for c in a.stored_channels()),
+    ),
     "expire_early": (
         lambda a: a.expire_early(timedelta(0)),
         lambda a: count(a.conn, "SELECT count(*) FROM early_deletions") == 0,
@@ -287,6 +300,10 @@ def test_every_write_can_be_repeated_after_an_unknown_commit(
     msg, data = with_file(1, 5001)
     archive.save_message(msg, "live", None if name == "attach_file" else data)
     archive.opt_out(ROBIN.id)
+    if name == "save_channel, back on the list":
+        general = Channel(GENERAL, GUILD, "general")
+        archive.save_channel(general, True, Listing(T0 - timedelta(days=1), True))
+        archive.unlist(GENERAL)
     if name == "expire_early":
         archive.delete_message(99, GENERAL)
     if name == "apply_retention":
@@ -655,6 +672,16 @@ def test_an_erasures_redactions_show_only_the_day(archive: Archive, pg_conn: Con
         ).fetchall()
     )
     assert rows == {1: True, 2: False}
+
+
+def test_saving_a_thread_does_not_wait_for_its_readers(archive: Archive, second: Archive) -> None:
+    archive.save_channel(THREAD)
+    archive.conn.execute("SET lock_timeout = '50ms'")
+    with second._write():
+        second.conn.execute(
+            "SELECT 1 FROM channels WHERE channel_id = %s FOR KEY SHARE", (THREAD.id,)
+        )
+        assert archive.save_channel(THREAD) is ChannelSaved.STORED
 
 
 def test_unknown_channels_are_reported(archive: Archive) -> None:

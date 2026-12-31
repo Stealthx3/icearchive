@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 from icearchive.model import Attachment, Channel, Guild, Message
@@ -104,6 +105,14 @@ class AttachmentLinkExpiredError(SourceError):
         self.attachment_id = attachment_id
 
 
+class AttachmentTooLargeError(SourceError):
+    """The file is larger than asked for; reading stopped there."""
+
+    def __init__(self, attachment_id: int) -> None:
+        super().__init__(f"attachment {_number(attachment_id)} is too large")
+        self.attachment_id = attachment_id
+
+
 @dataclass(frozen=True)
 class MessageCreated:
     message: Message
@@ -147,13 +156,21 @@ class Gap:
 Event = MessageCreated | MessageEdited | MessagesDeleted | ChannelDeleted | Gap
 
 
+@dataclass(frozen=True)
+class ChannelList:
+    channels: tuple[Channel, ...]
+    at: datetime  # Discord's own time of this answer (its ``Date`` header, exact to the second)
+
+
 class Source(Protocol):
     async def guild(self) -> Guild: ...
 
-    async def channels(self) -> Sequence[Channel]:
+    async def channels(self) -> ChannelList:
         """Every channel and thread the source can read, **archived threads included**.
 
-        Discord lists active and archived threads separately; a source asks for both.
+        Discord lists active and archived threads separately; a source asks for both. ``at`` is
+        the time of the **first** answer, and never this machine's clock: it decides what counts
+        as posted while a channel was off the list.
         """
         ...
 
@@ -176,7 +193,10 @@ class Source(Protocol):
         """Up to ``limit`` messages newer than ``after``, **oldest first**. Empty at the end."""
         ...
 
-    async def fetch_attachment(self, attachment: Attachment) -> bytes: ...
+    async def fetch_attachment(self, attachment: Attachment, max_bytes: int) -> bytes:
+        """The file. Stops reading after ``max_bytes`` with :class:`AttachmentTooLargeError`, so a
+        file whose size nobody knows can't fill the memory."""
+        ...
 
     def events(self) -> AsyncIterator[Event]:
         """Live events, from the moment of the call until the source is closed."""

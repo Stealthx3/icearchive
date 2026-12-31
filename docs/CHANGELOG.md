@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The backfill, more robust (migration 0004): one run at a time, a report in every case, one bad message or
+  file holds nothing up, states for files that can't be fetched, and nothing read from an opt-out or from
+  the time a channel was off the list.
 - The backfill (`icearchive.capture.backfill`): resumable per channel, waits out rate limits, checks the
   history permission before believing an empty page, and finds channels deleted while it was stopped.
 - The store, ready for the engine (migration 0003): sealed thread names, safe handling of a commit whose

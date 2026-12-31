@@ -53,6 +53,12 @@ def test_upgrade_from_0002_with_data(pg_conn: Conn, tmp_path: Path) -> None:
                 crypto.seal(data_key, b'{"content":"kept"}', f"message:{mid}:0".encode()),
             ),
         )
+    for aid, path in ((51, "ab/cd/abcd" + "0" * 60 + ".bin"), (52, None)):
+        pg_conn.execute(
+            "INSERT INTO attachments (attachment_id, message_id, key_id, sealed_meta, blob_path)"
+            " VALUES (%s, 1, %s, %s, %s)",
+            (aid, key_id, crypto.seal(data_key, b"{}", f"attachment:{aid}:meta".encode()), path),
+        )
     pg_conn.execute(
         "INSERT INTO capture_cursors (channel_id, oldest_message_id) VALUES (%s, 1)", (GENERAL,)
     )
@@ -80,7 +86,9 @@ def test_upgrade_from_0002_with_data(pg_conn: Conn, tmp_path: Path) -> None:
         assert got is not None
         assert got["content"] == "kept"
     assert archive.cursor(GENERAL) == Cursor(1, None, False)
-    assert archive.erase(ALEX.id) == 0
+    assert archive.files_missing(GENERAL) == [(1, 52)]
+    assert archive.file_counts() == {"waiting": 1}
+    archive.erase(ALEX.id)
     assert archive.read_message(1) is None
     assert archive.redact_channel(GENERAL) == 0
     assert count(pg_conn, "SELECT count(*) FROM channels WHERE deleted_at IS NOT NULL") == 2

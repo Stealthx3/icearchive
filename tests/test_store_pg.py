@@ -70,8 +70,8 @@ def _message(
     )
     if blob:
         conn.execute(
-            "INSERT INTO attachments (attachment_id, message_id, key_id, sealed_meta, blob_path) "
-            "VALUES (%s, %s, %s, %s, %s)",
+            "INSERT INTO attachments (attachment_id, message_id, key_id, sealed_meta, blob_path, "
+            "fetch_state) VALUES (%s, %s, %s, %s, %s, 'stored')",
             (mid + 1000, mid, key_id, seal(data_key, b'{"name":"a.png"}', b"att"), blob),
         )
 

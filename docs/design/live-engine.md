@@ -40,7 +40,13 @@ with the counts.
 A gap in the middle of a check doesn't restart it, or old messages would never be reached. It finishes, and
 one more full check follows.
 
-**How long a deletion can take to arrive** (for the operator's guide), at one request a second*:
+**A member's own request works at once, in every case.** "Stop archiving me" and "erase me" act on the archive
+directly; they wait at most for a write of that member already in progress. (A book already published keeps
+what it has until its next edition.) Only a message deleted **on Discord while capture was stopped** has to
+wait for the check. The operator's guide says it in this order, so nobody reads the table as the time for
+their own request.
+
+**How long such a deletion can take to arrive,** at one request a second*:
 
 | Messages stored | One check |
 | --- | --- |
@@ -105,8 +111,9 @@ error's text:
 An opted-out member's files aren't asked for and don't count as tries; opting in again resumes them.
 
 **What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
-member decided not to be recorded then. A channel put back on the admin's list is captured from that moment;
-what was posted while it was off the list is read only when the operator asks for it. The operator's guide says
+member decided not to be recorded then. An edit made then counts too. What was posted while a channel was off
+the admin's list (in Discord's time, from the last run that saw it listed to the first that sees it listed
+again) is read only when the operator asks for it. The operator's guide says
 what that means: members may have written there because it wasn't archived.
 
 ## 5. What the operator sees

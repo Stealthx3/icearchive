@@ -21,6 +21,8 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `rights.key_checks` | Check values of the pepper and each KEK; capture refuses to start without them or on a mismatch | No |
 | `early_deletions` | Deletions seen before their message was stored: message ID, channel, reason | No |
 | `early_edits` | Edits seen before their message was stored, sealed with the author's key | Sealed |
+| `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
+| `rights.capture_gaps` | When a channel was off the list, in Discord's time | No |
 | `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
@@ -94,6 +96,22 @@ the archive; Phase 3 writes the procedure.
 - **Time limits.** Waiting for a lock ends after 10 seconds and a whole write after 5 minutes, well
   below the hour after which an unreferenced file counts as an orphan. Early markers and early edits
   are forgotten after 24 hours.
+- **A file that can't be fetched** has a state and a reason from a fixed list. It is asked for again after
+  1 hour, 1 day, 7 days and 30 days, then only when the operator asks (`retry_files`). A deleted file is
+  never asked for again; one over the size cap once the cap is raised.
+- **What is never read later:** words from an opt-out, also after opting in again. A message counts by when
+  it was written *and* when it was last edited; a thread's name by when the thread was started. A stored
+  message keeps the text it had.
+- **What was posted while a channel was off the admin's list** is passed over: a gap, from when a run last
+  confirmed the channel as listed to when a run first saw it listed again. Both times are Discord's, never
+  this machine's. It holds for the channel's threads too, except those listed by their own ID. What was
+  posted before the gap and not read yet is read as usual. Every report names every gap.
+  A channel isn't put back if Discord's time isn't later than when it was last seen listed, and a run ends if
+  Discord's time and this machine's clock are more than an hour apart: a wrong time, once stored, would let in
+  what was posted meanwhile. (An archive from before migration 0004 has no such time: a channel that was off the
+  list then has no gap when it is put back.)
+- **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
+  stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the
   wrong database.
 - **Lock order:** member, message, then rows, several messages in ascending ID order. Retention and

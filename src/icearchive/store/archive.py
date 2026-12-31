@@ -1216,7 +1216,7 @@ class Archive:
             " ON CONFLICT (channel_id) DO UPDATE SET"
             " owed_since = coalesce(k.owed_since, now()),"
             " owed_again = CASE WHEN k.started_at IS NOT NULL"
-            " THEN k.owed_again END",
+            " THEN coalesce(k.owed_again, now()) END",
             (ids, ids, ids),
         ).rowcount
 

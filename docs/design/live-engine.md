@@ -1,0 +1,150 @@
+# Design: the live engine
+
+Status: **approved 31 Dec 2026** by the coordinating session, the owner's veto open. Numbers marked * are
+assumptions.
+
+**Promise.** A message deleted on Discord leaves the archive: within seconds while capture runs, and after a
+stop once the check below has passed it. No real data is read before that check exists and is tested.
+
+## 1. The check after a stop
+
+**It covers everything stored, not a period.** A member can delete a three-year-old message during a one-hour
+stop, and Discord keeps no list of deletions we could ask for. So the length of the stop doesn't matter;
+only comparing the whole stored history finds them all.
+
+**When.** A check is *owed*, per channel, after every start, after every `Gap`, and when an event for it
+couldn't be stored. "Owed since" is written to the store first, so a crash can't lose it. Beside that, a
+*routine* check runs every 7 days (a setting) in case an event was lost unnoticed; it follows no known gap,
+so nothing waits for it.
+
+**Before anything is read,** the engine checks that the bot has the message content intent, and refuses to
+read without it: Discord would send every message with empty text, no embeds and no files.
+
+**How.** Per channel and thread, newest first, one page (100 messages) at a time:
+
+1. read the stored IDs and edit times below the position, **then** ask Discord for that page, so a message
+   stored meanwhile is never taken for a missing one;
+2. a stored ID that isn't in the page is only a **suspicion**, wherever it is. Ask Discord for that one
+   message. It was deleted only if the answer is "unknown message" **and**, asked right after, the channel
+   and its history can still be read. Then redact it;
+3. if the message comes back, keep it, and log that a page had a hole. Any other answer (no permission, an
+   outage) changes nothing, and the check stays owed;
+4. a newer edit time replaces the text and removes files the edit removed, and a message we don't have is
+   stored. A version with neither text, files nor embeds never replaces one that has them unless the intent
+   is known to be there at that moment;
+5. write the position. Consecutive pages overlap by one message.
+
+If many messages turn out to be deleted, nothing pauses: each was confirmed on its own. The log warns loudly,
+with the counts.
+
+A gap in the middle of a check doesn't restart it, or old messages would never be reached. It finishes, and
+one more full check follows.
+
+**How long a deletion can take to arrive** (for the operator's guide), at one request a second*:
+
+| Messages stored | One check |
+| --- | --- |
+| 10,000 | about 2 minutes |
+| 100,000 | about 17 minutes |
+| 1,000,000 | about 3 hours |
+
+Each deleted message adds one request, two with the permission: after a purge of 10,000 messages, about 3 to
+6 hours more. They leave the archive one by one during that time, not at the end.
+
+After a stop: the rest of the stop, plus one check. If another gap falls into that check: two. While Discord
+or the permission is missing, until it is back; `status` shows how long each channel has been owed a check.
+
+**Books** (Phase 5). A channel that is owed a check isn't printed until it is done, so no book holds a message
+deleted during a stop. This is per channel: an unreadable one is left out, and the book says so; the others
+don't wait for it. A routine check holds nothing up.
+
+## 2. Events, and their order with the backfill
+
+Events are subscribed to **before** anything is read, and handled one at a time in the order they arrive. The
+reader (catching up, checking, backfilling) works beside them on its own database connection.
+
+| Situation | What makes it safe |
+| --- | --- |
+| Deletion or edit before the page with its message is stored | early markers in the store (built) |
+| The same message from an event and a page | stored once; the later edit time wins (built) |
+| Event for a message past the retention, or of an excluded member | the store refuses it (built) |
+| **New message while catching up isn't finished** | stored, but `newest` doesn't move: it means "everything up to here was read". Live events move it only once the channel has caught up since the last gap |
+| Unknown channel | drop the event, list the channels again (once a minute* at most), select again; a newly selected channel is backfilled |
+| Channel or thread deleted | confirmed (gone from its history **and** from a fresh channel list), then marked |
+| `Gap`, or more than 10,000* events waiting | every channel owes catching up and a check |
+
+Files are fetched by a separate worker after their message is stored, so a large one holds nothing up.
+
+## 3. One reader, in order of importance
+
+Requests go out one at a time. After every page the reader picks the most important work left: catch up,
+then **check, then** backfill. An old channel's first backfill can therefore never delay a deletion.
+A rate limit pauses the reader for as long as Discord says; events go on.
+
+## 4. What is retried, and for how long
+
+| What fails | Tries |
+| --- | --- |
+| Writing down a deletion (message or channel) | until it is written, in a **list of its own that blocks nothing**: other deletions, events and reading go on. The wait doubles up to 5 minutes*. An error that can't go away by itself (a permission, wrong keys) is reported at once. `status` is unhealthy after 10 minutes* |
+| Storing a new message or edit | 8 (about 2 minutes), then the channel owes a check, which brings it back |
+| A request to Discord | 8, then the channel waits 15 minutes* and stays owed |
+| Rate limit | as often as Discord says; not a failure |
+| Lost database connection | a new one, with the same waits |
+| Lost Discord connection | the library reconnects; if events were lost, `Gap` |
+
+**A file that can't be fetched** gets a state (migration 0004), with a reason from a fixed list, never an
+error's text:
+
+| State | Meaning | Next try |
+| --- | --- | --- |
+| `waiting` | not fetched yet, or a temporary failure, or the wrong size | after 1 hour, 1 day, 7 days, 30 days*, then `given up` |
+| `gone` | Discord says it was deleted | never |
+| `given up` | four tries failed | only when the operator asks |
+| `too large` | over the size cap | when the cap is raised |
+
+An opted-out member's files aren't asked for and don't count as tries; opting in again resumes them.
+
+**What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
+member decided not to be recorded then. A channel put back on the admin's list is captured from that moment;
+what was posted while it was off the list is read only when the operator asks for it. The operator's guide says
+what that means: members may have written there because it wasn't archived.
+
+## 5. What the operator sees
+
+`icearchive status` (IDs, plain channel names and numbers; never thread names, members or text):
+
+- connected since when; events waiting; last event;
+- per channel: backfill done or how far, last finished check, **owed since**, or **unreadable since**;
+- deletions not written yet; files waiting, gone and given up;
+- last run of each regular job: queue sweep and interrupted channel deletions hourly*, early markers
+  hourly*, orphan sweep and retention daily*.
+
+It exits with an error, for the container's health check, when a deletion has waited 10 minutes*, the
+connection has been gone for 10 minutes*, or a channel that can be read has been owed a check for 24 hours*.
+An unreadable channel is a warning, not an error, once it has been so for 24 hours*: its permission may never
+come back, and the container must not stay unhealthy for it. Logs carry the same facts.
+
+**Stopping** (`SIGTERM`): take no more events, finish the write in progress, close. The next start always owes
+a check, however short the stop.
+
+## 6. How it is tested, and in what order it is built
+
+1. **Store** (migration 0004): file states, checks owed and their position, stored edit times in a range.
+2. **The check**, on the fixture source: deletions and edits of new, old, first and last messages during a
+   stop; pages with holes, and every other incomplete answer, remove nothing; permission lost between the page
+   and the question; no intent, so no text or file is lost; a stop at every step; a gap inside a check.
+3. **Events**, with backfill and check running at the same time: every awkward case of the fixture, in random
+   order with a fixed seed, must end equal to the server.
+4. **`status`, the schedule and the operator's guide**, with the table above.
+
+Only then the discord.py adapter runs, on the test server. What must be confirmed there first is listed in
+[the test server's checklist](../owner/test-server.md#5-what-the-session-checks-first).
+
+## Decided
+
+- **No brake on mass deletions** (coordinating session): each is confirmed on its own; a loud warning with the
+  counts instead. If Discord ever answered wrongly for a message, removing it can't be undone.
+- **A routine check every 7 days**, as a setting, to be revisited once the test server shows whether events are
+  ever lost without a gap (coordinating session).
+- **Every deletion is confirmed by asking for that message** (coordinating session): a gap in a page is strong
+  evidence, but removal is final and one request is cheap.

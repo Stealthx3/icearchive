@@ -465,7 +465,8 @@ class Archive:
         """Whether any of these times lies in an opt-out of the member that has ended."""
         row = self._execute(
             "SELECT EXISTS (SELECT 1 FROM rights.opt_out_periods,"
-            " unnest(%s::timestamptz[]) AS t(at) WHERE author_hash = %s AND t.at BETWEEN opted_out_at AND opted_in_at)",
+            " unnest(%s::timestamptz[]) AS t(at) WHERE author_hash = %s"
+            " AND t.at BETWEEN opted_out_at AND opted_in_at)",
             ([t for t in times if t is not None], self.keyring.author_hash(author_id)),
         ).fetchone()
         return bool(row and row[0])

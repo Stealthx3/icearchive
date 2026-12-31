@@ -880,7 +880,7 @@ def test_put_back_and_stopped_at_any_write(archive: Archive, pg_conn: Conn) -> N
         except Crash:
             begun = count(pg_conn, "SELECT count(*) FROM rights.capture_gaps") > 0
         else:
-            assert nth > 3
+            assert nth == 3  # the server's name, then the channel with its gap in one
             break
         StoppingArchive.stop = None
         server.post(message(35))

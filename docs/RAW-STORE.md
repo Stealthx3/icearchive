@@ -119,7 +119,10 @@ the archive; Phase 3 writes the procedure.
   text, embeds or files. The store takes a blank message, or a blank version of a stored one, only if the
   caller made sure that the intent was there (`content_known`). Then the member really emptied it, and the old
   words go. The backfill asks before and after reading a page with a blank message; if the intent is missing,
-  the run ends and the cursor stays in front of that page.
+  the run ends and the cursor stays in front of that page. Messages Discord writes itself (joins, pins, boosts)
+  are blank by nature and don't count.
+- **What isn't kept is named.** A forwarded message, a poll, a sticker or buttons leave only that word in the sealed
+  content (`left_out`). A forward's words belong to someone Discord doesn't name.
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
   stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the

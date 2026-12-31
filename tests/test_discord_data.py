@@ -125,13 +125,41 @@ def test_a_forward_keeps_nothing_of_the_other_message() -> None:
         )
     )
     assert got.is_blank
+    assert got.payload()["left_out"] == ["forwarded message"]
     assert got.reply_to_id is None
     assert OTHER not in str(got.payload())
 
 
-@pytest.mark.parametrize("more", [{"sticker_items": [{"id": "1", "name": "x"}]}, {"type": 7}])
-def test_messages_without_words_are_blank(more: JSON) -> None:
-    assert discord.message(msg(content="", **more)).is_blank
+POLL = {"question": {"text": OTHER}, "answers": [{"poll_media": {"text": OTHER}}]}
+
+
+@pytest.mark.parametrize(
+    ("more", "said", "blank"),
+    [
+        # Stickers come without the intent too, so a text beside them may be missing.
+        ({"sticker_items": [{"id": "1", "name": OTHER}]}, "sticker", True),
+        # Without the intent these two aren't there at all.
+        ({"poll": POLL}, "poll", False),
+        ({"components": [{"type": 1, "label": OTHER}]}, "buttons", False),
+    ],
+)
+def test_what_is_not_kept_is_named_without_its_words(more: JSON, said: str, blank: bool) -> None:
+    got = discord.message(msg(content="", **more))
+    assert got.payload()["left_out"] == [said]
+    assert OTHER not in str(got.payload())
+    assert got.is_blank is blank
+
+
+def test_an_ordinary_payload_names_nothing() -> None:
+    assert "left_out" not in discord.message(msg()).payload()
+
+
+@pytest.mark.parametrize(
+    ("kind", "blank"), [(0, True), (19, True), (99, True), (6, False), (7, False), (21, False)]
+)
+def test_blank_by_nature(kind: int, blank: bool) -> None:
+    """Discord wrote "joined the server" itself: a blank one hides no member's words."""
+    assert discord.message(msg(type=kind, content="")).is_blank is blank
 
 
 def test_who_wrote_it() -> None:
@@ -272,6 +300,12 @@ def test_discords_time() -> None:
     for headers in ({}, {"Date": "noon"}, {"Date": "Sat, 01 Mar 2025 12:00:00 -0000"}):
         with pytest.raises(SourceUnavailableError):
             discord.answered_at(headers)
+
+
+def test_no_access_is_not_deleted() -> None:
+    """The two answers look alike, and only one of them removes a channel's messages."""
+    assert isinstance(discord.channel_refusal(5, 403, 50001), ChannelUnreadableError)
+    assert isinstance(discord.channel_refusal(5, 404, 10003), ChannelGoneError)
 
 
 def test_only_an_unknown_channel_is_a_deleted_one() -> None:

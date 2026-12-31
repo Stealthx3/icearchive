@@ -6,10 +6,12 @@ no token, no library. The adapter that talks to Discord calls them for every ans
 **Other people's words are left out.** A reply can bring the quoted message along, and a forward
 brings a copy of the forwarded one *without saying who wrote it*. Stored with this message, those
 words would be sealed with the wrong member's key, and their author could neither find nor erase
-them. A reply keeps the ID of what it answers; a forward comes out blank.
+them. A reply keeps the ID of what it answers.
 
-**What a message can hold beyond that is not kept yet:** polls, stickers and components (buttons).
-A message with nothing else comes out blank.
+**Polls, stickers and components (buttons) aren't kept** in the first version.
+
+``Message.left_out`` names what was there, without its words, so that a reader doesn't take a
+forward or a poll for an empty or a withheld message.
 
 **Errors name IDs, field names and numbers, never a value.**
 """
@@ -34,13 +36,24 @@ from icearchive.capture.source import (
     SourceError,
     SourceUnavailableError,
 )
-from icearchive.model import Attachment, Author, Channel, Guild, Message
+from icearchive.model import (
+    BUTTONS,
+    FORWARD,
+    POLL,
+    STICKER,
+    Attachment,
+    Author,
+    Channel,
+    Guild,
+    Message,
+)
 from icearchive.store.archive import snowflake_time
 
 Data = Mapping[str, Any]
 
 UNKNOWN_CHANNEL = 10003  # the only answer that says a channel was deleted
 REPLY = 19
+FORWARDED = 1  # the type of a message reference
 EPHEMERAL = 1 << 6  # only the one who used a command sees it
 _CONTENT_FLAGS = 1 << 18 | 1 << 19  # an application's flags: the intent, for large and small bots
 _WAIT = 5.0  # seconds, when a rate limit doesn't say how long
@@ -154,9 +167,21 @@ def message(data: Data) -> Message:
             embeds=tuple(dict(e) for e in d["embeds"]),
             mentions=tuple(int(u["id"]) for u in d["mentions"]),
             attachments=tuple(_attachment(a) for a in d["attachments"]),
+            left_out=_left_out(d),
         )
 
     return _checked("message", data, read)
+
+
+def _left_out(d: Data) -> tuple[str, ...]:
+    forwarded = (d.get("message_reference") or {}).get("type") == FORWARDED
+    there = (
+        (FORWARD, forwarded or d.get("message_snapshots")),
+        (POLL, d.get("poll")),
+        (STICKER, d.get("sticker_items") or d.get("stickers")),
+        (BUTTONS, d.get("components")),
+    )
+    return tuple(kind for kind, found in there if found)
 
 
 def _author(d: Data, webhook: bool) -> Author:

@@ -1114,6 +1114,23 @@ def test_intent_back_before_anyone_asked(archive: Archive, start: Runner) -> Non
     assert_complete(archive, server)
 
 
+def test_joins_cost_no_extra_requests(archive: Archive, start: Runner) -> None:
+    """A welcome channel: Discord's own messages, blank by nature."""
+    server = make_server(messages=0)
+    for mid in (1, 2, 3):
+        server.post(replace(message(mid, content=""), kind="user_join"))
+    start(server)
+    assert_complete(archive, server)
+    assert server.log.count("may see content") == 1
+
+
+def test_what_was_left_out_is_kept_as_a_word(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    server.post(replace(message(1, content=""), left_out=("poll",)))
+    start(server)
+    assert (archive.read_message(1) or {}).get("left_out") == ["poll"]
+
+
 def test_intent_lost_twice(archive: Archive, start: Runner) -> None:
     """The second look comes empty as well, because the intent went again after the answer."""
     server = make_server()

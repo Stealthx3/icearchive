@@ -145,7 +145,9 @@ too ([design](design/live-engine.md)).
   - [ ] The queue sweep and the orphan sweep run on a schedule.
 - [x] Discord's data turned into the archive's records (`icearchive.capture.discord_data`), from its public
       documentation and made-up examples; no connection, no token.
-- [ ] Decide what to do with polls, which are a member's words but aren't kept yet; stickers and buttons too.
+- [ ] Later, if the owner wants them: polls, with the same rules as any text (the question is its author's words);
+      stickers and buttons. Until then the archive says only that one was there. They can still be read while they
+      exist on Discord.
 - [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)
       [assumption]. Runs only once the Discord application and test server exist. It checks the history
       permission itself: without it Discord returns an empty page, not an error (checked in Discord's
@@ -189,6 +191,7 @@ restore that backup with the newest rights backup. The member's rows and files a
 
 **Goal.** Yearly books from the raw store, with media and volumes, valid under EPUBCheck.
 
+- [ ] What a message held and the archive doesn't keep is named in its place: "forwarded message", "poll".
 - [ ] Glacier first, then Chat, Paperback, Yearbook, Transcript and Gallery.
 - [ ] Media inside the book; volumes when a year is too large [assumption: size threshold set here].
 - [ ] Redaction records rendered as placeholders, never as content.

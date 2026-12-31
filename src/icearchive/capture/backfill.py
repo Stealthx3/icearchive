@@ -20,8 +20,8 @@ the permission may have come back just after the first answer.
 
 **A blank message is stored only if its member certainly left it blank.** Discord sends every
 message blank when the bot lacks the message content intent, and the owner can switch that off while
-a run reads. So a page with a blank message counts only if the intent was there before *and* after it
-was read. If it is missing, the run ends, and the cursor stays in front of the page.
+a run reads. So a page with a blank message counts only if the intent was there before *and* after
+it was read. If it is missing, the run ends, and the cursor stays in front of the page.
 
 **Only a certain deletion removes anything:** gone from its own history *and* missing from a fresh
 list of channels. If it can't be written down, the other channels go on, it is tried once more at

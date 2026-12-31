@@ -11,6 +11,7 @@
 * **repeated and reordered events**: ``repeat_last()``, and ``held()`` with an order;
 * **a gap after a disconnect**: ``disconnected()`` loses its events and ends with ``Gap``;
 * **short pages that aren't the last**: ``short_pages = n``;
+* **a page with a hole**: a message in ``left_out`` is there, but no page has it;
 * **a lost permission** as opposed to a deletion, with an error (``lose_access``) or, as Discord
   does for the history permission, with empty pages (``hide_history``);
 * **expired file links** (``expire_links``) as opposed to deleted files;
@@ -42,8 +43,10 @@ from icearchive.capture.source import (
     ChannelUnreadableError,
     Event,
     Gap,
+    Malformed,
     MessageCreated,
     MessageEdited,
+    MessageGoneError,
     MessagesDeleted,
     SourceError,
     SourceUnavailableError,
@@ -67,6 +70,7 @@ class FixtureSource:
         self._listeners: list[asyncio.Queue[Event | None]] = []
         self._closed = False
         self.short_pages = MAX_PAGE  # no page holds more than this, whatever the limit
+        self.left_out: set[int] = set()
         self._held: list[Event] | None = None
         self._connected = True
         self._last: Event | None = None
@@ -288,10 +292,23 @@ class FixtureSource:
     def _visible(self, channel_id: int) -> list[Message]:
         if channel_id in self._hidden:
             return []
-        messages = self.current(channel_id)
-        if self.content_intent:
-            return messages
-        return [replace(m, content="", embeds=(), attachments=()) for m in messages]
+        return [self._as_seen(m) for m in self.current(channel_id) if m.id not in self.left_out]
+
+    def _as_seen(self, m: Message) -> Message:
+        return m if self.content_intent else replace(m, content="", embeds=(), attachments=())
+
+    async def message(self, channel_id: int, message_id: int) -> Message | Malformed:
+        request = self._ask(f"message {channel_id} {message_id}")
+        await self._refuse(request, self._problem(channel_id, 1))
+        if channel_id in self._hidden:
+            await self._refuse(request, ChannelUnreadableError(channel_id))
+        found = self._messages[channel_id].get(message_id)
+        if found is None:
+            await self._refuse(request, MessageGoneError(message_id))
+        assert found is not None
+        answer = self._as_seen(found)
+        await self._on_the_way(request)
+        return answer
 
     async def _refuse(self, request: int, problem: SourceError | None) -> None:
         """An error is an answer too: something can happen while it is on its way."""

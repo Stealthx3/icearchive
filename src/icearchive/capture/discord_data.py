@@ -37,6 +37,7 @@ from icearchive.capture.source import (
     Malformed,
     MessageCreated,
     MessageEdited,
+    MessageGoneError,
     MessagesDeleted,
     NotUnderstood,
     RateLimitedError,
@@ -59,6 +60,7 @@ from icearchive.store.archive import snowflake_time
 
 Data = Mapping[str, Any]
 
+UNKNOWN_MESSAGE = 10008  # the only answer that says a message was deleted
 UNKNOWN_CHANNEL = 10003  # the only answer that says a channel was deleted
 REPLY = 19
 FORWARDED = 1  # the type of a message reference
@@ -473,22 +475,32 @@ def channel_refusal(
     return ChannelUnreadableError(channel_id)
 
 
+def message_refusal(
+    channel_id: int, message_id: int, status: int, code: int = 0, retry_after: float | None = None
+) -> SourceError:
+    """A request for one message was refused. Only "unknown message" says that it was deleted."""
+    if status == 404 and code == UNKNOWN_MESSAGE:
+        return MessageGoneError(message_id)
+    return channel_refusal(channel_id, status, code, retry_after)
+
+
 def file_refusal(attachment_id: int, status: int, retry_after: float | None = None) -> SourceError:
     """A file wasn't given out. The file server doesn't say whether it was deleted or only its
     address has expired, so it is always the second: then the message is read again, and decides."""
     return refusal(status, retry_after) or AttachmentLinkExpiredError(attachment_id)
 
 
+def message_or_malformed(data: Data) -> Message | Malformed:
+    """One message that is certainly there. Without a usable ID nobody could say which one."""
+    try:
+        return message(data)
+    except UnexpectedDataError as exc:
+        if exc.item_id is None:
+            raise
+        return Malformed(exc.item_id, exc.problem)
+
+
 def messages(page: Sequence[Data]) -> tuple[Message | Malformed, ...]:
     """A history page, in Discord's order. Nothing is left out: an empty page means the end. A
     message without a usable ID spoils the page: nobody could say which one is missing."""
-
-    def read(data: Data) -> Message | Malformed:
-        try:
-            return message(data)
-        except UnexpectedDataError as exc:
-            if exc.item_id is None:
-                raise
-            return Malformed(exc.item_id, exc.problem)
-
-    return tuple(read(m) for m in page)
+    return tuple(message_or_malformed(m) for m in page)

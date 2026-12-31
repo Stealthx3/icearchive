@@ -95,23 +95,25 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
       the awkward cases on demand (`tests/fixture_source.py`).
 - [x] Admin channel list (settings file first, panel in Phase 6): a listed channel covers its public
       threads; a private thread needs its own listing. Selection is built; the engine doesn't use it yet.
-- [ ] The store, made ready for the engine (its own PR, before the backfill; reviews of 31 Dec):
-  - [ ] After an error at commit, files are left to the sweep: the commit may have succeeded, and
+- [x] The store, made ready for the engine (its own PR, before the backfill; reviews of 31 Dec):
+  - [x] After an error at commit, files are left to the sweep: the commit may have succeeded, and
         deleting them would lose them for good.
-  - [ ] A message with a newer `edited_at` than the stored one replaces its text.
-  - [ ] Early markers and early edits expire.
-  - [ ] A lock timeout, and a transaction timeout well below the orphan sweep's hour.
-  - [ ] `sweep_orphans` refuses when no attachments are recorded but files exist.
-  - [ ] Cached keys are cleared in every `Archive` after an erasure.
-  - [ ] `redact_message` takes the message lock, for retention.
-  - [ ] `log_error_verbosity=terse` on the database.
-  - [ ] Thread names sealed like message content and erased with their owner's data; no name stored
+  - [x] A message with a newer `edited_at` than the stored one replaces its text.
+  - [x] Early markers and early edits expire.
+  - [x] A lock timeout, and a transaction timeout well below the orphan sweep's hour.
+  - [x] `sweep_orphans` refuses when no attachments are recorded but files exist.
+  - [x] Cached keys are cleared in every `Archive` after an erasure.
+  - [x] `redact_message` takes the message lock, for retention.
+  - [x] `log_error_verbosity=terse` on the database.
+  - [x] Thread names sealed like message content and erased with their owner's data; no name stored
         when the owner isn't known. Before any thread is stored.
-  - [ ] What the engine needs: attach a file later (when only its metadata was kept), redact a deleted
+  - [x] What the engine needs: attach a file later (when only its metadata was kept), redact a deleted
         channel (only on a certain deletion, never when it's merely unreadable), list the stored IDs
         in a range (to find missed deletions), cursor methods.
 - [ ] REST backfill with resumable cursors (`capture_cursors`), rate-limit backoff, restart without gaps.
-      Only an empty page ends a channel. Tested by stopping at every request and every store write.
+      Only an empty page ends a channel; when the **first** page is empty, the history permission is
+      checked before the channel is marked finished. Tested by stopping at every request and every
+      store write.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.

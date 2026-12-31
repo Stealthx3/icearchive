@@ -8,7 +8,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 
 | Table | Holds | Member content? |
 | --- | --- | --- |
-| `guilds`, `channels` | The server and its channels; `channels.archived` is the admin's list; `retention_days` per channel | No (server names) |
+| `guilds`, `channels` | The server and its channels; `channels.archived` is the admin's list; `retention_days` per channel; `deleted_at` once a channel is certainly deleted. A **thread's** name is its starter's words: sealed with their key, never in clear | Thread names, sealed |
 | `authors` | A member by Discord user ID, and whether it's a bot | ID only |
 | `keystore.author_keys` | Each author's data key, wrapped by the key-encryption key; a destroyed key keeps only its ID and time. In its own schema, backed up separately | No |
 | `author_profiles` | Profile snapshots (user name, display name, avatar), sealed | Sealed |
@@ -24,7 +24,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
-| `capture_cursors` | Backfill progress per channel | No |
+| `capture_cursors` | Per channel: oldest and newest message seen, and whether the backfill is finished | No |
 | `icearchive_migrations` | Applied migrations with checksums | No |
 
 ## How it keeps members' rights
@@ -50,7 +50,7 @@ live database all of that happens at once. What older backups still hold, and fo
 under *Backups*. The keyed hash (HMAC with a secret pepper) lets the bot refuse to capture the
 member again without keeping their Discord ID. [assumption: Phase 3 confirms this with the owner]
 
-**Retention.** `apply_retention(now)` redacts messages older than each channel's `retention_days` and logs
+**Retention.** `Archive.apply_retention(now)` redacts, in batches, messages older than each channel's `retention_days` and logs
 the run. Channels without a value keep their messages until a member or the owner removes them.
 [assumption: the default retention is the owner's call in Phase 3]
 
@@ -84,6 +84,25 @@ the archive; Phase 3 writes the procedure.
   sweep. Files left by a failed write are removed at once, and files left by a crash before commit
   are swept as orphans once they're older than an hour. Files over the size cap, or not the size
   Discord reported, keep their metadata only.
+- **A commit's outcome can be unknown.** If the connection fails before the commit is sent, nothing was
+  written and the files go at once. If it fails while committing, the write may have happened, so the
+  files stay and `CommitUnknownError` is raised; the orphan sweep settles it. Every method can be
+  called again safely.
+- **A newer version replaces the text.** A backfilled message with a later `edited_at` than the stored
+  one replaces it; the same or an older version changes nothing.
+- **Time limits.** Waiting for a lock ends after 10 seconds and a whole write after 5 minutes, well
+  below the hour after which an unreferenced file counts as an orphan. Early markers and early edits
+  are forgotten after 24 hours.
+- **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the
+  wrong database.
+- **Lock order:** member, message, then rows, several messages in ascending ID order. Retention and
+  channel deletion work in batches of 500, because each message costs a lock; an erasure works on
+  whole sets under the member's lock.
+- **A deleted channel** (`redact_channel`) is marked first, which waits for writes in flight and refuses
+  later ones; then its messages and its threads' are redacted. Only for a certain deletion, never for
+  a channel that can't be read.
+- **An erasure reaches every writer's memory:** each forgets its cached keys at its next write or
+  periodic sweep.
 - **Errors say little.** Database errors surface as `StoreError` with only the SQLSTATE, and the data
   records' `repr` shows IDs only, so no member's words or values reach a log.
 

@@ -7,6 +7,8 @@ name: icearchive
 services:
   db:
     image: postgres:17
+    # terse: an error's DETAIL can quote a row's values (member IDs) into the server log.
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
     restart: unless-stopped
     environment:
       POSTGRES_DB: icearchive

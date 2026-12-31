@@ -46,6 +46,8 @@ the 5-hour window passes 80%.
 
 ## Log
 - 2026-12-17 — Phase 0 run at medium as briefed; no slides.
+- 2026-12-31 — effort Phase 2 store for the engine medium → high (risky: locks, commit outcomes); back to
+  medium for the backfill.
 - 2026-12-31 — effort Phase 2 store rework medium → high (risky: concurrency and members' rights, after
   a review with five blocking points); back to medium for the next PR.
 - 2026-12-26 — Phase 1 spike at medium; one read-only Explore agent mapped Grimmory's API from the icetome

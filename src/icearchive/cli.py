@@ -121,6 +121,9 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     with _connect(_settings(args)) as conn:
         _, todo = status(conn)
+        verbosity = conn.execute("SHOW log_error_verbosity").fetchone()[0]
+    if verbosity != "terse":
+        print("WARN set log_error_verbosity=terse on the database", file=sys.stderr)
     if todo:
         print(
             f"FAIL {len(todo)} migration(s) pending; run `icearchive db migrate`", file=sys.stderr

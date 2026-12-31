@@ -83,6 +83,10 @@ If you edit an archived message while you're opted out, we hide its old text and
 no backup brings the text back. Once the message is removed, by you or with an erasure, that note is deleted within
 [39] days. If the archive is restored from a backup in the meantime, it can take that long again.
 
+If a thread was started from such a message, its name may repeat your old words, so we hide it. The archive then also
+notes the thread's number, how often its name was hidden, and the day it last was. That note is deleted [39] days after
+that day at the latest, or after the last restore from a backup if that was later.
+
 ## Children
 
 Discord requires its users to be at least 13 (or older where local law says so). [Owner: state the

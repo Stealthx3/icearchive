@@ -46,6 +46,10 @@ members' real messages aren't read before the check that finds such deletions ex
 **Don't restore a backup by hand** until the restore command exists. Without it the archive doesn't notice, and shows
 what was deleted or replaced since that backup.
 
+**Back up the `rights` schema right after every update that runs a migration.** A rights backup from before it can lack
+a table that the archive counts on. Beside such an archive the program would stop with an error when it stores a
+channel.
+
 Set `[backups] archive_days` **before the first real message**. It is the age, in days, of the oldest backup of the
 archive that could still be restored. If your backup service counts backups instead of days, or cleans up less than
 once a day, take the oldest one there can ever be. `icearchive config check` says so if nothing is set.

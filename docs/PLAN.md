@@ -169,7 +169,7 @@ is open, no real message is read. Whatever a later review adds goes here too.
 **1. Built and tested, without a connection**
 
 - [x] What the reviews of 31 Dec asked for: every point ticked above.
-- [ ] The IDs of threads whose name was hidden are kept in `rights` (its own PR),
+- [x] The IDs of threads whose name was hidden are kept in `rights` (its own PR),
       so that a restore of an older backup can't bring such a name back after its mark is gone.
 - [ ] **The check after a stop**, on the fixture source ([design](design/live-engine.md)):
   - [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
@@ -219,18 +219,19 @@ what is missing.
       ([why](OPERATOR-GUIDE.md#backups)). Raising it later doesn't bring back marks that already ended.
 - [ ] **Gate:** the owner allows the first real message.
 
-**4. Proposed, for the owner to decide** (by the IceArchive session; no ruling yet)
+**4. What the privacy policy promises** (coordinating session's ruling of 31 Dec; the owner's veto is open)
 
-These are planned for Phases 3 to 8, so without a decision real messages could be read before they exist. The draft
-privacy policy promises each of them. Recommendation: all of them first.
+A promise nobody can use yet isn't kept, so these come before the first real message, too. They are taken out of
+Phases 3 to 8, smallest first; their full lists stay there.
 
-- [ ] A member can say "stop archiving me", delete a message and erase everything. The store can do all three; there is
-      no command for it, neither for members nor for the operator.
-- [ ] The backups run in their three streams, and the restore command exists. Until then a restored archive shows what
-      was deleted since.
+- [ ] **The operator's commands** for what the store can already do: a member stops being archived, and starts again;
+      a message is deleted; a member is erased.
+- [ ] **The backups and the restore command** (Phase 3): the three streams, and a restore that hides every channel until
+      it is checked and erases again who was erased.
   - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
-- [ ] The privacy policy is final and published where members find it, and they were told beforehand that archiving
-      starts.
+- [ ] **The members' commands** on Discord: "stop archiving me", delete a message, erase everything.
+- [ ] **The privacy policy** (Phase 8) is final and published where members find it, and they were told beforehand that
+      archiving starts.
 
 ## Phase 3: Member rights
 
@@ -247,6 +248,8 @@ privacy policy promises each of them. Recommendation: all of them first.
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
   - [ ] Its order: restore, migrate, `Checks.restored()`, and only then anything else.
+  - [ ] An archive that is newer than the rights backup: a migration can count as applied while its table in `rights`
+        is missing. The command says so before anything is stored, or makes the table.
   - [ ] It calls `Checks.restored()`: every channel owes a check. Until it is done, nothing of that channel is shown:
         books, search and exports included. Thread names too. The restored rows can hold deleted and replaced words.
   - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in

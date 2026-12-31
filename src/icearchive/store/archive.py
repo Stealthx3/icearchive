@@ -679,15 +679,17 @@ class Archive:
     ) -> ChannelSaved:
         """Write the row. A sealed name already stored stays unless ``drop_name``.
 
-        A thread that is new while the message it was started from is withheld has a hidden name.
+        A thread that is new while the message it was started from is withheld has a hidden name;
+        so has one whose name was hidden before a restore from a backup that doesn't hold it.
         ``renamed``: the stored name was another one and goes now, so nothing is left to hide."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
             " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private, name_hidden)"
             " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s,"
-            " %s AND is_withheld(%s) AND NOT EXISTS (SELECT 1 FROM channels p"
-            " WHERE p.channel_id = %s AND p.kind = 'forum'))"
+            " %s AND (EXISTS (SELECT 1 FROM rights.hidden_names WHERE thread_id = %s)"
+            " OR is_withheld(%s) AND NOT EXISTS (SELECT 1 FROM channels p"
+            " WHERE p.channel_id = %s AND p.kind = 'forum')))"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
             " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
@@ -714,6 +716,7 @@ class Archive:
                 bool(listing and listing.itself),
                 channel.private if channel.is_thread else None,
                 channel.is_thread,
+                channel.id,
                 channel.id,
                 channel.parent_id,
                 archived,
@@ -1947,17 +1950,28 @@ class Archive:
         Never the mark of a stored message. For a removed one, a backup that holds it is older than
         its redaction record, or than the last restore: that may have brought the message back, and
         a second one the old record. So the later of the two counts, plus :data:`BACKUP_MARGIN`.
-        With neither, the mark stays."""
+        With neither, the mark stays.
+
+        What is remembered about hidden thread names (migration 0011) ends likewise, counted from
+        the day the name was hidden: every later backup knows that itself. It isn't in the
+        result."""
         if backup_days < 1:
             raise ValueError("backups are kept for at least 1 day")
+        kept = timedelta(days=backup_days) + BACKUP_MARGIN
         with self._write():
+            self._execute(
+                "DELETE FROM rights.hidden_names WHERE"
+                " greatest(hidden_on::timestamp AT TIME ZONE 'UTC',"
+                " (SELECT max(restored_at) FROM restores)) < now() - %s",
+                (kept,),
+            )
             return self._execute(
                 "DELETE FROM rights.withheld w"
                 " WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = w.message_id)"
                 " AND greatest("  # it ignores a missing one
                 "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
                 " (SELECT max(restored_at) FROM restores)) < now() - %s",
-                (timedelta(days=backup_days) + BACKUP_MARGIN,),
+                (kept,),
             ).rowcount
 
     # ---------- reading back (renderer, tests) ----------

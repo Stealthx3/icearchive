@@ -102,11 +102,23 @@ class Checks:
         a = self._archive
         with a._write():
             a._execute("INSERT INTO restores VALUES (now()) ON CONFLICT DO NOTHING")
-            # As in migration 0007: the backup may be from before the mark, which outlived it.
+            # Names that were hidden after the backup was made. The stored one goes as well: it may
+            # be older than the hidden one, and then that would look like a rename and be shown.
+            # First, as in migration 0007, by the mark: for a row that was never counted.
             a._execute(
-                "UPDATE channels c SET name_hidden = true"
-                " WHERE c.kind = 'thread' AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
+                "UPDATE channels c SET name_hidden = true, sealed_name = NULL, name_key_id = NULL"
+                " WHERE c.kind = 'thread' AND c.name_hidings = 0"
+                " AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
                 " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
+            )
+            # Then by the count, with or without a mark. A row with the full count is from after,
+            # and right: the thread may have been renamed since. (Where this hides a name, the
+            # trigger counts once more.)
+            a._execute(
+                "UPDATE channels c SET name_hidden = true, name_hidings = h.hidings,"
+                " sealed_name = NULL, name_key_id = NULL"
+                " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
+                " AND c.name_hidings < h.hidings"
             )
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"

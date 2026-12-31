@@ -357,6 +357,7 @@ def test_a_thread_renamed_while_its_owner_is_out(stored: Archive) -> None:
 
 
 RENAMED = replace(FROM_1, name="something else")
+ANOTHER = replace(FROM_1, name="yet another")
 
 
 def lifted(archive: Archive) -> None:
@@ -656,7 +657,8 @@ def test_a_restore_remembers_that_a_threads_name_is_hidden(
     thread = Channel(1, GUILD, "the old words", "thread", GENERAL, private=False, owner_id=ALEX.id)
     stored.save_channel(thread, True)
     marked(stored, pg_conn)
-    pg_conn.execute("UPDATE channels SET name_hidden = false")
+    pg_conn.execute("UPDATE channels SET name_hidden = false, name_hidings = 0")
+    pg_conn.execute("DELETE FROM rights.hidden_names")  # the mark alone must do
     checks = Checks(stored)
     checks.restored()
     for channel in (GENERAL, 1):
@@ -666,3 +668,308 @@ def test_a_restore_remembers_that_a_threads_name_is_hidden(
     assert marks(pg_conn) == []
     # A post's title is a text of its own.
     assert stored.channel_name(1) == ("the old words" if kind == "forum" else None)
+
+
+# ---------- a hidden thread name, and a restore ----------
+
+
+def backup(conn: Conn) -> tuple[Any, ...] | None:
+    """The thread's row as an archive backup of this moment holds it."""
+    return conn.execute("SELECT to_jsonb(c)::text FROM channels c WHERE channel_id = 1").fetchone()
+
+
+def restore(archive: Archive, conn: Conn, row: tuple[Any, ...] | None) -> None:
+    """Put the row back beside today's rights, and finish both checks. As with ``pg_dump``, no
+    trigger runs for the row."""
+    conn.execute("DELETE FROM capture_checks WHERE channel_id = 1")
+    conn.execute("DELETE FROM channels WHERE channel_id = 1")
+    if row is not None:
+        conn.execute("ALTER TABLE channels DISABLE TRIGGER USER")
+        conn.execute(
+            "INSERT INTO channels SELECT * FROM jsonb_populate_record(NULL::channels, %s::jsonb)",
+            row,
+        )
+        conn.execute("ALTER TABLE channels ENABLE TRIGGER USER")
+    checks = Checks(archive)
+    checks.restored()
+    for channel in (GENERAL, 1) if row is not None else (GENERAL,):
+        checks.begin(channel)
+        checks.finish(channel)
+
+
+def remembered(conn: Conn) -> list[int]:
+    rows = conn.execute("SELECT thread_id FROM rights.hidden_names ORDER BY 1").fetchall()
+    return [thread_id for (thread_id,) in rows]
+
+
+def hidden_without_mark(archive: Archive, conn: Conn) -> tuple[Any, ...] | None:
+    """Return the backup from before the name was hidden. The mark is gone since."""
+    archive.save_channel(FROM_1, True)
+    before = backup(conn)
+    marked(archive, conn)
+    lifted(archive)
+    assert marks(conn) == []
+    return before
+
+
+def test_a_backup_from_before_the_name_was_hidden(stored: Archive, pg_conn: Conn) -> None:
+    before = hidden_without_mark(stored, pg_conn)
+    restore(stored, pg_conn, before)
+    assert stored.channel_name(1) is None
+    stored.save_channel(FROM_1, True)  # Discord still has the same name
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_that_backup_after_the_thread_was_renamed(stored: Archive, pg_conn: Conn) -> None:
+    """Whether the new name is the one that was hidden can't be known, so it waits for a rename."""
+    before = hidden_without_mark(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    restore(stored, pg_conn, before)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(ANOTHER, True)
+    assert stored.channel_name(1) == "yet another"
+
+
+def test_a_backup_with_an_older_name_than_the_hidden_one(stored: Archive, pg_conn: Conn) -> None:
+    """The name that was hidden isn't the one in the backup, but that is no rename."""
+    stored.save_channel(replace(FROM_1, name="plan"), True)
+    before = backup(pg_conn)
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    lifted(stored)
+    restore(stored, pg_conn, before)
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_a_backup_from_the_first_time_a_name_was_hidden(stored: Archive, pg_conn: Conn) -> None:
+    """Hidden, renamed, hidden again. The backup's row says that its name is hidden, but it means
+    the first one."""
+    hidden_without_mark(stored, pg_conn)
+    first = backup(pg_conn)
+    stored.save_channel(RENAMED, True)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    restore(stored, pg_conn, first)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(ANOTHER, True)
+    assert stored.channel_name(1) == "yet another"
+
+
+def test_a_newer_backup_from_before_the_first_restore(stored: Archive, pg_conn: Conn) -> None:
+    """It holds a harmless name, but since then the restore hid the name once more. More is hidden
+    than need be, until the next rename."""
+    before = hidden_without_mark(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    after = backup(pg_conn)
+    restore(stored, pg_conn, before)
+    restore(stored, pg_conn, after)
+    assert stored.channel_name(1) is None
+    stored.save_channel(ANOTHER, True)
+    # The restore took the name away, so this one only takes its place.
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_a_backup_from_after_the_rename_keeps_its_name(stored: Archive, pg_conn: Conn) -> None:
+    """Otherwise every such name would be hidden by every restore, until the next rename."""
+    hidden_without_mark(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    restore(stored, pg_conn, backup(pg_conn))
+    assert stored.channel_name(1) == "something else"
+
+
+def test_that_name_also_stays_while_the_mark_is_there(stored: Archive, pg_conn: Conn) -> None:
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    restore(stored, pg_conn, backup(pg_conn))
+    assert marks(pg_conn) == [1]
+    lifted(stored)  # until then no name is shown at all
+    assert stored.channel_name(1) == "something else"
+
+
+def test_a_backup_from_between_hiding_and_renaming(stored: Archive, pg_conn: Conn) -> None:
+    hidden_without_mark(stored, pg_conn)
+    between = backup(pg_conn)
+    stored.save_channel(RENAMED, True)
+    restore(stored, pg_conn, between)
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+    restore(stored, pg_conn, backup(pg_conn))
+    assert stored.channel_name(1) == "something else"
+
+
+def test_an_old_backup_and_then_a_new_one(stored: Archive, pg_conn: Conn) -> None:
+    before = hidden_without_mark(stored, pg_conn)
+    restore(stored, pg_conn, before)
+    stored.save_channel(FROM_1, True)
+    stored.save_channel(RENAMED, True)
+    after = backup(pg_conn)
+    restore(stored, pg_conn, after)
+    assert stored.channel_name(1) == "something else"
+    restore(stored, pg_conn, before)
+    assert stored.channel_name(1) is None
+
+
+def test_a_name_hidden_for_the_second_time(stored: Archive, pg_conn: Conn) -> None:
+    """The backup is from after the first rename, but from before the second name was hidden."""
+    hidden_without_mark(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    between = backup(pg_conn)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    restore(stored, pg_conn, between)
+    assert stored.channel_name(1) is None
+
+
+def test_a_thread_the_backup_does_not_hold(stored: Archive, pg_conn: Conn) -> None:
+    """It is new to the restored archive, but Discord still gives it the old words as its name.
+    And what is remembered about it ends like everything else."""
+    hidden_without_mark(stored, pg_conn)
+    restore(stored, pg_conn, None)
+    assert remembered(pg_conn) == [1]
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+    pg_conn.execute("UPDATE rights.hidden_names SET hidden_on = current_date - 39")
+    pg_conn.execute("UPDATE restores SET restored_at = now() - interval '39 days'")
+    stored.expire_marks(35)
+    assert remembered(pg_conn) == []
+
+
+def test_the_count_goes_on_where_rights_left_off(stored: Archive, pg_conn: Conn) -> None:
+    """Hidden twice; then a restore without the thread, which is saved as new. A backup from
+    between the two hidings must still look older."""
+    hidden_without_mark(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    between = backup(pg_conn)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    restore(stored, pg_conn, None)
+    stored.save_channel(RENAMED, True)
+    assert hidings(pg_conn) == (3, 3)
+    restore(stored, pg_conn, between)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) is None
+
+
+@pytest.mark.parametrize("gone", ["renamed", "off the list", "deleted"])
+def test_the_name_is_remembered_when_it_leaves(stored: Archive, pg_conn: Conn, gone: str) -> None:
+    before = hidden_without_mark(stored, pg_conn)
+    if gone == "renamed":
+        stored.save_channel(RENAMED, True)
+    elif gone == "off the list":
+        stored.save_channel(replace(FROM_1, private=True), False)
+    else:
+        stored._mark_channel_deleted(1)
+        stored.finish_deleted_channels()
+    assert remembered(pg_conn) == [1]
+    restore(stored, pg_conn, before)
+    assert stored.channel_name(1) is None
+
+
+@pytest.mark.parametrize(
+    ("hidden", "restored", "left"),
+    [(37, None, [1]), (39, None, []), (400, 37.9, [1]), (400, 38.1, []), (37, 400, [1])],
+)
+def test_what_is_remembered_ends_like_a_mark(
+    stored: Archive, pg_conn: Conn, hidden: int, restored: float | None, left: list[int]
+) -> None:
+    """Every backup that can still be restored is then from after the name was hidden."""
+    hidden_without_mark(stored, pg_conn)
+    pg_conn.execute(
+        "UPDATE rights.hidden_names SET hidden_on = current_date - %s::integer", (hidden,)
+    )
+    if restored is not None:
+        pg_conn.execute("INSERT INTO restores VALUES (now() - %s)", (timedelta(days=restored),))
+    assert stored.expire_marks(35) == 0  # it counts marks
+    assert remembered(pg_conn) == left
+    assert stored.channel_name(1) is None
+
+
+def test_a_new_thread_with_a_hidden_name_is_remembered(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    stored.save_channel(FROM_1, True)
+    assert remembered(pg_conn) == [1]
+
+
+def test_only_hidden_names_are_remembered(stored: Archive, pg_conn: Conn) -> None:
+    stored.save_channel(FROM_1, True)
+    stored.save_channel(OWN, True)
+    stored.save_channel(FROM_1, True)
+    assert remembered(pg_conn) == []
+
+
+def test_it_holds_nothing_but_the_id_a_day_and_how_often(stored: Archive, pg_conn: Conn) -> None:
+    """The day, not the time: that would say when the member edited the message."""
+    hidden_without_mark(stored, pg_conn)
+    columns = pg_conn.execute(
+        "SELECT column_name, data_type FROM information_schema.columns"
+        " WHERE table_schema = 'rights' AND table_name = 'hidden_names' ORDER BY 1"
+    ).fetchall()
+    assert columns == [("hidden_on", "date"), ("hidings", "integer"), ("thread_id", "bigint")]
+    times = pg_conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public'"
+        " AND table_name = 'channels' AND column_name LIKE 'name\\_hid%%' ORDER BY 1",
+        (),
+    ).fetchall()
+    assert times == [("name_hidden",), ("name_hidings",)]
+
+
+def hidings(conn: Conn) -> tuple[Any, ...] | None:
+    return conn.execute(
+        "SELECT c.name_hidings, h.hidings FROM channels c"
+        " JOIN rights.hidden_names h ON h.thread_id = c.channel_id"
+    ).fetchone()
+
+
+def test_hidings_are_counted_in_both_places(stored: Archive, pg_conn: Conn) -> None:
+    before = hidden_without_mark(stored, pg_conn)
+    assert hidings(pg_conn) == (1, 1)
+    stored.save_channel(RENAMED, True)
+    assert hidings(pg_conn) == (1, 1)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    assert hidings(pg_conn) == (2, 2)
+    restore(stored, pg_conn, before)  # its own count is 0
+    assert hidings(pg_conn) == (3, 3)
+    pg_conn.execute("DELETE FROM rights.hidden_names")  # its time has come
+    stored.save_channel(FROM_1, True)
+    stored.save_channel(RENAMED, True)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    assert hidings(pg_conn) == (4, 4)
+
+
+@pytest.mark.parametrize("newer_rights", [False, True])
+def test_names_hidden_before_that_migration(
+    stored: Archive, pg_conn: Conn, newer_rights: bool
+) -> None:
+    """Beside a newer rights backup the table is neither refused nor emptied, and the archive's
+    row doesn't look newer than what the table says."""
+    before = hidden_without_mark(stored, pg_conn)
+    stored.save_channel(OWN, True)
+    (path,) = Path(archive_module.__file__).parent.glob("migrations/0011_*.sql")
+    pg_conn.execute("DROP TRIGGER channels_note_hidden_name ON channels")
+    pg_conn.execute("DROP TRIGGER channels_remember_hidden_name ON channels")
+    pg_conn.execute("DROP FUNCTION note_hidden_name, remember_hidden_name")
+    pg_conn.execute("ALTER TABLE channels DROP COLUMN name_hidings")
+    if newer_rights:
+        pg_conn.execute("INSERT INTO rights.hidden_names VALUES (77, 1, current_date)")
+        pg_conn.execute("UPDATE rights.hidden_names SET hidings = 2 WHERE thread_id = 1")
+    else:
+        pg_conn.execute("DROP TABLE rights.hidden_names")
+    pg_conn.execute(path.read_text(encoding="utf-8").encode())
+    assert remembered(pg_conn) == ([1, 77] if newer_rights else [1])
+    assert hidings(pg_conn) == ((0, 2) if newer_rights else (1, 1))
+    if newer_rights:  # the name that was hidden last is another one than the backup's
+        restore(stored, pg_conn, backup(pg_conn))
+        stored.save_channel(RENAMED, True)
+    else:
+        restore(stored, pg_conn, before)
+    assert stored.channel_name(1) is None

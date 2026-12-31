@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,12 @@ def write_secret(path: Path, value: str) -> Path:
     path.write_text(value + "\n", encoding="utf-8")
     path.chmod(0o600)
     return path
+
+
+@pytest.fixture(autouse=True)
+def answers_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without waiting for Discord's answers to catch up. Tests of that set it themselves."""
+    monkeypatch.setattr(Archive, "answers_lag", timedelta(0))
 
 
 @pytest.fixture

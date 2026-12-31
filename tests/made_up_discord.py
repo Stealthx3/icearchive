@@ -39,7 +39,9 @@ KINDS = {
     "event": 22,
     "page": 5,
     "row": 14,
-    "ask": 2,
+    "ask": 6,
+    "names": 6,
+    "remove": 1,
     "out": 2,
     "in": 3,
     "expire": 1,
@@ -58,11 +60,11 @@ def plan(chance: random.Random, length: int) -> list[Step]:
             writers.append(chance.randrange(2))
             steps.append((kind, (posts, writers[-1], *_some(chance, 2, 2))))
             posts += 1
-        elif kind in ("edit", "delete", "name", "ask"):
+        elif kind in ("edit", "delete", "name", "ask", "remove"):
             if posts:
                 # Half of the time one of the first three, so more than one thing happens to them.
                 # Not when it is deleted, or little would be left to see in the end.
-                early = kind != "delete" and chance.random() < 0.5
+                early = kind not in ("delete", "remove") and chance.random() < 0.5
                 post = chance.randrange(min(posts, 3) if early else posts)
                 steps.append((kind, (post, *_some(chance, 5, 3))))
         else:
@@ -123,19 +125,18 @@ class Page:
 
 
 class World:
-    # Until step 1 of the design is built, everything on its way arrives before the random steps let
-    # a member back in: older words of theirs could be among it. Two scenarios marked ``not_built``
-    # say what goes wrong.
-    opt_in_at_any_time = False
-
-    def __init__(self, archive: Archive, conn: Conn) -> None:
-        self.archive, self.conn = archive, conn
+    def __init__(self, archive: Archive, conn: Conn, lag: float = 0.02) -> None:
+        """``lag``: how many seconds the store allows for. Discord's answers are half as late."""
+        self.archive, self.conn, self.lag = archive, conn, lag
+        archive.answers_lag = timedelta(seconds=lag)
         archive.save_channel(Channel(MEDIA, GUILD, "media"), archived=True)
         self.members = [Member(name) for name in PEOPLE]
         self.posts: dict[int, Post] = {}
         self.ids: dict[int, tuple[int, int]] = {}  # number: message ID and channel
         self.events: deque[tuple[str, Post, int]] = deque()
         self.page: Page | None = None
+        # A list of channels that isn't written yet: the count of hidings before, and the names.
+        self.listing: tuple[dict[int, int], list[tuple[Post, str]]] | None = None
         self.has_backup = False
         self.needs_check = False  # events were lost, so only a check brings everything back
         self.log: list[str] = []
@@ -159,28 +160,34 @@ class World:
         elif kind == "out" and not member.out and not member.erased:
             self.opt_out(member)
         elif kind == "in" and member.out and not member.erased:
-            if not self.opt_in_at_any_time:
-                self.catch_up()
             self.opt_in(member)
         elif kind == "erase":
             self.erase(member)
         elif kind == "backup":
             self.backup()
-        elif post is not None and not post.deleted:
+        elif kind == "names":
+            if self.listing is None:
+                self.ask_names()
+            else:
+                self.write_names()
+        elif kind == "remove" and post is not None:
+            self.remove_here(post)
+        elif post is not None and post.deleted_at is None:
             if kind == "edit":
                 self.edit(post, understood=more[0] > 0, keep_files=more[1] > 0)
             elif kind == "delete":
                 self.delete(post)
             elif kind == "name" and (post.names or (post.taken >= 0 and not post.hidings)):
                 self.rename(post, f"plan {len(post.names)}" if more[1] else self._quoted(post))
-                self.read_name(post)
+                if len(post.names) == 1:  # first saved after a mark is gone: an accepted limit
+                    self.read_name(post)
         if self.page is not None:
             return  # there is one reader
         if kind == "page":
             self.ask_page(channel)
         elif kind == "ask" and post is not None:
-            self.ask_one(post)
-        elif kind == "expire":  # between two pages, so no older page is on its way
+            self.ask_one(next(iter(self._to_ask()), post))
+        elif kind == "expire" and not self.events:  # nothing older is on its way
             self.archive.expire_early(timedelta(0))
             self.note("early markers expire")
         elif kind == "restore" and self.has_backup:
@@ -234,7 +241,7 @@ class World:
         )
 
     def delete(self, post: Post, understood: bool = True) -> None:
-        post.deleted = True
+        post.deleted_at = self.tick()
         kind = "deletion" if understood else "malformed deletion"
         self.events.append((kind, post, len(post.versions) - 1))
         self.note(
@@ -261,9 +268,8 @@ class World:
             self.seen["deleted" if stored else "deleted before it was stored"] += 1
             post.told_deleted = True
         else:
-            deletion = kind == "malformed deletion"
-            Checks(self.archive).unclear(channel, [message_id], deletion)
-            post.told_deleted = post.told_deleted or deletion
+            Checks(self.archive).unclear(channel, [message_id])
+            post.told_deleted = post.told_deleted or kind == "malformed deletion"
             post.told = max(post.told, version)
             self.seen["not understood"] += 1
         self.look()
@@ -274,16 +280,29 @@ class World:
         while self.page is not None:
             self.write_row()
 
-    def ask_page(self, channel: int, late: bool = False) -> None:
-        """Ask for the whole channel. ``late``: Discord still answers with the first versions."""
+    def wait(self) -> None:
+        """Until Discord's answers are sure to know of everything so far."""
+        time.sleep(self.lag + 0.002)
+
+    def _answer(self, post: Post, read_at: datetime) -> int | None:
+        """The version Discord answers with: its state a moment before it was asked. None: it says
+        that there is no such message."""
+        at = read_at - timedelta(seconds=self.lag / 2)
+        if post.deleted_at is not None and post.deleted_at <= at:
+            return None
+        return max((i for i, v in enumerate(post.versions) if v.at <= at), default=None)
+
+    def ask_page(self, channel: int) -> None:
+        """Ask for the whole channel."""
         assert self.page is None, "there is one reader"
         read_at = self.archive.now()
         self.tick()
-        rows = [
-            (p, 0 if late else len(p.versions) - 1)
+        answers = [
+            (p, self._answer(p, read_at))
             for p in reversed(self.posts.values())
-            if self.ids[p.number][1] == channel and not p.deleted
+            if self.ids[p.number][1] == channel
         ]
+        rows = [(p, version) for p, version in answers if version is not None]
         ids = [self.ids[p.number][0] for p, _ in rows]
         self.page = Page(channel, read_at, deque(rows), ids)
         self.note(f"the archive asks for {CHANNELS[channel]}: {len(rows)} messages on their way")
@@ -309,23 +328,50 @@ class World:
         read_at = self.archive.now()
         self.tick()
         self.note(f"the archive asks for message {post.number} alone")
-        if post.deleted:
-            self.archive.delete_message(message_id, channel)
-            post.told_deleted = True
-        else:
-            self._save(post, len(post.versions) - 1, "backfill", read_at)
+        version = self._answer(post, read_at)
+        if version is not None:
+            self._save(post, version, "backfill", read_at)
             self.look()
             self.archive.note_refused(channel, [], [message_id], read_at)
+        elif Checks(self.archive).could_be_deleted([message_id], read_at):
+            self.note("Discord doesn't know it, so it is removed")
+            self.archive.delete_message(message_id, channel)
+            post.told_deleted = True
+        self.look()
+
+    def _to_ask(self) -> list[Post]:
+        ids = [message_id for _, message_id in Checks(self.archive).to_ask()]
+        return [p for i in ids for p in self.posts.values() if self.ids[p.number][0] == i]
+
+    def remove_here(self, post: Post) -> None:
+        self.archive.delete_on_request(self.ids[post.number][0], "member_request")
+        post.removed_here = True
+        self.note(f"message {post.number} is deleted here on request, but not on Discord")
         self.look()
 
     def read_name(self, post: Post) -> None:
-        """The list of channels, with this thread in it."""
+        """The list of channels, with this thread in it, written at once."""
+        self._save_name(post, post.names[-1][1], self.archive.name_hidings())
+
+    def ask_names(self) -> None:
+        hidings = self.archive.name_hidings()
+        names = [(p, p.names[-1][1]) for p in self.posts.values() if p.names]
+        self.listing = hidings, names
+        self.note("the archive asks for the names of all threads")
+
+    def write_names(self) -> None:
+        assert self.listing is not None
+        hidings, names = self.listing
+        self.listing = None
+        for post, name in names:
+            self._save_name(post, name, hidings)
+
+    def _save_name(self, post: Post, name: str, hidings: dict[int, int]) -> None:
         message_id, channel = self.ids[post.number]
-        name = post.names[-1][1]
         owner = PEOPLE["Robin"].id
         thread = Channel(message_id, GUILD, name, "thread", channel, private=False, owner_id=owner)
-        self.note(f"the archive reads the name of that thread: {name!r}")
-        self.archive.save_channel(thread, archived=True)
+        self.note(f"it writes the name of the thread of message {post.number}: {name!r}")
+        self.archive.save_channel(thread, archived=True, hidings=hidings.get(message_id, 0))
         self.look()
 
     def _save(self, post: Post, version: int, source: str, read_at: datetime | None) -> None:
@@ -405,7 +451,7 @@ class World:
                 )
         self.archive.forget_cached_keys()
         self.events.clear()
-        self.page = None
+        self.page = self.listing = None
         self.needs_check = True
         Checks(self.archive).restored()
         for post in self.posts.values():
@@ -417,8 +463,11 @@ class World:
             if member.erased:
                 self.erase(member)
 
-    def check(self, channel: int) -> None:
-        """Compare a channel with Discord, as the reader does."""
+    def check(self, channel: int, at_once: bool = False) -> None:
+        """Compare a channel with Discord, as the reader does: not before Discord's answers are sure
+        to know of what was missed. ``at_once``: a check that follows no gap."""
+        if not at_once:
+            self.wait()
         checks = Checks(self.archive)
         checks.begin(channel)
         known = {
@@ -443,7 +492,7 @@ class World:
     def check_names(self) -> None:
         checks = Checks(self.archive)
         for post in self.posts.values():
-            if post.names and not post.deleted:
+            if post.names:
                 self.read_name(post)
                 checks.begin(self.ids[post.number][0])
                 checks.finish(self.ids[post.number][0], name_seen=True)
@@ -490,11 +539,16 @@ class World:
         for channel in CHANNELS:
             if self.needs_check:
                 self.check(channel)
+            self.wait()
             self.ask_page(channel)
             while self.page is not None:
                 self.write_row()
-        for post in self._noted():
-            self.ask_one(post)
+        self.wait()
+        while waiting := self._to_ask():
+            for post in waiting:
+                self.ask_one(post)
+            self.wait()
+        self.archive.expire_early(timedelta(0))  # nothing older is on its way any more
         left = self._noted()
         assert not left, self._say(left[0], "is noted for ever")
         for post in self.posts.values():

@@ -34,7 +34,8 @@ class Post:
     number: int
     member: Member
     versions: list[Version]
-    deleted: bool = False  # on Discord
+    deleted_at: datetime | None = None  # on Discord
+    removed_here: bool = False  # on request, while it stays on Discord
     names: list[tuple[datetime, str]] = field(default_factory=list)  # of the thread started from it
 
     # What the archive was told. It counts even if the archive couldn't store it.
@@ -61,7 +62,7 @@ def told_version(post: Post, version: int, now: datetime) -> None:
         post.hiding = post.hiding and version < post.told
     elif version > max(post.taken, 0) and (newer or post.refused_at is None):
         post.refused_at = now
-        # Of a message that isn't stored nothing is remembered yet (step 1 of the design).
+        # If it isn't stored, there is no mark, and so nothing that hides its thread's name.
         if post.taken >= 0 and not post.hiding:
             post.hidings.append((now, version))
             post.hiding = True
@@ -77,7 +78,7 @@ def told_restored(post: Post) -> None:
 
 def forbids(post: Post, version: int) -> str | None:
     """Why this version must not be shown now, or None if it may be."""
-    if post.told_deleted:
+    if post.told_deleted or post.removed_here:
         return "it was deleted"
     if post.member.erased:
         return "its member was erased"
@@ -102,7 +103,7 @@ def forbids_name(post: Post, name: str) -> bool:
 
 def must_be_gone(post: Post) -> bool:
     """In the end, nothing at all is stored of it."""
-    return post.deleted or post.member.erased
+    return post.deleted_at is not None or post.removed_here or post.member.erased
 
 
 def must_be_shown(post: Post) -> bool:

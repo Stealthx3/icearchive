@@ -181,9 +181,10 @@ is open, no real message is read. Whatever a later review adds goes here too.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
   - [x] The [design](design/live-capture.md) is reviewed. Where it differs from the points below, it counts.
   - [x] The test against a model of what may be shown, first against the store alone (`tests/store_model.py`).
-  - [ ] The scenarios of rules that weren't built yet (`not_built` in `tests/test_store_model_pg.py`) pass, and the
-    random steps are freed of what they avoid because of them: an opt-in while older words are on their way, renames
-    that nobody noticed, late answers, a channel off the list, a deletion on request.
+  - [ ] Step 1, the store (migration 0012). The scenarios of rules that weren't built yet pass, and the random steps are
+    freed of what they avoided because of them.
+  - [ ] An ID in `rights.deleted_messages` ends by the marks' rule once Discord confirmed that the message is gone. Until
+    then it is kept for good, as the privacy draft says.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
@@ -197,7 +198,7 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] After a format change a busy channel must not be checked without end: an event nobody understands owes a check
         only if its refusal is new or it names something the store can't place.
   - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
-        an early edit of a message in a gap or an opt-out isn't kept.
+        an edit of a message in a gap or an opt-out isn't kept.
   - [ ] The engine's schedule runs `expire_marks` daily, with the days from the settings.
 - [ ] **`icearchive status`** and the container's health check, as in the design.
   - [ ] `status` says that a channel is hidden because of a restore.

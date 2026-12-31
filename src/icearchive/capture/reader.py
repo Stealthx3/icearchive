@@ -221,7 +221,7 @@ class Reader:
                 self._not_understood(channel_id, message)
             # Reading stops here, but a stored one among them has a newer version all the same.
             ids = [m.id for m in malformed]
-            await self._store(Archive.note_refused, channel_id, ids, [], None, passed=False)
+            await self._store(Archive.note_refused, channel_id, ids, [], read_at, passed=False)
             raise TooManyMalformedError(channel_id, len(malformed))
         return page, read_at
 
@@ -370,11 +370,12 @@ class Reader:
         return _file_in(await self._read_again(channel_id, message_id), attachment_id)
 
     async def _read_again(self, channel_id: int, message_id: int) -> Message | None:
+        read_at = await self._store(Archive.now)
         page = await self._ask(self.source.history_before, channel_id, message_id + 1, 1)
         found = page[0] if page else None
         if isinstance(found, Malformed) and found.id == message_id:
             self._not_understood(channel_id, found)
-            await self._store(Archive.note_refused, channel_id, [message_id], [])
+            await self._store(Archive.note_refused, channel_id, [message_id], [], read_at)
         return found if isinstance(found, Message) and found.id == message_id else None
 
     # ---------- deletions ----------

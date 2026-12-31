@@ -5,26 +5,30 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import psycopg
 import pytest
 from psycopg import sql
 
-from icearchive.crypto import new_key, open_sealed
+from icearchive.crypto import new_key
 from icearchive.model import Channel
 from icearchive.policy import CapturePolicy
 from icearchive.store.archive import Archive, Keyring, RightsNotReadyError, StoreError
 from icearchive.store.blobs import BlobStore
 from icearchive.store.migrate import migrate
-from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, blocked, count, in_thread, make_archive
-from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, image, message
+from tests.pg import KEYRING, Conn, blob_files, blocked, count, in_thread, make_archive
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, edited_at, image, message
 
 pytestmark = pytest.mark.pg
 
 
 # ---------- sealing and keys ----------
+
+
+def minute(n: int) -> datetime:
+    return T0 + timedelta(minutes=n)
 
 
 def test_message_is_sealed_and_reads_back(archive: Archive, pg_conn: Conn) -> None:
@@ -147,7 +151,7 @@ def test_opted_out_member_is_never_stored(archive: Archive, pg_conn: Conn) -> No
     archive.opt_out(SAM.id)
     assert not archive.save_message(message(1, author=SAM), "live")
     assert not archive.save_profile(SAM)
-    assert not archive.save_edit(2, SAM, T0, PAYLOAD)
+    assert not archive.save_message(edited_at(minute(5), 2, SAM), "live")
     assert count(pg_conn, "SELECT count(*) FROM authors WHERE author_id = %s", SAM.id) == 0
     assert count(pg_conn, "SELECT count(*) FROM keystore.author_keys") == 0
     archive.opt_in(SAM.id)
@@ -297,7 +301,7 @@ def test_bulk_delete_counts_stored_messages(archive: Archive, pg_conn: Conn) -> 
 
 def test_only_the_latest_version_is_kept_by_default(archive: Archive) -> None:
     archive.save_message(message(1, content="first"), "live")
-    assert archive.save_edit(1, ALEX, T0 + timedelta(hours=1), PAYLOAD)
+    assert archive.save_message(edited_at(minute(60)), "live")
     got = archive.read_message(1)
     assert got is not None
     assert got["content"] == "edited"
@@ -307,51 +311,30 @@ def test_only_the_latest_version_is_kept_by_default(archive: Archive) -> None:
 def test_edit_history_kept_when_the_policy_says_so(archive: Archive) -> None:
     archive.policy = CapturePolicy(keep_edit_history=True)
     archive.save_message(message(1, content="first"), "live")
-    archive.save_edit(1, ALEX, T0 + timedelta(hours=1), PAYLOAD)
+    archive.save_message(edited_at(minute(60)), "live")
     assert archive.revisions(1) == 2
 
 
 def test_same_or_older_edit_ignored(archive: Archive) -> None:
     archive.save_message(message(1), "live")
     when = T0 + timedelta(hours=1)
-    assert archive.save_edit(1, ALEX, when, PAYLOAD)
-    assert not archive.save_edit(1, ALEX, when, PAYLOAD)
-    assert not archive.save_edit(1, ALEX, when - timedelta(minutes=5), PAYLOAD)
+    assert archive.save_message(edited_at(when), "live")
+    assert not archive.save_message(edited_at(when), "live")
+    assert not archive.save_message(edited_at(when - timedelta(minutes=5)), "live")
 
 
-def test_edit_before_the_message_is_stored(archive: Archive, pg_conn: Conn) -> None:
-    when = T0 + timedelta(hours=1)
-    assert archive.save_edit(1, ALEX, when, PAYLOAD)  # kept sealed for later
-    raw = pg_conn.execute("SELECT sealed FROM early_edits WHERE message_id = 1").fetchone()
-    assert raw is not None
-    assert b"edited" not in bytes(raw[0])
-    assert archive.save_message(message(1, content="first"), "backfill")
+def test_edit_before_the_message_is_stored(archive: Archive) -> None:
+    """It holds the whole message. The page with the older version comes too late."""
+    assert archive.save_message(edited_at(minute(60)), "live")
+    assert not archive.save_message(message(1, content="first"), "backfill")
     got = archive.read_message(1)
     assert got is not None
     assert got["content"] == "edited"
-    assert count(pg_conn, "SELECT count(*) FROM early_edits") == 0
-    row = pg_conn.execute("SELECT edited_at FROM messages WHERE message_id = 1").fetchone()
-    assert row is not None
-    assert row[0] == when
-
-
-def test_early_edit_holds_no_member_id(archive: Archive, pg_conn: Conn) -> None:
-    payload = {"content": f"hi <@{SAM.id}>", "embeds": [], "mentions": [SAM.id]}
-    assert archive.save_edit(1, ALEX, T0 + timedelta(hours=1), payload)
-    raw = pg_conn.execute("SELECT sealed FROM early_edits WHERE message_id = 1").fetchone()
-    assert raw is not None
-    opened = open_sealed(archive._keys[ALEX.id][1], bytes(raw[0]), b"early-edit:1")
-    assert str(SAM.id).encode() not in opened
-    assert archive.save_message(message(1), "backfill")
-    got = archive.read_message(1)
-    assert got is not None
-    assert got["content"] == f"hi <@~{KEYRING.mention(SAM.id)}>"
-    assert got["mentions"] == [KEYRING.mention(SAM.id)]
 
 
 def test_edit_of_a_foreign_message_refused(archive: Archive) -> None:
     archive.save_message(message(1), "live")
-    assert not archive.save_edit(1, SAM, T0 + timedelta(minutes=1), PAYLOAD)
+    assert not archive.save_message(edited_at(minute(2), author=SAM), "live")
 
 
 def test_edit_removing_an_attachment_removes_it(archive: Archive, tmp_path: Path) -> None:
@@ -359,7 +342,7 @@ def test_edit_removing_an_attachment_removes_it(archive: Archive, tmp_path: Path
     data = {a.id: b"x" * 1024, b.id: b"y" * 1024}
     archive.save_message(message(1, attachments=(a, b)), "live", data)
     assert len(blob_files(tmp_path / "blobs")) == 2
-    archive.save_edit(1, ALEX, T0 + timedelta(hours=1), PAYLOAD, attachment_ids={a.id})
+    archive.save_message(edited_at(minute(60), attachments=(a,)), "live")
     archive.sweep()
     assert archive.read_attachment(5002) is None
     assert archive.read_attachment(5001) == b"x" * 1024

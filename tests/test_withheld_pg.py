@@ -34,7 +34,7 @@ def edited(content: str, at: datetime, author: Author = SAM, mid: int = 1) -> Me
 
 def edit_event(archive: Archive, msg: Message) -> bool:
     assert msg.edited_at is not None
-    return archive.save_edit(msg.id, msg.author, msg.edited_at, msg.payload(), set())
+    return archive.save_message(msg, "live")
 
 
 def shown(archive: Archive, mid: int = 1) -> object:
@@ -65,7 +65,7 @@ def test_an_edit_while_out_hides_the_old_words(stored: Archive, pg_conn: Conn) -
     assert stored.read_attachment(5001) is None  # perhaps the picture was the point
     assert shown(stored, 2) == "Alex's words"
     assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 1
-    assert count(pg_conn, "SELECT count(*) FROM early_edits") == 0
+    assert count(pg_conn, "SELECT count(*) FROM refused_messages") == 0  # it is stored
     stored.opt_in(SAM.id)
     assert shown(stored) is None  # still not the words they want shown
 
@@ -165,7 +165,7 @@ def test_emptied_while_out(stored: Archive, pg_conn: Conn, content_known: bool) 
     stored.opt_out(SAM.id)
     msg = emptied(minutes(60))
     assert msg.edited_at is not None
-    assert not stored.save_edit(1, SAM, msg.edited_at, msg.payload(), set(), content_known)
+    assert not stored.save_message(msg, "live", content_known=content_known)
     assert shown(stored) is None
     assert stored.read_attachment(5001) is None
     assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 1
@@ -313,7 +313,7 @@ def test_nothing_slips_through_between_two_queries(
             if asked == 1 and then == "edit":
                 msg = edited(LATER, minutes(91))
                 assert msg.edited_at is not None
-                second.save_edit(1, SAM, msg.edited_at, msg.payload(), {5001})
+                second.save_message(replace(msg, attachments=(image(5001),)), "live")
             elif asked == 1:
                 second.erase(SAM.id)
         return answer
@@ -452,12 +452,13 @@ def test_a_posts_title_comes_back_with_its_message(archive: Archive, pg_conn: Co
     archive.save_channel(post, True)
     assert archive.channel_name(post.id) == "Sam's title"
     archive.opt_out(SAM.id)
-    archive.save_edit(20, SAM, minutes(60), {"content": NEW}, set())
+    archive.save_message(replace(edited(NEW, minutes(60), mid=20), channel_id=post.id), "live")
     pg_conn.execute("DELETE FROM rights.opt_outs")
     was_out(pg_conn, 30, 90)
     assert archive.read_message(20) == {"withheld": True}
     assert archive.channel_name(post.id) is None
-    assert archive.save_edit(20, SAM, minutes(91), {"content": LATER}, set())
+    later = replace(edited(LATER, minutes(91), mid=20), channel_id=post.id)
+    assert archive.save_message(later, "live")
     assert archive.channel_name(post.id) == "Sam's title"
 
 

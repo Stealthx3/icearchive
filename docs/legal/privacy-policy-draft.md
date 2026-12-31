@@ -75,9 +75,13 @@ Backups are kept for [35] days. If the archive is ever restored from one:
 
 - the newest list of members who opted out or erased their data always applies: opted-out members aren't
   archived again, and erased members' data is removed again before the archive starts;
-- a single message you deleted after that backup was made can come back, because the backup still holds
+- a message we deleted here at your request stays deleted (below);
+- a single message you deleted on Discord after that backup was made can come back, because the backup still holds
   it. [Owner: how members are told about a restore, so they can delete such a message again.] Once the
   backup is [35] days old it's gone, and so is that copy.
+
+If we delete a message here at your request while it's still on Discord, we keep the message's number, without your name
+or words, so that it stays deleted.
 
 If you edit an archived message while you're opted out, we hide its old text and note the message's number, so that
 no backup brings the text back. Once the message is removed, by you or with an erasure, that note is deleted within

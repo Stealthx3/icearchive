@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from icearchive.model import Attachment, Author, Message
@@ -37,6 +38,18 @@ def message(
         else f"synthetic message {mid} by {author.display_name}",
         attachments=attachments,
     )
+
+
+def edited_at(
+    when: datetime,
+    mid: int = 1,
+    author: Author = ALEX,
+    content: str = "edited",
+    attachments: tuple[Attachment, ...] = (),
+) -> Message:
+    """The message as an edit's event holds it: whole."""
+    msg = message(mid, author=author, content=content, attachments=attachments)
+    return replace(msg, edited_at=when)
 
 
 def image(aid: int, name: str = "picture.png") -> Attachment:

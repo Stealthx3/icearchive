@@ -20,17 +20,17 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `rights.opt_outs` | Keyed hashes of members who asked not to be archived from now on | No ID |
 | `rights.key_checks` | Check values of the pepper and each KEK; capture refuses to start without them or on a mismatch | No |
 | `early_deletions` | Deletions seen before their message was stored: message ID, channel, reason | No |
-| `early_edits` | Edits seen before their message was stored, sealed with the author's key | Sealed |
 | `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
 | `rights.withheld` | IDs of stored messages whose words their member replaced while opted out | No |
 | `rights.hidden_names` | IDs of threads whose name was hidden, how often, and the day, so that no older backup shows it again | No |
+| `rights.deleted_messages` | IDs of messages deleted here on request while they are on Discord, the reason, and the day, so that nothing brings them back | No |
 | `rights.capture_gaps` | When a channel was off the list, in Discord's time | No |
 | `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
 | `capture_cursors` | Per channel: oldest and newest message seen, and whether the backfill is finished | No |
 | `capture_checks` | Per channel: since when a comparison with Discord is owed, how far it has come, and what the last one covered | No |
-| `refused_messages` | IDs of messages that were read but couldn't be stored, their channel, and when | No |
+| `refused_messages` | IDs of messages that couldn't be stored, or have a newer version that couldn't: their channel, why, when, and whether Discord is still to be asked | No |
 | `restores` | When the archive was restored from a backup: times only | No |
 | `icearchive_migrations` | Applied migrations with checksums | No |
 
@@ -79,8 +79,12 @@ the archive; Phase 3 writes the procedure.
   deletion that arrives before its message is stored (a backfill page in flight) leaves an early
   marker; when the page arrives, the marker becomes the redaction record and nothing is stored. A
   trigger makes the database itself refuse a message that has a redaction record or an early marker.
-- **An edit that arrives early** is kept sealed with the author's key and applied when its message is
-  stored.
+  A message deleted here on request, while it is still on Discord, is on a list in the rights schema
+  (`rights.deleted_messages`): it is never stored again, and `Checks.restored` removes it at once.
+- **An edit is stored like a message,** because its event holds the whole message. If a member's wish keeps an edit out
+  before its message is stored, the ID is noted for 24 hours (`refused_messages`, cause `wish`): older words that are
+  still on their way are then stored hidden, and Discord is asked for the message.
+- **A channel off the list** takes no new message, whoever brings it. What is stored still gets edits and deletions.
 - **Keys on first sight.** A member's data key is made with their first stored item. Two writers
   meeting a new member at once settle on one key (the partial unique index). Keys are cached unwrapped
   in memory only after their transaction commits.
@@ -99,8 +103,8 @@ the archive; Phase 3 writes the procedure.
 - **A newer version replaces the text.** A backfilled message with a later `edited_at` than the stored
   one replaces it; the same or an older version changes nothing.
 - **Time limits.** Waiting for a lock ends after 10 seconds and a whole write after 5 minutes, well
-  below the hour after which an unreferenced file counts as an orphan. Early markers and early edits
-  are forgotten after 24 hours.
+  below the hour after which an unreferenced file counts as an orphan. Early markers, and the notes
+  of edits that a wish kept out, are forgotten after 24 hours.
 - **A file that can't be fetched** has a state and a reason from a fixed list. It is asked for again after
   1 hour, 1 day, 7 days and 30 days, then only when the operator asks (`retry_files`). A deleted file is
   never asked for again; one over the size cap once the cap is raised.
@@ -111,7 +115,8 @@ the archive; Phase 3 writes the procedure.
   opted out, the old words appear nowhere from then on: they may be what the member wanted gone. That also
   counts for an edit from before the opt-out that the archive learns of too late. `read_message` returns only
   that something is withheld, and its files aren't given out. A thread started from the message has no name
-  meanwhile, and keeps none after the mark is gone until the thread is renamed (`channels.name_hidden`): editing a
+  meanwhile, and keeps none after the mark is gone until the thread is renamed (`channels.name_hidden`). Every mark
+  also removes the stored name, and a list of channels asked for before the mark changes nothing (`name_hidings`): editing a
   message doesn't rename its thread. A rename is noticed by comparing with the stored name, so without one the name
   stays hidden. A post in a forum gets its title back with the message, because the title is a text of its own.
   An archive backup from before the name was hidden doesn't know this; `rights.hidden_names` does, and `Checks.restored`
@@ -157,18 +162,20 @@ the archive; Phase 3 writes the procedure.
   (`messages_not_stored`) until it was read properly, was deleted, or is past the retention.
 - **If the refused message is stored in an older version,** that text is out of date, and perhaps what its member
   wanted gone. In the same step it stops being shown (`is_hidden`, together with its files and the name of a thread
-  started from it), and its channel owes a check. The report names it apart (`messages_outdated`). It is shown again
-  once a page that was asked for **after** the refusal has it in a proper shape (`read_at`, by the database's
-  clock); not because a check ended. A page asked for earlier takes nothing back, and an event never does: it may
-  have waited in the queue and be older. What it brings is stored but stays hidden, and its channel owes a check.
+  started from it). The report names it apart (`messages_outdated`). It is shown again
+  once a page that was asked for long enough **after** the refusal has it in a proper shape (`read_at`, by the database's
+  clock; 5 seconds, because Discord's answers may lag); not because a check ended. A page asked for earlier takes nothing back, and an event never does: it may
+  have waited in the queue and be older. What it brings is stored but stays hidden, and Discord is asked for the message.
+- **One question instead of a check:** what an event refused is asked for by itself, once per event (`Checks.to_ask`).
+  With more than 20 of one channel waiting, the channel owes a check instead.
 - **Accepted limit:** a member who is out edits a message that a thread was started from, and that version is
   malformed. Nobody knows it was theirs to hide, so no mark is made. Once their next edit after opting in was read,
   the thread's old name shows again.
 - **A newer version that isn't stored** because the message is past its retention hides the old one until the
   retention removes it. When a channel is deleted, its hidden messages stay hidden until each one is removed.
 - **An event nobody understands** isn't an error, which would end the stream, but says what is certain
-  (`NotUnderstood`), and `Checks.unclear` acts on it: the messages it names are hidden, their channel owes a check.
-  Without a channel, and with nothing stored to tell, every channel owes one. In a bulk deletion the usable IDs are
+  (`NotUnderstood`), and `Checks.unclear` acts on it: the messages it names are hidden and asked for, also if the event
+  was a deletion. If it names none, its channel owes a check; if nobody can tell the channel, every one does. In a bulk deletion the usable IDs are
   deleted, and the channel owes a check for the rest (`incomplete`).
 - **An entry without an ID in the list of channels** could be any channel that seems to be missing. The run goes on,
   and no channel counts as deleted in it.

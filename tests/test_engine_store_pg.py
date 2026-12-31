@@ -30,8 +30,20 @@ from icearchive.store.archive import (
     SweepRefusedError,
 )
 from tests.breaking_proxy import BreakingProxy
-from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, blocked, count, in_thread
-from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
+from tests.pg import KEYRING, Conn, blob_files, blocked, count, in_thread
+from tests.synthetic import (
+    ALEX,
+    BOT,
+    GENERAL,
+    GUILD,
+    MEDIA,
+    ROBIN,
+    SAM,
+    T0,
+    edited_at,
+    image,
+    message,
+)
 
 pytestmark = pytest.mark.pg
 THREAD = Channel(
@@ -254,8 +266,8 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: a.attach_file(1, 5001, b"D" * 1024),
         lambda a: a.read_attachment(5001) == b"D" * 1024 and len(blob_files(a.blobs.root)) == 1,
     ),
-    "save_edit": (
-        lambda a: a.save_edit(1, ALEX, T0 + timedelta(hours=1), PAYLOAD),
+    "save_message, edited": (
+        lambda a: a.save_message(edited_at(T0 + timedelta(hours=1)), "live"),
         lambda a: (a.read_message(1) or {})["content"] == "edited" and a.revisions(1) == 1,
     ),
     "delete_message": (
@@ -263,6 +275,13 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: (
             count(a.conn, "SELECT count(*) FROM redactions") == 1
             and count(a.conn, "SELECT count(*) FROM early_deletions") == 0
+        ),
+    ),
+    "delete_on_request": (
+        lambda a: a.delete_on_request(1, "member_request"),
+        lambda a: (
+            a.read_message(1) is None
+            and count(a.conn, "SELECT count(*) FROM rights.deleted_messages") == 1
         ),
     ),
     "save_profile": (
@@ -413,7 +432,7 @@ def test_newer_version_replaces_the_text(archive: Archive, tmp_path: Path) -> No
 
 def test_same_or_older_version_changes_nothing(archive: Archive) -> None:
     archive.save_message(message(1, content="posted"), "live")
-    archive.save_edit(1, ALEX, T0 + timedelta(hours=2), PAYLOAD)
+    archive.save_message(edited_at(T0 + timedelta(hours=2)), "live")
     for when in (None, T0 + timedelta(hours=1), T0 + timedelta(hours=2)):
         assert not archive.save_message(
             replace(message(1, content="stale page"), edited_at=when), "backfill"
@@ -426,15 +445,17 @@ def test_same_or_older_version_changes_nothing(archive: Archive) -> None:
 # ---------- expiry, timeouts, sweeps, key caches ----------
 
 
-def test_early_markers_and_edits_expire(archive: Archive, pg_conn: Conn) -> None:
+def test_early_markers_and_kept_out_edits_expire(archive: Archive, pg_conn: Conn) -> None:
     archive.delete_message(1, GENERAL)
-    archive.save_edit(2, ALEX, T0, PAYLOAD)
+    archive.opt_out(SAM.id)
+    archive.save_message(edited_at(T0 + timedelta(hours=1), 2, SAM), "live")
+    assert archive.refused_messages() == {}  # nobody misses it
     assert archive.expire_early() == 0
     pg_conn.execute("UPDATE early_deletions SET seen_at = now() - interval '25 hours'")
-    pg_conn.execute("UPDATE early_edits SET seen_at = now() - interval '25 hours'")
+    pg_conn.execute("UPDATE refused_messages SET refused_at = now() - interval '25 hours'")
     archive.delete_message(3, GENERAL)
     assert archive.expire_early() == 2
-    assert count(pg_conn, "SELECT count(*) FROM early_edits") == 0
+    assert count(pg_conn, "SELECT count(*) FROM refused_messages") == 0
     assert not archive.save_message(message(3), "backfill")  # the fresh marker still works
 
 

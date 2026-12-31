@@ -76,6 +76,8 @@ log = logging.getLogger(__name__)
 class Backfill(Reader):
     """Reads what the archive doesn't have yet. See the module's description."""
 
+    _hidings: dict[int, int]  # how often each thread's name was hidden, before the list was read
+
     async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
@@ -100,6 +102,7 @@ class Backfill(Reader):
         await self._need_content()
         guild = await self._ask(self.source.guild)
         await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
+        self._hidings = await self._store(Archive.name_hidings)
         listing = await self._ask(self.source.channels)
         # Before anything is saved: a wrong time, once stored, would let in what was posted while a
         # channel was off the list.
@@ -136,7 +139,12 @@ class Backfill(Reader):
             elif not is_listed(visible[channel.id], frozenset(self.listed)):
                 # (A listed thread whose own channel can't be seen isn't chosen, but stays listed.)
                 await self._try_to_store(
-                    f"unlisting {channel.id}", Archive.save_channel, visible[channel.id], False
+                    f"unlisting {channel.id}",
+                    Archive.save_channel,
+                    visible[channel.id],
+                    False,
+                    None,
+                    self._hidings.get(channel.id, 0),
                 )
         for parent in picked.parents:
             await self._try_to_store(f"channel {parent.id}", Archive.save_channel, parent, False)
@@ -154,7 +162,12 @@ class Backfill(Reader):
         for thread in picked.chosen:
             if thread.is_thread and report.channels[thread.id] is Outcome.FINISHED:
                 await self._try_to_store(
-                    f"name of thread {thread.id}", Archive.save_channel, thread, True
+                    f"name of thread {thread.id}",
+                    Archive.save_channel,
+                    thread,
+                    True,
+                    None,
+                    self._hidings.get(thread.id, 0),
                 )
         report.files_missing = await self._try_to_store("file counts", Archive.file_counts) or {}
 
@@ -166,7 +179,8 @@ class Backfill(Reader):
             return Outcome.FAILED  # whether it was off the list meanwhile couldn't be noted
         listing = Listing(seen_at, itself=channel.id in self.listed)
         try:
-            saved = await self._store(Archive.save_channel, channel, True, listing)
+            hidings = self._hidings.get(channel.id, 0)
+            saved = await self._store(Archive.save_channel, channel, True, listing, hidings)
         except StoreError as exc:
             log.warning("channel %s can't be saved: %s", channel.id, exc)
             self._not_saved.add(channel.id)

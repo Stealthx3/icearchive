@@ -8,7 +8,8 @@ Every write goes through :class:`Archive`:
 * **A removed message stays removed.** Each message is locked by ID while it is stored or deleted. A
   deletion that arrives before its message is stored leaves a content-free early marker, and a
   database trigger refuses to store a message with a redaction record or an early marker.
-* **An edit that arrives early** is kept sealed and applied when its message is stored.
+* **An edit is stored like a message.** If a wish keeps it out before its message is stored, the ID
+  is noted: an older page may still bring the words it replaced.
 * **Everything a member wrote is sealed** with that member's data key before it reaches the database
   or the blob volume. The data key is kept only wrapped by the key-encryption key (KEK).
 * **Files follow their rows.** Files whose rows are dropped are queued for deletion in the same
@@ -43,7 +44,7 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 import psycopg
 
 from icearchive import crypto
-from icearchive.model import Attachment, Author, Channel, Message, is_blank
+from icearchive.model import Attachment, Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store.blobs import BlobStore
 
@@ -56,7 +57,11 @@ _READER_LOCK = 0x1CEA_0003  # 0x1CEA_0002 is a message's, in SQL (lock_message)
 LOCK_TIMEOUT = "10s"  # waiting for another writer
 TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
 ORPHAN_GRACE = timedelta(hours=1)
-EARLY_KEPT = timedelta(hours=24)  # far longer than a history page can be on its way
+EARLY_KEPT = timedelta(hours=24)  # far longer than a history page or an event can be on its way
+# Asked right after an event, Discord may still answer with the state before it. An assumption,
+# until the test server says how long.
+ANSWERS_LAG = timedelta(seconds=5)
+MANY_QUESTIONS = 20  # more messages of one channel to ask for one by one: check it instead
 # How much longer than the backups a mark stays. A day each for: a redaction record that holds only
 # the day (after an erasure); a backup service that cleans up once a day; the time a dump and its
 # upload take, because a backup shows the data as it was when the dump began.
@@ -112,6 +117,15 @@ class CommitUnknownError(StoreError):
 
     Call the method again, on a new connection: none of them does harm when repeated.
     """
+
+
+class Cause(Enum):
+    """Why a message was refused, for the operator (migration 0012)."""
+
+    NOT_UNDERSTOOD = "not_understood"
+    DROPPED = "dropped"
+    NOT_WRITTEN = "not_written"
+    WISH = "wish"
 
 
 class ChannelNotStoredError(StoreError):
@@ -248,8 +262,8 @@ def pseudonymize(keyring: Keyring, payload: dict[str, Any]) -> dict[str, Any]:
     """Replace user mentions with keyed pseudonyms: in the text, in every string of the embeds, and
     in the mention list.
 
-    Called once, on entry to :meth:`Archive.save_message` and :meth:`Archive.save_edit`, so nothing
-    is ever sealed with a member's ID in it, an early edit included.
+    Called once, on entry to :meth:`Archive.save_message`, so nothing is ever sealed with a member's
+    ID in it.
     """
 
     def clean(value: Any) -> Any:
@@ -286,6 +300,8 @@ class MemberState:
 
 
 class Archive:
+    answers_lag = ANSWERS_LAG
+
     def __init__(
         self,
         conn: psycopg.Connection[tuple[Any, ...]],
@@ -602,6 +618,7 @@ class Archive:
         channel: Channel,
         archived: bool | None = None,
         listing: Listing | None = None,
+        hidings: int | None = None,
     ) -> ChannelSaved:
         """Record a channel or thread; return what was done. ``archived`` (on the admin's list)
         changes only when given; a new one starts unlisted.
@@ -609,6 +626,10 @@ class Archive:
         ``listing`` comes with ``archived=True``, from a run that saw the channel listed. If it had
         been off the list since an earlier run, the time in between becomes a :class:`Gap`, in this
         same transaction: a stop can't leave the one without the other.
+
+        ``hidings``: what :meth:`name_hidings` said of this thread (0 if nothing) **before** Discord
+        was asked for the list. If its name was hidden since, the list may hold the very words, so
+        the name is ignored. None: the name was read just now.
 
         Nothing is stored for a deleted channel, nor for a thread whose channel is deleted or isn't
         stored: save the channel first.
@@ -659,6 +680,7 @@ class Archive:
             cutoff = _cutoff(parent[1], stored[1] if stored else None)
             expired = cutoff is not None and started < cutoff
             renamed = self._is_renamed(channel)
+            late = hidings is not None and self._hidings(channel.id) > hidings
             # Like an edit: the new name isn't kept, and the old one goes. Saving the thread after
             # the opt-in brings the new one. (A stored name that can't be read goes as well.)
             while_out = (
@@ -668,10 +690,16 @@ class Archive:
             )
             if expired or while_out or (channel.private is not False and not listed):
                 return self._store_channel(
-                    channel, None, archived, drop_name=True, renamed=bool(renamed), listing=listing
+                    channel,
+                    None,
+                    archived,
+                    drop_name=True,
+                    renamed=bool(renamed) and not late,
+                    listing=listing,
                 )
             if (
-                author is None
+                late
+                or author is None
                 or self._written_while_out(author.id, started)
                 or self._in_gap(channel.id, None if itself else channel.parent_id, started)
             ):
@@ -693,6 +721,37 @@ class Archive:
                 renamed=bool(renamed),
                 listing=listing,
             )
+
+    def name_hidings(self) -> dict[int, int]:
+        """How often each thread's name was hidden, for :meth:`save_channel`. The archive and the
+        rights schema can come from different backups, so the higher count."""
+        return {
+            int(r[0]): int(r[1])
+            for r in self._execute(
+                "SELECT thread_id, max(hidings) FROM (SELECT thread_id, hidings"
+                " FROM rights.hidden_names UNION ALL SELECT channel_id, name_hidings FROM channels"
+                " WHERE name_hidings > 0) AS known GROUP BY thread_id"
+            )
+        }
+
+    def _hidings(self, thread_id: int) -> int:
+        row = self._execute(
+            "SELECT greatest(0, (SELECT hidings FROM rights.hidden_names WHERE thread_id = %s),"
+            " (SELECT name_hidings FROM channels WHERE channel_id = %s))",
+            (thread_id, thread_id),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def _hide_thread_name(self, message_id: int) -> None:
+        """Inside a write, with the message locked: its words don't count any more, so the thread
+        started from it loses its name (migrations 0007 and 0012). Not a post in a forum: its title
+        is a text of its own."""
+        self._execute(
+            "UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1"
+            " WHERE c.channel_id = %s AND c.kind = 'thread' AND NOT EXISTS (SELECT 1"
+            " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')",
+            (message_id,),
+        )
 
     def _is_renamed(self, thread: Channel) -> bool | None:
         """Whether the thread's stored name is another one; None if it can't be read. Hidden or not
@@ -730,8 +789,11 @@ class Archive:
     ) -> ChannelSaved:
         """Write the row. A sealed name already stored stays unless ``drop_name``.
 
-        A thread that is new while the message it was started from is withheld has a hidden name;
-        so has one whose name was hidden before a restore from a backup that doesn't hold it.
+        A thread that is new while the message it was started from is withheld, or after that was
+        deleted here on request, begins hidden and
+        without a name; so does one whose name was hidden before a restore from a backup that
+        doesn't hold it. The trigger drops the name from the new row only, so an update takes it
+        from the parameters.
         ``renamed``: the stored name was another one and goes now, so nothing is left to hide."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
@@ -739,7 +801,8 @@ class Archive:
             " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private, name_hidden)"
             " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s,"
             " %s AND (EXISTS (SELECT 1 FROM rights.hidden_names WHERE thread_id = %s)"
-            " OR is_withheld(%s) AND NOT EXISTS (SELECT 1 FROM channels p"
+            " OR (is_withheld(%s) OR EXISTS (SELECT 1 FROM rights.deleted_messages"
+            " WHERE message_id = %s)) AND NOT EXISTS (SELECT 1 FROM channels p"
             " WHERE p.channel_id = %s AND p.kind = 'forum')))"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
@@ -748,9 +811,9 @@ class Archive:
             " private = coalesce(EXCLUDED.private, c.private),"
             " owner_id = CASE WHEN %s THEN NULL ELSE coalesce(EXCLUDED.owner_id, c.owner_id) END,"
             " name_key_id = CASE WHEN %s THEN NULL"
-            " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
+            " ELSE coalesce(%s::uuid, c.name_key_id) END,"
             " sealed_name = CASE WHEN %s THEN NULL"
-            " ELSE coalesce(EXCLUDED.sealed_name, c.sealed_name) END,"
+            " ELSE coalesce(%s::bytea, c.sealed_name) END,"
             " name_hidden = c.name_hidden AND NOT %s"
             " WHERE c.deleted_at IS NULL RETURNING 1",
             (
@@ -769,12 +832,15 @@ class Archive:
                 channel.is_thread,
                 channel.id,
                 channel.id,
+                channel.id,
                 channel.parent_id,
                 archived,
                 listing.itself if listing else None,
                 drop_name,
                 drop_name,
+                key_id,
                 drop_name,
+                sealed,
                 renamed,
             ),
         ).fetchone()
@@ -900,11 +966,11 @@ class Archive:
     def _takes(self, channel_id: int, message_id: int, created_at: datetime) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
         and see whether they still take this message. Not once one was deleted; not when the message
-        is past the retention, because the next run would only remove it again; and not when it was
-        posted while the channel was off the list."""
+        is past the retention, because the next run would only remove it again; and not when it is
+        new and the channel is off the list, or was when it was posted."""
         row = self._execute(
             "SELECT deleted_at IS NOT NULL, retention_days,"
-            " CASE WHEN kind = 'thread' THEN parent_id END, listed_itself"
+            " CASE WHEN kind = 'thread' THEN parent_id END, listed_itself, archived"
             " FROM channels WHERE channel_id = %s FOR KEY SHARE",
             (channel_id,),
         ).fetchone()
@@ -919,16 +985,20 @@ class Archive:
             ).fetchone()
         if row[0] or (parent and parent[0]):
             return False
-        if self._in_gap(channel_id, None if row[3] else row[2], created_at):
-            # A gap starts with the last run that saw the channel, and that run may have stored this
-            # message itself. What is stored still takes a newer text.
-            stored = self._execute(
-                "SELECT 1 FROM messages WHERE message_id = %s", (message_id,)
-            ).fetchone()
-            if stored is None:
-                return False
+        # What is stored still takes a newer text. (A gap starts with the last run that saw the
+        # channel, and that run may have stored this message itself.)
+        if (
+            not row[4] or self._in_gap(channel_id, None if row[3] else row[2], created_at)
+        ) and not self._is_stored(message_id):
+            return False
         cutoff = _cutoff(row[1], parent[1] if parent else None)
         return cutoff is None or created_at >= cutoff
+
+    def _is_stored(self, message_id: int) -> bool:
+        row = self._execute(
+            "SELECT 1 FROM messages WHERE message_id = %s", (message_id,)
+        ).fetchone()
+        return row is not None
 
     def stored_channels(self) -> list[StoredChannel]:
         """Every stored channel and thread that isn't marked deleted."""
@@ -1134,7 +1204,7 @@ class Archive:
         ``refused``, ``understood`` and ``read_at`` as in :meth:`note_refused`. In the same
         transaction: a stop can't leave a message behind the cursor that nobody knows of."""
         with self._write():
-            outdated = self._note_refused(channel_id, refused, understood, read_at)
+            many = self._note_refused(channel_id, refused, understood, read_at)
             self._execute(
                 "INSERT INTO capture_cursors AS c"
                 " (channel_id, oldest_message_id, newest_message_id, backfill_done)"
@@ -1144,7 +1214,7 @@ class Archive:
                 " backfill_done = c.backfill_done OR EXCLUDED.backfill_done, updated_at = now()",
                 (channel_id, oldest, newest, backfill_done),
             )
-            if outdated:
+            if many:
                 self._owe([channel_id])
         return self.cursor(channel_id)
 
@@ -1158,8 +1228,7 @@ class Archive:
     ) -> None:
         """After messages were read: remember those that couldn't be stored, and forget those that
         were read properly this time, whether the archive wanted them or not. A stored message that
-        is refused has a newer version: its text isn't shown until then, and its channel owes a
-        check.
+        is refused has a newer version: its text isn't shown until then.
 
         ``read_at``: :meth:`now` from before Discord was asked for them. A page can be older than a
         refusal that came in meanwhile, and then it takes nothing back; nor does it without
@@ -1177,68 +1246,127 @@ class Archive:
         understood: Sequence[int],
         read_at: datetime | None,
         passed: bool = True,
+        cause: Cause = Cause.NOT_UNDERSTOOD,
     ) -> bool:
-        """Inside a write. Returns whether a stored message is newly out of date: then the caller
-        owes the channel a check, as its last step."""
+        """Inside a write. Returns whether too many messages of the channel are waiting to be asked
+        for: then the caller owes it a check, as its last step."""
         refused = sorted(set(refused))
         for mid in refused:
             self._lock_message(mid)  # a deletion on its way must not come in between
-        stored = {
-            int(r[0])
-            for r in self._execute(
-                "SELECT message_id FROM messages WHERE message_id = ANY(%s)", (refused,)
-            )
-        }
         keep = []
         for mid in refused:
-            if self._removed(mid) or not (passed or mid in stored):
+            stored = self._is_stored(mid)
+            if self._removed(mid) or not (passed or stored):
                 continue
-            # Not missing: what is past the retention, was passed over with a gap, or belongs to a
-            # deleted channel. What is stored is out of date all the same, until it is removed.
-            if self._takes(channel_id, mid, snowflake_time(mid)) or mid in stored:
+            # Not missing: what is past the retention, was passed over with a gap or off the list,
+            # or belongs to a deleted channel. What is stored is out of date all the same, until it
+            # is removed.
+            if self._takes(channel_id, mid, snowflake_time(mid)) or stored:
                 keep.append(mid)
         self._execute(  # all of them in one order, before some are written and others go
             "SELECT 1 FROM refused_messages WHERE message_id = ANY(%s)"
             " ORDER BY message_id FOR UPDATE",
             ([*keep, *understood],),
         )
-        new = {mid for mid in keep if self._refuse(channel_id, mid)}
+        for mid in keep:
+            self._refuse(channel_id, mid, cause, read_at)
         self._understood(understood, read_at)
-        # Only the first time: a check that finds the same version again must come to an end.
-        return bool(new & stored)
+        return self._too_many_questions(channel_id)
 
-    def _refuse(self, channel_id: int, message_id: int) -> bool:
-        """Note the refusal, or its new time; return whether it is new."""
-        row = self._execute(
-            "INSERT INTO refused_messages AS r (message_id, channel_id) VALUES (%s, %s)"
+    def _refuse(
+        self, channel_id: int, message_id: int, cause: Cause, read_at: datetime | None
+    ) -> None:
+        """Note the refusal, or its new time. If an event refused it (no ``read_at``), Discord is to
+        be asked for the message. A reading asks nothing more, and answers what an event asked, if
+        it began long enough after that. Nor does a wish ask: there is nothing to find out before an
+        older version turns up."""
+        event = read_at is None and cause is not Cause.WISH
+        self._execute(
+            "INSERT INTO refused_messages AS r (message_id, channel_id, cause, asked_at)"
+            " VALUES (%s, %s, %s, CASE WHEN %s THEN NULL ELSE now() END)"
             " ON CONFLICT (message_id) DO UPDATE"
-            " SET refused_at = greatest(r.refused_at, now())"
-            " RETURNING xmax = 0",  # true for a row that was inserted, not updated
-            (message_id, channel_id),
-        ).fetchone()
-        return bool(row and row[0])
+            " SET refused_at = greatest(r.refused_at, now()),"
+            " cause = CASE WHEN %s OR r.refused_at < %s::timestamptz THEN EXCLUDED.cause"
+            " ELSE r.cause END,"
+            " asked_at = CASE WHEN %s THEN NULL WHEN r.refused_at < %s::timestamptz THEN now()"
+            " ELSE r.asked_at END",
+            (
+                message_id,
+                channel_id,
+                cause.value,
+                event,
+                event,
+                self._certain(read_at),
+                event,
+                self._certain(read_at),
+            ),
+        )
+
+    def _certain(self, read_at: datetime | None) -> datetime | None:
+        """What happened before this was surely known to Discord when it was asked."""
+        return None if read_at is None else read_at - self.answers_lag
 
     def _understood(self, message_ids: Sequence[int], read_at: datetime | None) -> None:
-        """Forget that these were refused, if that happened before ``read_at``. Otherwise what was
-        read may be older than what was refused. Without ``read_at`` nobody can tell, so nothing is
-        forgotten. Both times are the database's; Discord's edit time would be another clock."""
+        """Forget that these were refused, if that happened long enough before ``read_at``.
+        Otherwise what was read may be older than what was refused. Without ``read_at`` nobody can
+        tell, so nothing is forgotten. Both times are the database's; Discord's edit time would be
+        another clock."""
         if message_ids and read_at is not None:
             self._execute(
                 "DELETE FROM refused_messages WHERE message_id = ANY(%s) AND refused_at < %s",
-                (list(message_ids), read_at),
+                (list(message_ids), self._certain(read_at)),
             )
 
-    def _owe_if_refused(self, channel_id: int, message_id: int) -> None:
+    def _ask_if_refused(self, channel_id: int, message_id: int) -> None:
         """At the end of a write that stored a version of the message. If it is still refused, that
-        version may be the older one: the message stays hidden, and a check finds out."""
-        refused = self._execute(
-            "SELECT 1 FROM refused_messages WHERE message_id = %s", (message_id,)
-        ).fetchone()
-        if refused is not None:
+        version may be the older one: the message stays hidden, and Discord is asked for it."""
+        self._execute(
+            "UPDATE refused_messages SET asked_at = NULL WHERE message_id = %s", (message_id,)
+        )
+        if self._too_many_questions(channel_id):
             self._owe([channel_id])
 
+    def _too_many_questions(self, channel_id: int) -> bool:
+        """Inside a write: whether a check of the channel is better than asking for each message.
+        Then none of them is asked for by itself, and the caller owes the check. So a change of
+        format can't keep the reader from everything else."""
+        row = self._execute(
+            "SELECT count(*) FROM refused_messages WHERE channel_id = %s AND asked_at IS NULL",
+            (channel_id,),
+        ).fetchone()
+        if row is None or row[0] <= MANY_QUESTIONS:
+            return False
+        self._execute(
+            "UPDATE refused_messages SET asked_at = now() WHERE message_id IN (SELECT message_id"
+            " FROM refused_messages WHERE channel_id = %s AND asked_at IS NULL"
+            " ORDER BY message_id FOR UPDATE)",
+            (channel_id,),
+        )
+        return True
+
+    def _note_wish(self, msg: Message, read_at: datetime | None) -> None:
+        """Inside a write that keeps this edit out for its member's wish. If the message isn't
+        stored, an older version may still be on its way, and be written once the member is back in.
+        Then it has to be hidden. Only if the message itself was written outside every opt-out, or
+        it would never be stored; and nothing is noted for an erased member."""
+        if msg.edited_at is None or self._is_stored(msg.id) or self._removed(msg.id):
+            return
+        digest = self.keyring.author_hash(msg.author.id)
+        never = self._execute(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s)"
+            " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s"
+            " AND opted_out_at <= %s)"
+            " OR NOT EXISTS (SELECT 1 FROM channels WHERE channel_id = %s)",
+            (digest, digest, msg.created_at, msg.channel_id),
+        ).fetchone()
+        if never is not None or self._written_while_out(msg.author.id, msg.created_at):
+            return
+        if self._takes(msg.channel_id, msg.id, msg.created_at):
+            self._refuse(msg.channel_id, msg.id, Cause.WISH, read_at)
+
     def refused_messages(self) -> dict[int, tuple[int, ...]]:
-        """Channel → IDs of messages that were read and passed, but never stored."""
+        """Channel → IDs of messages that were read and passed, but never stored. Not those that a
+        member's wish keeps out: they aren't missing."""
         return self._refused_where(stored=False)
 
     def outdated_messages(self) -> dict[int, tuple[int, ...]]:
@@ -1251,8 +1379,8 @@ class Archive:
         for channel_id, message_id in self._execute(
             "SELECT r.channel_id, r.message_id FROM refused_messages r WHERE %s ="
             " EXISTS (SELECT 1 FROM messages m WHERE m.message_id = r.message_id)"
-            " ORDER BY r.channel_id, r.message_id",
-            (stored,),
+            " AND (%s OR r.cause <> 'wish') ORDER BY r.channel_id, r.message_id",
+            (stored, stored),
         ):
             found[int(channel_id)] = (*found.get(int(channel_id), ()), int(message_id))
         return found
@@ -1426,12 +1554,7 @@ class Archive:
                 (message_id, author.id, edited_at),
             )
             if new.rowcount > 0:
-                self._execute(
-                    "UPDATE channels c SET name_hidden = true"
-                    " WHERE c.channel_id = %s AND c.kind = 'thread' AND NOT EXISTS (SELECT 1"
-                    " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')",
-                    (message_id,),
-                )
+                self._hide_thread_name(message_id)
 
     def _stays_withheld(self, message_id: int, author_id: int, edited_at: datetime | None) -> bool:
         """Inside a write: whether the message is marked and this version isn't from after the
@@ -1457,8 +1580,9 @@ class Archive:
     def _removed(self, message_id: int) -> bool:
         row = self._execute(
             "SELECT EXISTS (SELECT 1 FROM redactions WHERE message_id = %s)"
-            " OR EXISTS (SELECT 1 FROM early_deletions WHERE message_id = %s)",
-            (message_id, message_id),
+            " OR EXISTS (SELECT 1 FROM early_deletions WHERE message_id = %s)"
+            " OR EXISTS (SELECT 1 FROM rights.deleted_messages WHERE message_id = %s)",
+            (message_id, message_id, message_id),
         ).fetchone()
         return bool(row and row[0])
 
@@ -1473,16 +1597,16 @@ class Archive:
         """Store a message with its attachments; return whether anything was stored.
 
         Not stored: bots and webhooks (by default), excluded members, removed messages (including
-        a deletion seen early), messages of a deleted channel or past its retention, and versions
-        no newer than the one in the store. A newer version replaces the text. An edit seen early
-        is applied.
+        a deletion seen early), messages of a deleted channel or past its retention, new ones in a
+        channel off the list, and versions no newer than the one in the store. A newer version
+        replaces the text, so an edit is stored with this, too.
 
         ``content_known``: the caller made sure that the bot could see the content when it got this
         version. Without that a blank message isn't stored, and replaces nothing.
 
         ``read_at`` as in :meth:`note_refused`; None for an event, which may have waited in the
         queue. If the message was refused and that isn't certainly over, it is stored but hidden,
-        and its channel owes a check: this version may be the older one.
+        and Discord is to be asked for it: this version may be the older one.
 
         Raises :class:`ChannelNotStoredError` when the channel has to be saved first.
         """
@@ -1497,6 +1621,7 @@ class Archive:
                 msg.author.id, msg.created_at, msg.edited_at
             ):
                 self._withhold_if_replaced(msg.id, msg.author, msg.edited_at)
+                self._note_wish(msg, read_at)
                 return False
             if self._removed(msg.id):
                 self._settle_early_deletion(msg)
@@ -1504,7 +1629,7 @@ class Archive:
             unseen = msg.is_blank and not content_known
             if not self._takes(msg.channel_id, msg.id, msg.created_at):
                 if not unseen:
-                    self._hide_if_replaced(msg)
+                    self._hide_if_replaced(msg, read_at)
                 return False
             if unseen:
                 return False
@@ -1534,19 +1659,18 @@ class Archive:
                 newer = self._store_newer_version(msg, key, payload, attachment_data, written)
                 if newer:
                     self._understood([msg.id], read_at)
-                    self._owe_if_refused(msg.channel_id, msg.id)
+                    self._ask_if_refused(msg.channel_id, msg.id)
                 return newer
             self._lift_mark(msg.id)
             self._seal_revision(msg.id, 0, None, key, payload)
             for att in msg.attachments:
                 data = (attachment_data or {}).get(att.id)
                 self._insert_attachment(msg.id, att, key, data, written)
-            self._apply_early_edit(msg, key)
             self._understood([msg.id], read_at)
-            self._owe_if_refused(msg.channel_id, msg.id)
+            self._ask_if_refused(msg.channel_id, msg.id)
         return True
 
-    def _hide_if_replaced(self, msg: Message) -> None:
+    def _hide_if_replaced(self, msg: Message, read_at: datetime | None) -> None:
         """This version isn't stored, because the message is past its retention or its channel was
         deleted. If an older one still is, it is out of date until it is removed. Noted as refused
         now, so the page this came from doesn't take it back. No check could change that."""
@@ -1558,7 +1682,7 @@ class Archive:
             (msg.id, msg.author.id, msg.edited_at),
         ).fetchone()
         if older is not None:
-            self._refuse(msg.channel_id, msg.id)
+            self._refuse(msg.channel_id, msg.id, Cause.NOT_WRITTEN, read_at)
 
     def _store_newer_version(
         self,
@@ -1604,22 +1728,6 @@ class Archive:
                 " VALUES (%s, %s, %s, %s) ON CONFLICT (message_id) DO NOTHING",
                 (msg.id, msg.channel_id, msg.created_at, row[0]),
             )
-            self._execute("DELETE FROM early_edits WHERE message_id = %s", (msg.id,))
-
-    def _apply_early_edit(self, msg: Message, key: tuple[str, bytes]) -> None:
-        row = self._execute(
-            "DELETE FROM early_edits WHERE message_id = %s RETURNING author_id, edited_at, sealed",
-            (msg.id,),
-        ).fetchone()
-        if row is None or int(row[0]) != msg.author.id:
-            return
-        if msg.edited_at is not None and row[1] <= msg.edited_at:
-            return  # the stored version is already as new
-        early = json.loads(
-            crypto.open_sealed(key[1], bytes(row[2]), f"early-edit:{msg.id}".encode())
-        )
-        keep = set(early["attachments"]) if early.get("attachments") is not None else None
-        self._record_edit(msg.id, row[1], key, early["payload"], keep)
 
     def _file_fits(self, data: bytes, size: int | None) -> bool:
         return len(data) <= self.policy.max_attachment_bytes and size in (None, len(data))
@@ -1801,85 +1909,6 @@ class Archive:
                 "INSERT INTO blob_garbage (blob_path) VALUES (%s) ON CONFLICT DO NOTHING", (path,)
             )
 
-    def save_edit(
-        self,
-        message_id: int,
-        author: Author,
-        edited_at: datetime,
-        payload: dict[str, Any],
-        attachment_ids: set[int] | None = None,
-        content_known: bool = False,
-        kind: str = "default",
-    ) -> bool:
-        """Apply an edit; return whether it was recorded (now, or early for later).
-
-        ``attachment_ids`` are the attachments the message still has after the edit; any other is
-        removed. Skipped for bots and webhooks (by default), excluded members, removed messages,
-        another author's message, an edit already seen, and a blank one unless ``content_known``:
-        that is also what Discord sends when the bot may not see the content.
-        """
-        blank = is_blank(payload, bool(attachment_ids), kind)
-        if self._is_unwanted_bot(author):
-            return False
-        with self._write():
-            admitted = self._admit(author)
-            self._lock_message(message_id)
-            # (The second: an event that arrives after they opted in again.)
-            if not admitted or self._written_while_out(author.id, edited_at):
-                self._withhold_if_replaced(message_id, author, edited_at)
-                return False
-            if blank and not content_known:
-                return False
-            if self._removed(message_id):
-                return False
-            if self._stays_withheld(message_id, author.id, edited_at):
-                return False
-            payload = pseudonymize(self.keyring, payload)
-            row = self._execute(
-                "SELECT author_id, edited_at, channel_id FROM messages WHERE message_id = %s"
-                " FOR UPDATE",
-                (message_id,),
-            ).fetchone()
-            if row is not None and (
-                int(row[0]) != author.id or (row[1] is not None and edited_at <= row[1])
-            ):
-                return False
-            key = self._author_key(author)
-            if row is None:  # not stored yet: keep it for when it is
-                return self._save_early_edit(
-                    message_id, author, edited_at, key, payload, attachment_ids
-                )
-            self._record_edit(message_id, edited_at, key, payload, attachment_ids)
-            self._owe_if_refused(int(row[2]), message_id)
-        return True
-
-    def _save_early_edit(
-        self,
-        message_id: int,
-        author: Author,
-        edited_at: datetime,
-        key: tuple[str, bytes],
-        payload: dict[str, Any],
-        attachment_ids: set[int] | None,
-    ) -> bool:
-        kept = sorted(attachment_ids) if attachment_ids is not None else None
-        sealed = crypto.seal(
-            key[1],
-            _json({"payload": payload, "attachments": kept}),
-            f"early-edit:{message_id}".encode(),
-        )
-        row = self._execute(
-            "INSERT INTO early_edits (message_id, author_id, edited_at, key_id, sealed)"
-            " VALUES (%s, %s, %s, %s, %s)"
-            " ON CONFLICT (message_id) DO UPDATE SET edited_at = EXCLUDED.edited_at,"
-            " key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed"
-            " WHERE early_edits.edited_at < EXCLUDED.edited_at"
-            " AND early_edits.author_id = EXCLUDED.author_id"
-            " RETURNING message_id",
-            (message_id, author.id, edited_at, key[0], sealed),
-        ).fetchone()
-        return row is not None
-
     def delete_message(
         self, message_id: int, channel_id: int, reason: str = "deleted_on_discord"
     ) -> bool:
@@ -1906,9 +1935,30 @@ class Archive:
                     " ON CONFLICT DO NOTHING",
                     (message_id, channel_id, reason, message_id),
                 )
-                self._execute("DELETE FROM early_edits WHERE message_id = %s", (message_id,))
         self.sweep(paths)
         return was_stored
+
+    def delete_on_request(self, message_id: int, reason: str) -> bool:
+        """Remove a message that stays on Discord, because its member asked for that
+        (``member_request``) or a moderator did (``moderator``). Its ID stays on a list in the
+        rights schema, so neither a restore nor a later backfill brings it back. The thread started
+        from it loses its name. Returns whether it was stored; if not, it never will be."""
+        with self._write():
+            self._lock_message(message_id)
+            stored = self._is_stored(message_id)
+            self._execute(
+                "INSERT INTO rights.deleted_messages (message_id, reason) VALUES (%s, %s)"
+                " ON CONFLICT DO NOTHING",
+                (message_id, reason),
+            )
+            paths = [
+                str(r[0])
+                for r in self._execute("SELECT * FROM redact_message(%s, %s)", (message_id, reason))
+            ]
+            self._hide_thread_name(message_id)
+            self._execute("DELETE FROM refused_messages WHERE message_id = %s", (message_id,))
+        self.sweep(paths)
+        return stored
 
     def delete_messages(
         self, message_ids: list[int], channel_id: int, reason: str = "deleted_on_discord"
@@ -1980,15 +2030,18 @@ class Archive:
         return self.blobs.sweep_unreferenced(referenced | queued, grace)
 
     def expire_early(self, kept: timedelta = EARLY_KEPT) -> int:
-        """Forget early markers and early edits whose message never came; return how many."""
+        """Forget early markers whose message never came, and edits that a wish kept out; return how
+        many. Only between two pages, and with no event older than ``kept`` waiting: either could
+        still bring the message."""
         with self._write():
             gone = self._execute(
                 "WITH d AS (DELETE FROM early_deletions WHERE message_id IN (SELECT message_id"
                 " FROM early_deletions WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)"
                 " RETURNING 1),"
-                " e AS (DELETE FROM early_edits WHERE message_id IN (SELECT message_id"
-                " FROM early_edits WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)"
-                " RETURNING 1)"
+                " e AS (DELETE FROM refused_messages WHERE message_id IN (SELECT message_id"
+                " FROM refused_messages r WHERE cause = 'wish' AND refused_at < now() - %s"
+                " AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = r.message_id)"
+                " ORDER BY message_id FOR UPDATE) RETURNING 1)"
                 " SELECT (SELECT count(*) FROM d) + (SELECT count(*) FROM e)",
                 (kept, kept),
             ).fetchone()

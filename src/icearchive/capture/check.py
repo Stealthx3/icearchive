@@ -11,7 +11,7 @@ stays in front of that page, and the check stays owed. Because removing is final
 once more after the permission was confirmed.
 
 **What is stored is read before Discord is asked,** so a message that is stored in between can't
-look like a missing one.
+look like a missing one. Nor can one stored just before: Discord's answers may lag.
 
 **A message in a shape nobody understands is there.** It is never taken for deleted, and many of
 them don't stop a check, as they stop the backfill: the older messages must still lose what was
@@ -68,11 +68,12 @@ class Check(Reader):
         await self._take_off_the_list()
         try:
             await self._need_content()
+            hidings = await self._store(Archive.name_hidings)
             listing = await self._ask(self.source.channels)
             self._note_nameless(listing)
             visible = {c.id: c for c in listing.channels}
             stored = {c.id: c for c in await self._store(Archive.stored_channels)}
-            named, not_saved = await self._save_names(stored, visible)
+            named, not_saved = await self._save_names(stored, visible, hidings)
             for state in await self._checks(Checks.due):
                 channel = stored.get(state.channel_id)
                 if channel is None:
@@ -106,7 +107,10 @@ class Check(Reader):
         return is_listed(channel, frozenset(self.listed))
 
     async def _save_names(
-        self, stored: dict[int, StoredChannel], visible: dict[int, Channel]
+        self,
+        stored: dict[int, StoredChannel],
+        visible: dict[int, Channel],
+        hidings: dict[int, int],
     ) -> tuple[set[int], set[int]]:
         """Store the current names, before the first message is compared. If a message is found to
         be withheld, the name of its thread is hidden; a newer one stored after that would count as
@@ -127,6 +131,8 @@ class Check(Reader):
                 Archive.save_channel,
                 seen,
                 None if wanted else False,
+                None,
+                hidings.get(channel.id, 0),
             )
             if saved is None and channel.is_thread:
                 not_saved.add(channel.id)
@@ -220,9 +226,9 @@ class Check(Reader):
                 row = row + 1 if isinstance(one, Malformed) else 0
                 understood = understood and row <= MAX_MALFORMED
             await self._newer(channel_id, page, stored, read_at)
-            for mid in sorted(known - present, reverse=True):
-                if mid >= lowest:
-                    await self._missing(channel_id, mid, stored, wanted)
+            missing = [mid for mid in known - present if mid >= lowest]
+            for mid in await self._checks(Checks.could_be_deleted, missing, read_at):
+                await self._missing(channel_id, mid, stored, wanted)
             if lowest == 0:
                 break
             before = lowest

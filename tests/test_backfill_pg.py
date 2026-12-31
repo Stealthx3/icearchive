@@ -207,7 +207,7 @@ def test_edited_before_its_page_is_stored(archive: Archive, start: Runner) -> No
     def meanwhile() -> None:
         new = server.edit(msg, "the new words")
         assert new.edited_at is not None
-        archive.save_edit(msg.id, msg.author, new.edited_at, new.payload(), set())
+        archive.save_message(new, "live")
 
     server.during(FIRST_PAGE, meanwhile)
     start(server)
@@ -222,7 +222,7 @@ def test_edited_and_deleted_before_its_page_is_stored(archive: Archive, start: R
     def meanwhile() -> None:
         new = server.edit(msg, "the last words")
         assert new.edited_at is not None
-        archive.save_edit(msg.id, msg.author, new.edited_at, new.payload(), set())
+        archive.save_message(new, "live")
         server.delete(new)
         archive.delete_message(msg.id, GENERAL)
 
@@ -1016,7 +1016,7 @@ def test_an_edit_made_during_an_opt_out_is_never_stored(
     assert contents(archive, GENERAL) == {1: None}  # withheld: see test_withheld_pg
     new = server.edit(stored, "arrived late", at=T0 + 100 * minute)
     assert new.edited_at is not None
-    assert not archive.save_edit(1, SAM, new.edited_at, new.payload(), set())
+    assert not archive.save_message(new, "live")
     assert count(pg_conn, "SELECT count(*) FROM message_revisions") == 1
 
 
@@ -1069,9 +1069,9 @@ def test_intent_lost_in_the_middle_deletes_nothing(
     assert archive.file_counts() == {"waiting": 1}
     blank = replace(msg, content="", attachments=(), edited_at=T0 + timedelta(days=1))
     assert blank.edited_at is not None
-    assert not archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set())
+    assert not archive.save_message(blank, "live")
     assert not archive.save_message(message(2, content=""), "live")
-    assert archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set(), content_known=True)
+    assert archive.save_message(blank, "live", content_known=True)
     assert contents(archive, GENERAL) == {1: ""}
 
 
@@ -1122,7 +1122,7 @@ def test_an_edit_that_leaves_only_a_poll(archive: Archive, start: Runner) -> Non
     new = replace(message(1, content=""), left_out=("poll",), edited_at=T0 + timedelta(days=1))
     assert new.edited_at is not None
     assert not new.is_blank
-    assert archive.save_edit(1, new.author, new.edited_at, new.payload(), set())
+    assert archive.save_message(new, "live")
     assert (archive.read_message(1) or {}).get("content") == ""
 
 
@@ -1553,8 +1553,7 @@ def _result(conn: Conn, archive: Archive) -> object:
         ).fetchall(),
         "left over": count(
             conn,
-            "SELECT (SELECT count(*) FROM blob_garbage) + (SELECT count(*) FROM early_edits)"
-            " + (SELECT count(*) FROM early_deletions)",
+            "SELECT (SELECT count(*) FROM blob_garbage) + (SELECT count(*) FROM early_deletions)",
         ),
         "listed": conn.execute("SELECT channel_id, archived FROM channels ORDER BY 1").fetchall(),
         "profiles": conn.execute("SELECT author_id FROM author_profiles ORDER BY 1").fetchall(),

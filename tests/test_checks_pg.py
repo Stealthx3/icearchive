@@ -11,11 +11,11 @@ import pytest
 
 from icearchive.model import Channel
 from icearchive.store import archive as archive_module
-from icearchive.store.archive import Archive, CommitUnknownError
+from icearchive.store.archive import MANY_QUESTIONS, Archive, CommitUnknownError
 from icearchive.store.checks import Checks, CheckState
 from tests.breaking_proxy import BreakingProxy
 from tests.pg import KEYRING, Conn, count
-from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, SAM, T0, image, message
+from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, SAM, T0, edited_at, image, message
 from tests.test_withheld_pg import LATER, NEW, OLD, edited, marked, minutes, shown
 
 pytestmark = pytest.mark.pg
@@ -23,7 +23,7 @@ pytestmark = pytest.mark.pg
 
 @pytest.fixture
 def checks(archive: Archive) -> Checks:
-    archive.save_channel(Channel(MEDIA, GUILD, "media"))
+    archive.save_channel(Channel(MEDIA, GUILD, "media"), True)
     archive.save_message(message(1), "live")
     archive.save_message(message(2, channel=MEDIA), "live")
     return Checks(archive)
@@ -120,7 +120,7 @@ def test_stored_versions_in_a_stretch(checks: Checks, archive: Archive) -> None:
     for mid in (3, 4, 5):
         archive.save_message(message(mid), "live")
     when = T0 + timedelta(hours=1)
-    archive.save_edit(4, ALEX, when, {"content": "x", "embeds": [], "mentions": []})
+    archive.save_message(edited_at(when, 4), "live")
     assert checks.stored_versions(GENERAL, None) == {5: None, 4: when, 3: None, 1: None}
     assert list(checks.stored_versions(GENERAL, 5, limit=2)) == [4, 3]
     assert checks.stored_versions(GENERAL, 1) == {}
@@ -282,22 +282,16 @@ def test_an_event_takes_no_refusal_back(checks: Checks, archive: Archive) -> Non
     assert shown(archive, 6) is not None
 
 
-@pytest.mark.parametrize("by_page", [True, False])
-def test_a_newer_version_as_an_event_owes_a_check(
-    checks: Checks, archive: Archive, by_page: bool
-) -> None:
-    """The last check found the malformed version still. Now there is something to find."""
+def test_a_newer_version_as_an_event_is_a_reason_to_ask(checks: Checks, archive: Archive) -> None:
+    """Asked before, Discord still gave the malformed version. Now there is something to find."""
     archive.note_refused(GENERAL, [1], [])
-    checks.begin(GENERAL)
-    checks.finish(GENERAL, name_seen=True)
+    checks.asked(1, archive.now())
+    assert checks.to_ask() == []
     new = edited(NEW, minutes(6), author=ALEX)
     assert new.edited_at is not None
-    if by_page:
-        assert archive.save_message(new, "live")
-    else:
-        assert archive.save_edit(1, ALEX, new.edited_at, new.payload(), set())
+    assert archive.save_message(new, "live")
     assert archive.read_message(1) == HIDDEN
-    assert checks.state(GENERAL).owed_since is not None
+    assert checks.to_ask() == [(GENERAL, 1)]
 
 
 def test_a_second_refusal_counts_from_its_own_time(checks: Checks, pictured: Archive) -> None:
@@ -418,29 +412,87 @@ def owed(checks: Checks) -> set[int]:
 
 
 def test_an_odd_edit(checks: Checks, archive: Archive) -> None:
+    """Hidden at once, and asked for by itself. No reason to check the whole channel."""
     checks.unclear(GENERAL, [1, 6])
     assert archive.read_message(1) == HIDDEN
     assert archive.refused_messages() == {GENERAL: (6,)}
-    assert owed(checks) == {GENERAL}
+    assert checks.to_ask() == [(GENERAL, 1), (GENERAL, 6)]
+    assert owed(checks) == set()
 
 
 def test_an_odd_edit_without_its_channel(checks: Checks, archive: Archive) -> None:
     checks.unclear(None, [2])  # the store knows where it is
     assert archive.read_message(2) == HIDDEN
-    assert owed(checks) == {MEDIA}
+    assert checks.to_ask() == [(MEDIA, 2)]
+    assert owed(checks) == set()
 
 
 def test_an_odd_deletion(checks: Checks, archive: Archive) -> None:
-    checks.unclear(GENERAL, [], deleted=True)
+    checks.unclear(GENERAL, [])
     assert owed(checks) == {GENERAL}
     assert shown(archive) is not None  # nobody knows which one
 
 
-def test_an_odd_deletion_of_a_known_message(checks: Checks, archive: Archive) -> None:
-    checks.unclear(None, [2, 6], deleted=True)
+def test_part_of_a_bulk_deletion(checks: Checks, archive: Archive) -> None:
+    checks.unclear(GENERAL, [1], more=True)
+    assert archive.read_message(1) == HIDDEN
+    assert owed(checks) == {GENERAL}
+
+
+def test_a_message_nobody_can_place(checks: Checks, archive: Archive) -> None:
+    checks.unclear(None, [2, 6])
     assert archive.read_message(2) == HIDDEN
-    assert archive.refused_messages() == {}  # 6 was deleted, so nobody misses it
+    assert archive.refused_messages() == {}
     assert owed(checks) == {GENERAL, MEDIA}  # 6 could be anywhere
+
+
+def test_a_page_after_an_odd_event_is_stored_hidden(checks: Checks, archive: Archive) -> None:
+    asked = archive.now()
+    checks.unclear(GENERAL, [6])
+    assert archive.save_message(message(6), "backfill", read_at=asked)
+    assert archive.read_message(6) == HIDDEN
+
+
+def test_each_event_is_asked_for_once(checks: Checks, archive: Archive) -> None:
+    checks.unclear(GENERAL, [1])
+    archive.note_refused(GENERAL, [1], [], archive.now())  # it is still in that shape
+    assert checks.to_ask() == []
+    assert archive.read_message(1) == HIDDEN
+    checks.unclear(GENERAL, [1])
+    assert checks.to_ask() == [(GENERAL, 1)]
+
+
+def test_an_older_answer_doesnt_count_as_one(checks: Checks, archive: Archive) -> None:
+    before = archive.now()
+    checks.unclear(GENERAL, [1])
+    archive.note_refused(GENERAL, [1], [], before)
+    checks.asked(1, before)
+    assert checks.to_ask() == [(GENERAL, 1)]
+
+
+def test_many_odd_events_owe_a_check_instead(checks: Checks, archive: Archive) -> None:
+    many = list(range(100, 100 + MANY_QUESTIONS))
+    checks.unclear(GENERAL, many)
+    assert len(checks.to_ask(100)) == MANY_QUESTIONS
+    assert owed(checks) == set()
+    checks.unclear(MEDIA, [200])
+    checks.unclear(GENERAL, [300])
+    assert checks.to_ask(100) == [(MEDIA, 200)]
+    assert owed(checks) == {GENERAL}
+    assert archive.refused_messages() == {GENERAL: (*many, 300), MEDIA: (200,)}
+
+
+def test_answers_that_may_lag(checks: Checks, archive: Archive) -> None:
+    archive.answers_lag = timedelta(seconds=30)
+    checks.unclear(GENERAL, [1])
+    assert checks.to_ask() == []  # not yet
+    archive.note_refused(GENERAL, [], [1], archive.now())
+    assert archive.read_message(1) == HIDDEN
+    assert checks.could_be_deleted([1, 2, 77], archive.now()) == []
+    later = archive.now() + timedelta(seconds=31)
+    assert checks.could_be_deleted([1, 2, 77], later) == [2, 1]
+    archive.note_refused(GENERAL, [], [1], later)
+    assert shown(archive) is not None
 
 
 def test_an_event_without_anything(checks: Checks) -> None:
@@ -454,7 +506,7 @@ def test_an_odd_message_from_a_channel_off_the_list(checks: Checks, archive: Arc
     assert checks.unclear(GENERAL, [1, 6])
     assert archive.refused_messages() == {}
     assert archive.read_message(1) == HIDDEN
-    assert owed(checks) == {GENERAL}
+    assert checks.to_ask() == [(GENERAL, 1)]
 
 
 def test_an_odd_event_from_a_channel_nobody_stored(checks: Checks, archive: Archive) -> None:

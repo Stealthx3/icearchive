@@ -1,18 +1,14 @@
 """The store against a model of what it may show, after every write. See ``store_model``.
 
 Random steps find orders nobody thought of, but don't say which rule they cover. So every rule also
-has a scenario of its own. Those of rules that aren't built yet must fail: the change that builds
-one has to take its mark away.
+has a scenario of its own.
 """
 
 from __future__ import annotations
 
-import functools
 import random
 from collections import Counter
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 import psycopg
@@ -28,26 +24,9 @@ pytestmark = pytest.mark.pg
 
 SEEDS = range(40)
 STEPS = 150
-Scenario = Callable[..., None]
-TOLD = "shows version 0, but the archive was told of version 1"
 _reached: Counter[str] = Counter()
 _ran: set[int] = set()
 _shortened: list[int] = []
-
-
-def not_built(rule: str, fails_with: str) -> Callable[[Scenario], Scenario]:
-    """The scenario must fail, and for the right reason."""
-
-    def mark(scenario: Scenario) -> Scenario:
-        @functools.wraps(scenario)
-        def run(**given: Any) -> None:
-            with pytest.raises(AssertionError, match=fails_with):
-                scenario(**given)
-            pytest.xfail(f"step 1: {rule}")
-
-        return run
-
-    return mark
 
 
 @pytest.fixture
@@ -116,12 +95,13 @@ def test_the_seeds_reach_every_case() -> None:
         assert _reached[case] >= 10, (case, _reached)
 
 
-# ---------- one scenario per rule that is built ----------
+# ---------- one scenario per rule ----------
 
 
 def test_a_deletion_before_an_older_page(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.events.clear()
+    world.wait()
     world.ask_page(GENERAL)
     world.delete(post)
     world.deliver()
@@ -131,6 +111,7 @@ def test_a_deletion_before_an_older_page(world: World, sam: Member) -> None:
 def test_an_older_page_after_an_edit(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL, with_file=True)
     world.deliver()
+    world.wait()
     world.ask_page(GENERAL)
     world.edit(post, keep_files=False)
     world.deliver()
@@ -141,6 +122,7 @@ def test_an_event_that_waited_while_the_message_was_read(world: World, sam: Memb
     post = world.write(sam, GENERAL)
     world.edit(post)
     world.edit(post)
+    world.wait()
     world.ask_one(post)
     world.settle()
 
@@ -148,6 +130,7 @@ def test_an_event_that_waited_while_the_message_was_read(world: World, sam: Memb
 def test_an_older_page_after_an_edit_nobody_understands(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
+    world.wait()
     world.ask_page(GENERAL)
     world.edit(post, understood=False)
     world.deliver()
@@ -157,6 +140,7 @@ def test_an_older_page_after_an_edit_nobody_understands(world: World, sam: Membe
 def test_that_edit_before_the_message_is_stored(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.events.clear()
+    world.wait()
     world.ask_page(GENERAL)
     world.edit(post, understood=False)
     world.deliver()
@@ -190,6 +174,7 @@ def test_an_older_edit_that_arrives_after_the_opt_in(world: World, sam: Member) 
     world.edit(post)
     world.opt_out(sam)
     world.edit(post)
+    world.wait()
     world.ask_one(post)
     world.opt_in(sam)
     world.deliver()
@@ -271,16 +256,10 @@ def test_a_restore_of_a_hidden_name_whose_mark_is_gone(
     world.check_names()
 
 
-# ---------- one per rule that isn't ----------
-
-
-@not_built(
-    "remember an edit that is refused for a wish",
-    TOLD,
-)
 def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.events.clear()
+    world.wait()
     world.ask_page(GENERAL)
     world.opt_out(sam)
     world.edit(post)
@@ -289,41 +268,50 @@ def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> N
     world.settle()
 
 
-@not_built(
-    "remember an edit that is refused for a wish",
-    TOLD,
-)
 def test_an_edit_while_out_that_is_read_before_the_first_event(world: World, sam: Member) -> None:
     """Found by the random steps. The reader is told of the edit while the first event waits."""
     post = world.write(sam, GENERAL)
     world.opt_out(sam)
     world.edit(post)
     world.opt_in(sam)
+    world.wait()
     world.ask_one(post)
     world.settle()
 
 
-@not_built("a margin for answers that lag", TOLD)
-def test_an_answer_that_lags(world: World, sam: Member) -> None:
-    post = world.write(sam, GENERAL)
+def test_an_answer_that_lags(archive: Archive, pg_conn: Conn) -> None:
+    world = World(archive, pg_conn, lag=1)
+    post = world.write(world.members[0], GENERAL)
     world.deliver()
+    world.wait()
     world.edit(post, understood=False)
     world.deliver()
-    world.ask_page(GENERAL, late=True)
+    world.ask_page(GENERAL)
+    assert world.page is not None
+    assert list(world.page.rows) == [(post, 0)]
     world.settle()
 
 
-@not_built("note the ID of a deletion nobody understands", "but it was deleted")
+def test_a_check_right_after_a_message_was_stored(archive: Archive, pg_conn: Conn) -> None:
+    """Discord's answer doesn't have it yet. Taking it for deleted would be final."""
+    world = World(archive, pg_conn, lag=1)
+    post = world.write(world.members[0], GENERAL)
+    world.deliver()
+    world.check(GENERAL, at_once=True)
+    assert not post.told_deleted
+    world.settle()
+
+
 def test_a_deletion_nobody_understands(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.events.clear()
+    world.wait()
     world.ask_page(GENERAL)
     world.delete(post, understood=False)
     world.deliver()
     world.settle()
 
 
-@not_built("thread names by the count of hidings", "name still says old words")
 def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member, robin: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
@@ -341,9 +329,59 @@ def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member, robin: 
     world.deliver()
 
 
-@not_built("the store refuses new messages off the list", "off the list is stored")
 def test_a_new_message_off_the_list(world: World, sam: Member) -> None:
     world.archive.unlist(GENERAL)
     post = world.write(sam, GENERAL)
     world.deliver()
-    assert world.archive.read_message(world.ids[post.number][0]) is None, "off the list is stored"
+    assert world.archive.read_message(world.ids[post.number][0]) is None
+    assert world.archive.refused_messages() == {}
+
+
+def test_a_list_of_names_from_before_the_mark(world: World, sam: Member, robin: Member) -> None:
+    post = world.write(sam, GENERAL)
+    world.deliver()
+    world.write(robin, GENERAL)
+    world.deliver()
+    world.rename(post, "plan")
+    world.read_name(post)
+    world.rename(post, post.versions[0].words)
+    world.ask_names()
+    world.opt_out(sam)
+    world.edit(post)
+    world.deliver()
+    world.write_names()
+    world.read_name(post)
+    world.read_name(post)
+    world.rename(post, "something else")
+    world.opt_in(sam)
+    world.edit(post)
+    world.deliver()
+    world.read_name(post)
+    assert world.archive.channel_name(world.ids[post.number][0]) == "something else"
+
+
+def test_deleted_on_request_and_restored(world: World, sam: Member, robin: Member) -> None:
+    """Still on Discord, so a check would find it there and show it."""
+    post = world.write(sam, GENERAL, with_file=True)
+    world.deliver()
+    world.write(robin, GENERAL)
+    world.deliver()
+    world.rename(post, post.versions[0].words)
+    world.read_name(post)
+    world.backup()
+    world.remove_here(post)
+    world.restore()
+    assert world.archive.read_message(world.ids[post.number][0]) is None
+    world.settle()
+    world.check_names()
+    assert world.archive.channel_name(world.ids[post.number][0]) is None
+
+
+def test_deleted_on_request_before_its_page_is_written(world: World, sam: Member) -> None:
+    post = world.write(sam, GENERAL)
+    world.events.clear()
+    world.wait()
+    world.ask_page(GENERAL)
+    world.remove_here(post)
+    world.edit(post)
+    world.settle()

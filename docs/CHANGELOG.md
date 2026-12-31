@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The store is ready for live events (migration 0012): a message that an event named but nobody understood is asked for
+  by itself instead of checking its channel; Discord's answers may lag; thread names go by the count of hidings; a
+  message can be deleted here for good while it stays on Discord (`Archive.delete_on_request`).
 - `icearchive member stop`, `start` and `erase`: the operator does what a member asked for. The member's ID is asked for
   and never part of the command line.
 - The check after a stop (`icearchive.capture.check`): everything stored is compared with Discord, and what was deleted

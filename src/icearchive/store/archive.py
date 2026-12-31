@@ -1960,7 +1960,7 @@ class Archive:
         with self._write():
             self._execute(
                 "DELETE FROM rights.hidden_names WHERE"
-                " hidden_at < now() - %s",
+                " greatest(hidden_at, (SELECT max(restored_at) FROM restores)) < now() - %s",
                 (kept,),
             )
             return self._execute(

@@ -545,7 +545,7 @@ def removed_days_ago(conn: Conn, days: float) -> None:
     conn.execute("UPDATE redactions SET redacted_at = now() - %s", (timedelta(days=days),))
 
 
-@pytest.mark.parametrize(("days", "left"), [(0, [1]), (35.9, [1]), (36.1, [])])
+@pytest.mark.parametrize(("days", "left"), [(0, [1]), (37.9, [1]), (38.1, [])])
 def test_a_mark_ends_after_the_last_backup_with_its_message(
     stored: Archive, pg_conn: Conn, days: float, left: list[int]
 ) -> None:
@@ -578,11 +578,11 @@ def test_a_mark_that_outlived_an_erasure_ends(stored: Archive, pg_conn: Conn) ->
     stored.delete_message(1, GENERAL)
     stored.erase(SAM.id)
     assert marks(pg_conn) == [1]
-    removed_days_ago(pg_conn, 36.1)
+    removed_days_ago(pg_conn, 38.1)
     assert stored.expire_marks(35) == 1
 
 
-@pytest.mark.parametrize(("restored", "gone"), [(None, 0), (35.9, 0), (36.1, 1)])
+@pytest.mark.parametrize(("restored", "gone"), [(None, 0), (37.9, 0), (38.1, 1)])
 def test_a_mark_without_message_or_record(
     stored: Archive, pg_conn: Conn, restored: float | None, gone: int
 ) -> None:
@@ -609,7 +609,7 @@ def test_a_second_restore_only_makes_it_later(
     Checks(stored).restored()
     assert stored.expire_marks(35) == 0
     assert marks(pg_conn) == [1]
-    pg_conn.execute("UPDATE restores SET restored_at = restored_at - interval '37 days'")
+    pg_conn.execute("UPDATE restores SET restored_at = restored_at - interval '39 days'")
     assert stored.expire_marks(35) == 1
 
 
@@ -621,3 +621,48 @@ def test_a_threads_name_stays_hidden_after_the_mark(stored: Archive, pg_conn: Co
     removed_days_ago(pg_conn, 40)
     assert stored.expire_marks(35) == 1
     assert stored.channel_name(1) is None
+
+
+def test_a_restore_can_bring_the_message_back_after_its_record(
+    stored: Archive, pg_conn: Conn
+) -> None:
+    """Restored from before its removal, backed up like that, and restored again from in between:
+    the record is the old one, but a newer backup holds the message."""
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 50)
+    pg_conn.execute("INSERT INTO restores VALUES (now() - interval '30 days')")
+    assert stored.expire_marks(35) == 0
+    pg_conn.execute("UPDATE restores SET restored_at = now() - interval '39 days'")
+    assert stored.expire_marks(35) == 1
+
+
+@pytest.mark.parametrize("days", [0, -3])
+def test_no_backups_at_all_is_a_mistake(stored: Archive, pg_conn: Conn, days: int) -> None:
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 400)
+    with pytest.raises(ValueError, match="at least 1"):
+        stored.expire_marks(days)
+    assert marks(pg_conn) == [1]
+
+
+@pytest.mark.parametrize("kind", ["text", "forum"])
+def test_a_restore_remembers_that_a_threads_name_is_hidden(
+    stored: Archive, pg_conn: Conn, kind: str
+) -> None:
+    """The backup is from before the mark, so it says that the name isn't hidden."""
+    pg_conn.execute("UPDATE channels SET kind = %s WHERE channel_id = %s", (kind, GENERAL))
+    thread = Channel(1, GUILD, "the old words", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    stored.save_channel(thread, True)
+    marked(stored, pg_conn)
+    pg_conn.execute("UPDATE channels SET name_hidden = false")
+    checks = Checks(stored)
+    checks.restored()
+    for channel in (GENERAL, 1):
+        checks.begin(channel)
+        checks.finish(channel)
+    assert edit_event(stored, edited(LATER, minutes(91)))  # the mark goes
+    assert marks(pg_conn) == []
+    # A post's title is a text of its own.
+    assert stored.channel_name(1) == ("the old words" if kind == "forum" else None)

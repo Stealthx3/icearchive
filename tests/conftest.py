@@ -54,6 +54,9 @@ pepper_file = "{pepper}"
 
 [storage]
 blob_dir = "{tmp_path / "blobs"}"
+
+[backups]
+archive_days = 35
 """,
         encoding="utf-8",
     )

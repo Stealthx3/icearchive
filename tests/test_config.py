@@ -164,11 +164,21 @@ def test_misspelt_and_empty_channel_list_warned(settings_file: Path) -> None:
 
 def test_how_long_archive_backups_are_kept(settings_file: Path) -> None:
     data = _data(settings_file)
-    assert parse(data).archive_backup_days == 35
+    for unset in ({}, {"backups": {}}):
+        settings = parse({k: v for k, v in data.items() if k != "backups"} | unset)
+        assert settings.archive_backup_days == 35
+        assert settings.warnings == ("backups.archive_days isn't set: 35 days are assumed",)
     data["backups"] = {"archive_days": 60}
     settings = parse(data)
     assert settings.archive_backup_days == 60
-    assert settings.extra == {}
+    assert settings.warnings == ()
+
+
+@pytest.mark.parametrize("name", ["backup", "Backups", "retention"])
+def test_an_unknown_section_is_refused(settings_file: Path, name: str) -> None:
+    """What it was meant to set would silently stay at its default."""
+    with pytest.raises(ConfigError, match=name):
+        parse(_data(settings_file) | {name: {"archive_days": 60}})
 
 
 @pytest.mark.parametrize(

@@ -167,6 +167,10 @@ REPEATED: dict[str, tuple[Callable[[Checks], object], Callable[[CheckState], boo
     "begin": (lambda c: c.begin(GENERAL), lambda s: s.running),
     "advance": (lambda c: c.advance(GENERAL, 5), lambda s: s.before_id == 5),
     "finish": (lambda c: c.finish(GENERAL), lambda s: not s.running and s.owed_since is not None),
+    "restored": (
+        lambda c: c.restored(),
+        lambda s: s.owed_since is not None and not s.running,
+    ),
     "unreadable": (lambda c: c.unreadable(GENERAL), lambda s: s.unreadable_since is not None),
 }
 
@@ -568,3 +572,45 @@ def test_a_restore_is_noted_with_its_time_only(checks: Checks, pg_conn: Conn) ->
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'restores'"
     ).fetchall()
     assert columns == [("restored_at",)]
+
+
+def test_a_channel_that_was_checked_before_is_hidden_too(checks: Checks, archive: Archive) -> None:
+    """Nearly every channel has a finished check when a restore comes."""
+    checks.unreadable(GENERAL)
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    checks.unreadable(GENERAL)
+    checks.restored()
+    assert archive.read_message(1) == UNCHECKED
+    state = checks.state(GENERAL)
+    assert state.owed_since is not None
+    assert state.unreadable_since is None  # that was back then
+
+
+def test_a_threads_name_waits_for_the_message_it_was_started_from(
+    checks: Checks, archive: Archive
+) -> None:
+    thread = Channel(1, GUILD, "quotes it", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    archive.save_channel(thread, True)
+    checks.restored()
+    checks.begin(1)
+    checks.finish(1)
+    assert archive.channel_name(1) is None
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert archive.channel_name(1) == "quotes it"
+
+
+def test_files_are_counted_while_a_channel_is_unchecked(checks: Checks, archive: Archive) -> None:
+    archive.save_message(message(5, author=SAM, attachments=(image(5001),)), "live")
+    checks.restored()
+    assert archive.file_counts() == {"waiting": 1}
+
+
+def test_a_channel_that_was_being_deleted_in_the_backup(checks: Checks, archive: Archive) -> None:
+    archive._mark_channel_deleted(GENERAL)
+    checks.restored()
+    assert archive.read_message(1) == UNCHECKED
+    assert owed(checks) == {MEDIA}  # there is nothing to ask Discord about
+    archive.finish_deleted_channels()
+    assert archive.read_message(1) is None

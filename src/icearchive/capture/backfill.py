@@ -88,7 +88,7 @@ MAX_TRIES = 8  # in a row, for one request or write; with the waits below, about
 MARK_TRIES = 10  # for a deletion: over eight minutes, longer than any write may hold it off
 FILE_TRIES = 3  # for one file, which then waits for a later run
 MAX_WAIT = 300.0  # seconds between two tries
-# On one page, or in a row across pages and channels. With more, Discord's format has rather changed.
+# On one page, or in a row across pages and channels. With more, Discord's format rather changed.
 MAX_MALFORMED = 2
 CLOCKS_APART = timedelta(hours=1)  # Discord's time and this machine's; more is an alarm
 
@@ -732,8 +732,8 @@ class ClocksDisagreeError(SourceError):
 class TooManyMalformedError(SourceError):
     def __init__(self, channel_id: int, how_many: int) -> None:
         super().__init__(
-            f"too many messages in a row, or on a page, make no sense; {how_many} of them on this page"
-            f" of channel {channel_id}"
+            f"channel {channel_id}: too many messages in a row, or on one page, make no sense"
+            f" ({how_many} on this page)"
         )
 
 

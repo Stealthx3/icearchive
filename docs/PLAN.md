@@ -139,8 +139,7 @@ too ([design](design/live-engine.md)).
       Until then a mark can outlive its member's erasure. The privacy policy draft says how long it can stay.
 - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
-      report). If system messages such as "joined the server" make it nearly every page, tell by the message
-      type which ones are blank by nature, and ask only for the others.
+      report). Those that Discord writes itself, such as "joined the server", no longer count.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
 - [ ] Later: remember a refused message's ID; read the cursor again after claiming the reader's lock on a new
@@ -152,6 +151,8 @@ too ([design](design/live-engine.md)).
   - [ ] The queue sweep and the orphan sweep run on a schedule.
 - [x] Discord's data turned into the archive's records (`icearchive.capture.discord_data`), from its public
       documentation and made-up examples; no connection, no token.
+- [ ] The adapter requests the message content intent when it connects. `may_see_content` reads only the switch in the
+      Developer Portal; without the request, live events could come blank while the switch is on.
 - [ ] Later, if the owner wants them: polls, with the same rules as any text (the question is its author's words);
       stickers and buttons. Until then the archive says only that one was there. They can still be read while they
       exist on Discord.
@@ -203,6 +204,7 @@ restore that backup with the newest rights backup. The member's rows and files a
 **Goal.** Yearly books from the raw store, with media and volumes, valid under EPUBCheck.
 
 - [ ] What a message held and the archive doesn't keep is named in its place: "forwarded message", "poll".
+      A note that a thread was started or renamed takes the name from `channel_name`; the message itself has none.
 - [ ] A withheld message (`read_message` says so) is shown like a removed one.
 - [ ] Glacier first, then Chat, Paperback, Yearbook, Transcript and Gallery.
 - [ ] Media inside the book; volumes when a year is too large [assumption: size threshold set here].

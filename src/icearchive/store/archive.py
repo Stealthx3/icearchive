@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, LiteralString
 import psycopg
 
 from icearchive import crypto
-from icearchive.model import Attachment, Author, Channel, Message
+from icearchive.model import Attachment, Author, Channel, Message, is_blank
 from icearchive.policy import CapturePolicy
 from icearchive.store.blobs import BlobStore
 
@@ -1513,6 +1513,7 @@ class Archive:
         payload: dict[str, Any],
         attachment_ids: set[int] | None = None,
         content_known: bool = False,
+        kind: str = "default",
     ) -> bool:
         """Apply an edit; return whether it was recorded (now, or early for later).
 
@@ -1521,7 +1522,7 @@ class Archive:
         another author's message, an edit already seen, and a blank one unless ``content_known``:
         that is also what Discord sends when the bot may not see the content.
         """
-        blank = not (payload.get("content") or payload.get("embeds") or attachment_ids)
+        blank = is_blank(payload, bool(attachment_ids), kind)
         if self._is_unwanted_bot(author):
             return False
         with self._write():

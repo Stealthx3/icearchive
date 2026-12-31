@@ -133,9 +133,15 @@ the archive; Phase 3 writes the procedure.
   caller made sure that the intent was there (`content_known`). Then the member really emptied it, and the old
   words go. The backfill asks before and after reading a page with a blank message; if the intent is missing,
   the run ends and the cursor stays in front of that page. Messages Discord writes itself (joins, pins, boosts)
-  are blank by nature and don't count.
+  are blank by nature and don't count. Capture and store decide this in one place (`icearchive.model.is_blank`).
 - **What isn't kept is named.** A forwarded message, a poll, a sticker or buttons leave only that word in the sealed
-  content (`left_out`). A forward's words belong to someone Discord doesn't name.
+  content (`left_out`). A forward's words belong to someone Discord doesn't name. A poll's result quotes the poll,
+  so it leaves "poll" too. The message Discord posts when a thread is started or renamed is stored without its text:
+  that is the thread's name, which can quote anybody, and it is kept with the thread only (`channel_name`).
+- **A message in a shape nobody understands** is counted (`messages_refused`) and passed. With three on one page
+  Discord's format has rather changed: the channel stops in front of that page and is reported as failed, and the
+  next channel goes on. A malformed entry in the list of channels is named (`channels_malformed`), and never taken
+  for a deleted channel. Fields Discord added are named in the report (`unknown_fields`): their names, no values.
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
   stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the

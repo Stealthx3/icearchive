@@ -23,6 +23,10 @@ message blank when the bot lacks the message content intent, and the owner can s
 a run reads. So a page with a blank message counts only if the intent was there before *and* after
 it was read. If it is missing, the run ends, and the cursor stays in front of the page.
 
+**One message in an unexpected shape doesn't stop a channel.** It is counted and passed. With three
+on one page Discord's format has rather changed: the channel stops in front of that page, and the
+next channel goes on.
+
 **Only a certain deletion removes anything:** gone from its own history *and* missing from a fresh
 list of channels. If it can't be written down, the other channels go on, it is tried once more at
 the end, and the report names it. The next run finds it again in step 1 or 3.
@@ -51,10 +55,12 @@ from icearchive.capture.source import (
     AttachmentTooLargeError,
     ChannelGoneError,
     ChannelUnreadableError,
+    Malformed,
     RateLimitedError,
     Source,
     SourceError,
     SourceUnavailableError,
+    UnexpectedDataError,
 )
 from icearchive.crypto import CryptoError
 from icearchive.model import Attachment, Channel, Message
@@ -74,11 +80,13 @@ from icearchive.store.archive import (
 log = logging.getLogger(__name__)
 P = ParamSpec("P")
 T = TypeVar("T")
+Page = Sequence[Message | Malformed]
 
 MAX_TRIES = 8  # in a row, for one request or write; with the waits below, about two minutes
 MARK_TRIES = 10  # for a deletion: over eight minutes, longer than any write may hold it off
 FILE_TRIES = 3  # for one file, which then waits for a later run
 MAX_WAIT = 300.0  # seconds between two tries
+MAX_MALFORMED = 2  # on one page; with more, Discord's format has rather changed
 CLOCKS_APART = timedelta(hours=1)  # Discord's time and this machine's; more is an alarm
 
 
@@ -99,7 +107,10 @@ class Report:
     missing: tuple[int, ...] = ()  # listed IDs the source doesn't have
     deletions_not_written: tuple[int, ...] = ()  # still in the store; the next run tries again
     steps_skipped: list[str] = field(default_factory=list)  # tried, failed, gone on without
-    messages_refused: dict[int, int] = field(default_factory=dict)  # channel → how many
+    # Channel → how many messages the store refused, or came in a shape nobody understands.
+    messages_refused: dict[int, int] = field(default_factory=dict)
+    channels_malformed: tuple[int, ...] = ()  # listed by Discord in a shape nobody understands
+    unknown_fields: set[str] = field(default_factory=set)  # new in Discord's messages: names only
     files_missing: dict[str, int] = field(default_factory=dict)  # state → how many, in the store
     # Pages that were read again because a message in them was blank; three more requests each.
     pages_read_twice: int = 0
@@ -181,13 +192,21 @@ class Backfill:
             raise ClocksDisagreeError
         visible = {c.id: c for c in listing.channels}
         picked = select(visible.values(), self.listed)
-        report.missing = picked.missing
+        malformed = {m.id for m in listing.malformed}
+        report.channels_malformed = tuple(sorted(malformed))
+        for odd in listing.malformed:
+            log.warning("channel %s can't be understood: %s", odd.id, odd.problem)
+            if odd.id in self.listed:
+                report.channels[odd.id] = Outcome.FAILED
+        report.missing = tuple(i for i in picked.missing if i not in malformed)
 
         chosen = {c.id for c in picked.chosen}
         stored = await self._try_to_store("deleted channels", Archive.stored_channels)
         for channel in stored or ():
             if channel.id in chosen or (channel.is_thread and channel.parent_id in self._deleted):
                 continue
+            if channel.id in malformed:
+                continue  # it is there
             if channel.id not in visible:
                 await self._look_for_deleted(channel)
             elif not is_listed(visible[channel.id], frozenset(self.listed)):
@@ -275,7 +294,13 @@ class Backfill:
         except ChannelUnreadableError:
             log.warning("channel %s can't be read; nothing removed", channel.id)
             return Outcome.UNREADABLE
-        except (RateLimitedError, SourceUnavailableError, StoreError) as exc:
+        except (
+            RateLimitedError,
+            SourceUnavailableError,
+            StoreError,
+            UnexpectedDataError,
+            TooManyMalformedError,
+        ) as exc:
             log.warning("channel %s stopped for now: %s", channel.id, exc)
             return Outcome.FAILED
         return Outcome.FINISHED
@@ -288,7 +313,7 @@ class Backfill:
             if not page:
                 await self._store(Archive.advance_cursor, channel_id, None, None, True)
                 return
-            await self._page(page)
+            await self._page(channel_id, page)
             ids = [m.id for m in page]
             # The first page also says where catching up starts.
             newest = max(ids) if cursor.oldest is None else None
@@ -305,31 +330,40 @@ class Backfill:
             page = await self._read_page(self.source.history_after, channel_id, after)
             if not page:
                 return
-            await self._page(page)
+            await self._page(channel_id, page)
             after = max(m.id for m in page)
             await self._store(Archive.advance_cursor, channel_id, None, after)
 
     async def _read_page(
-        self, history: Callable[[int, T], Awaitable[Sequence[Message]]], channel_id: int, at: T
-    ) -> Sequence[Message]:
+        self, history: Callable[[int, T], Awaitable[Page]], channel_id: int, at: T
+    ) -> Page:
         """Every page that is stored comes from here. Empty: certainly the end. A blank message in
-        it: certainly blank, because the intent was there before and after this page was read."""
+        it: certainly blank, because the intent was there before and after this page was read. With
+        too many malformed messages it isn't given out, so the cursor never passes it."""
         page = await self._readable_page(history, channel_id, at)
-        if any(m.is_blank for m in page):
+        if _any_blank(page):
             self.report.pages_read_twice += 1
             await self._need_content()
             page = await self._readable_page(history, channel_id, at)
-            if any(m.is_blank for m in page):
+            if _any_blank(page):
                 await self._need_content()
+        malformed = sum(isinstance(m, Malformed) for m in page)
+        if malformed > MAX_MALFORMED:
+            self._refused(channel_id, malformed)
+            raise TooManyMalformedError(channel_id, malformed)
         return page
+
+    def _refused(self, channel_id: int, how_many: int = 1) -> None:
+        refused = self.report.messages_refused
+        refused[channel_id] = refused.get(channel_id, 0) + how_many
 
     async def _need_content(self) -> None:
         if not await self._ask(self.source.has_message_content):
             raise NoContentError
 
     async def _readable_page(
-        self, history: Callable[[int, T], Awaitable[Sequence[Message]]], channel_id: int, at: T
-    ) -> Sequence[Message]:
+        self, history: Callable[[int, T], Awaitable[Page]], channel_id: int, at: T
+    ) -> Page:
         """If the page is empty, make sure the history can be read, then ask for it again: the
         permission may have been missing for the first answer and be back by now."""
         page = await self._ask(history, channel_id, at)
@@ -339,12 +373,17 @@ class Backfill:
             raise ChannelUnreadableError(channel_id)
         return await self._ask(history, channel_id, at)
 
-    async def _page(self, page: Sequence[Message]) -> None:
+    async def _page(self, channel_id: int, page: Page) -> None:
         """Store a page from :meth:`_read_page`. All of its messages first, then its files: a
         page gets older with every file, and what is deleted meanwhile should already be there to be
         removed."""
         new = []
         for message in page:
+            if isinstance(message, Malformed):
+                log.warning("message %s can't be understood: %s", message.id, message.problem)
+                self._refused(channel_id)
+                continue
+            self.report.unknown_fields.update(message.unknown_fields)
             try:
                 stored = await self._store(Archive.save_message, message, "backfill", None, True)
             except (StoreError, CryptoError) as exc:
@@ -353,8 +392,7 @@ class Backfill:
                 # It would fail in every run (values the database refuses, or a damaged key of this
                 # member): go on without it, and say so.
                 log.warning("message %s can't be stored: %s", message.id, _said(exc))
-                refused = self.report.messages_refused
-                refused[message.channel_id] = refused.get(message.channel_id, 0) + 1
+                self._refused(channel_id)
                 continue
             await self._profile(message, stored)
             if stored:
@@ -412,7 +450,7 @@ class Backfill:
             while True:
                 page = await self._read_page(self.source.history_after, channel_id, after)
                 inside = [m for m in page if m.id <= last]
-                await self._page(inside)
+                await self._page(channel_id, inside)
                 if len(inside) < len(page) or not page:
                     return True
                 after = max(m.id for m in page)
@@ -488,7 +526,8 @@ class Backfill:
 
     async def _read_again(self, channel_id: int, message_id: int) -> Message | None:
         page = await self._ask(self.source.history_before, channel_id, message_id + 1, 1)
-        return page[0] if page and page[0].id == message_id else None
+        found = page[0] if page else None
+        return found if isinstance(found, Message) and found.id == message_id else None
 
     # ---------- deletions ----------
 
@@ -501,7 +540,12 @@ class Backfill:
             if await self._certainly_deleted(channel.id, gone):
                 await self._mark_deleted(channel.id)
                 return
-        except (ChannelUnreadableError, RateLimitedError, SourceUnavailableError):
+        except (
+            ChannelUnreadableError,
+            RateLimitedError,
+            SourceUnavailableError,
+            UnexpectedDataError,
+        ):
             log.warning("stored channel %s isn't listed any more; nothing removed", channel.id)
         if channel.listed and not is_listed(channel, frozenset(self.listed)):
             await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
@@ -514,7 +558,7 @@ class Backfill:
             return False
         try:
             now = await self._ask(self.source.channels)
-            listed = channel_id in {c.id for c in now.channels}
+            listed = channel_id in {c.id for c in now.channels} | {c.id for c in now.malformed}
         except SourceError as exc:
             log.warning("can't confirm that channel %s was deleted: %s", channel_id, exc)
             return False
@@ -637,11 +681,20 @@ class ClocksDisagreeError(SourceError):
         )
 
 
+class TooManyMalformedError(SourceError):
+    def __init__(self, channel_id: int, how_many: int) -> None:
+        super().__init__(f"{how_many} messages on a page of channel {channel_id} make no sense")
+
+
 class NoContentError(SourceError):
     """Reading on would store empty messages, and take every file for deleted."""
 
     def __init__(self) -> None:
         super().__init__("the bot lacks the message content intent; nothing is read without it")
+
+
+def _any_blank(page: Page) -> bool:
+    return any(isinstance(m, Message) and m.is_blank for m in page)
 
 
 def _file_in(message: Message | None, attachment_id: int) -> Attachment | FileProblem:

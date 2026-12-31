@@ -113,6 +113,25 @@ class AttachmentTooLargeError(SourceError):
         self.attachment_id = attachment_id
 
 
+class UnexpectedDataError(SourceError):
+    """Discord sent something that doesn't have the documented shape. ``problem`` names a field or a
+    kind of error, never a value: that could be what a member wrote."""
+
+    def __init__(self, what: str, item_id: int | None, problem: str) -> None:
+        super().__init__(f"unexpected {what} {item_id or 'without an ID'}: {problem}")
+        self.item_id = item_id
+        self.problem = problem
+
+
+@dataclass(frozen=True)
+class Malformed:
+    """A message or channel that is there, but in a shape nobody understands. It keeps its place, so
+    that it never looks deleted. ``problem`` as in :class:`UnexpectedDataError`."""
+
+    id: int
+    problem: str
+
+
 @dataclass(frozen=True)
 class MessageCreated:
     message: Message
@@ -160,6 +179,7 @@ Event = MessageCreated | MessageEdited | MessagesDeleted | ChannelDeleted | Gap
 class ChannelList:
     channels: tuple[Channel, ...]
     at: datetime  # Discord's own time of this answer (its ``Date`` header, exact to the second)
+    malformed: tuple[Malformed, ...] = ()  # there, so not deleted, but it can't be read
 
     def __post_init__(self) -> None:
         if self.at.tzinfo is None:
@@ -195,16 +215,17 @@ class Source(Protocol):
 
     async def history_before(
         self, channel_id: int, before: int | None, limit: int = MAX_PAGE
-    ) -> Sequence[Message]:
+    ) -> Sequence[Message | Malformed]:
         """Up to ``limit`` messages older than ``before`` (or the newest), **newest first**.
 
-        Fewer than ``limit`` doesn't mean the end; an empty page does.
+        Fewer than ``limit`` doesn't mean the end; an empty page does. A message in an unexpected
+        shape stays in its place as :class:`Malformed`.
         """
         ...
 
     async def history_after(
         self, channel_id: int, after: int, limit: int = MAX_PAGE
-    ) -> Sequence[Message]:
+    ) -> Sequence[Message | Malformed]:
         """Up to ``limit`` messages newer than ``after``, **oldest first**. Empty at the end."""
         ...
 

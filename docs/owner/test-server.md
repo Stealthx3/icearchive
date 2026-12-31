@@ -63,4 +63,9 @@ Then:
 - [ ] How many requests a second Discord allows for history and for single messages.
 - [ ] Whether events are ever lost without the library reporting a gap.
 - [ ] What the file server answers for an expired address, and for a deleted file.
+- [ ] A member hides a link preview: whether the update comes with an edit time. Without one the archive keeps the
+      preview.
+- [ ] What the message says that Discord posts when a thread is renamed. The archive takes it for the new name and
+      keeps no text of it.
+- [ ] What an automatic moderation note holds, and whose words they are. Until then nothing of it is kept.
 - [ ] What a reply, a forwarded message and a poll look like, with and without the message content intent.

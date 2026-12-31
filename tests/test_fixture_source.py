@@ -18,6 +18,7 @@ from icearchive.capture.source import (
     ChannelUnreadableError,
     Event,
     Gap,
+    Malformed,
     MessageCreated,
     MessageEdited,
     MessagesDeleted,
@@ -43,7 +44,7 @@ def before(server: Source, at: int | None = None, limit: int = 100) -> list[int]
     return [m.id for m in asyncio.run(_page(server, at, limit))]
 
 
-async def _page(server: Source, at: int | None, limit: int) -> Sequence[Message]:
+async def _page(server: Source, at: int | None, limit: int) -> Sequence[Message | Malformed]:
     return await server.history_before(GENERAL, at, limit)
 
 

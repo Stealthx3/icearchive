@@ -6,7 +6,8 @@ no token, no library. The adapter that talks to Discord calls them for every ans
 **Other people's words are left out.** A reply can bring the quoted message along, and a forward
 brings a copy of the forwarded one *without saying who wrote it*. Stored with this message, those
 words would be sealed with the wrong member's key, and their author could neither find nor erase
-them. A reply keeps the ID of what it answers.
+them. A reply keeps the ID of what it answers. When a thread is started or renamed, Discord posts a
+message with the thread's name, which can quote anybody: the name stays with the thread only.
 
 **Polls, stickers and components (buttons) aren't kept** in the first version.
 
@@ -18,7 +19,9 @@ forward or a poll for an empty or a withheld message.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import math
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -29,12 +32,14 @@ from icearchive.capture.source import (
     ChannelGoneError,
     ChannelUnreadableError,
     Event,
+    Malformed,
     MessageCreated,
     MessageEdited,
     MessagesDeleted,
     RateLimitedError,
     SourceError,
     SourceUnavailableError,
+    UnexpectedDataError,
 )
 from icearchive.model import (
     BUTTONS,
@@ -57,6 +62,10 @@ FORWARDED = 1  # the type of a message reference
 EPHEMERAL = 1 << 6  # only the one who used a command sees it
 _CONTENT_FLAGS = 1 << 18 | 1 << 19  # an application's flags: the intent, for large and small bots
 _WAIT = 5.0  # seconds, when a rate limit doesn't say how long
+_WAIT_LEAST, _WAIT_MOST = 0.5, 3600.0  # asking too early only brings the next limit
+_NAMES_A_THREAD = frozenset({4, 18})  # the text of these messages is a thread's name
+_AUTO_MODERATION = 24
+_POLL_RESULT = "poll_result"  # the type of an embed
 
 # Posts in forum and media channels are threads of type 11.
 _CHANNEL_KINDS = {
@@ -96,20 +105,62 @@ _MESSAGE_KINDS = {
 }
 
 
-class UnexpectedDataError(SourceError):
-    """Discord sent something that doesn't have the documented shape. The error underneath can quote
-    what a member wrote, so only its kind is kept."""
-
-    def __init__(self, what: str, item_id: int | None, problem: str) -> None:
-        super().__init__(f"unexpected {what} {item_id or 'without an ID'}: {problem}")
+# Everything Discord documents for a message, kept or not. What isn't here is new, and is reported.
+_MESSAGE_FIELDS = frozenset(
+    {
+        "activity",
+        "actor",
+        "application",
+        "application_id",
+        "attachments",
+        "author",
+        "call",
+        "channel_id",
+        "channel_type",
+        "components",
+        "content",
+        "edited_timestamp",
+        "embeds",
+        "flags",
+        "guild_id",
+        "id",
+        "interaction",
+        "interaction_metadata",
+        "member",
+        "mention_channels",
+        "mention_everyone",
+        "mention_roles",
+        "mentions",
+        "message_reference",
+        "message_snapshots",
+        "nonce",
+        "pinned",
+        "poll",
+        "position",
+        "reactions",
+        "referenced_message",
+        "resolved",
+        "role_subscription_data",
+        "shared_client_theme",
+        "sticker_items",
+        "stickers",
+        "thread",
+        "timestamp",
+        "tts",
+        "type",
+        "webhook_id",
+    }
+)
+_FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 def _checked[T](what: str, data: Data, read: Callable[[Data], T]) -> T:
     try:
         return read(data)
-    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
+        # The error can quote what a member wrote, so only its kind is kept.
         try:
-            item_id: int | None = int(data["id"])
+            item_id: int | None = _id(data["id"])
         except (KeyError, TypeError, ValueError):
             item_id = None
         # A KeyError's text is the name of the field we asked for; any other text may be a value.
@@ -117,11 +168,61 @@ def _checked[T](what: str, data: Data, read: Callable[[Data], T]) -> T:
         raise UnexpectedDataError(what, item_id, problem) from None
 
 
+def _read_each[T](items: Iterable[Data], read: Callable[[Data], T]) -> Iterable[T | Malformed]:
+    """One bad item doesn't spoil the rest. One without a usable ID does: nobody could say which."""
+    for item in items:
+        try:
+            yield read(item)
+        except UnexpectedDataError as exc:
+            if exc.item_id is None:
+                raise
+            yield Malformed(exc.item_id, exc.problem)
+
+
+# ---------- values ----------
+
+
+def _id(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, str | int):
+        raise TypeError
+    number = int(value)
+    if not 0 < number < 1 << 63:
+        raise ValueError
+    return number
+
+
+def _maybe_id(value: Any) -> int | None:
+    return None if value is None else _id(value)
+
+
+def _text(d: Data, field: str) -> str:
+    """Null isn't an empty text: taken for one, it would replace what a member wrote."""
+    value = d[field]
+    if not isinstance(value, str):
+        raise KeyError(field)
+    return value
+
+
+def _maybe_text(d: Data, field: str) -> str | None:
+    return None if d.get(field) is None else _text(d, field)
+
+
 # ---------- records ----------
 
 
 def guild(data: Data) -> Guild:
-    return _checked("server", data, lambda d: Guild(int(d["id"]), d["name"]))
+    return _checked("server", data, lambda d: Guild(_id(d["id"]), _text(d, "name")))
+
+
+def channels(
+    items: Iterable[Data], guild_id: int
+) -> tuple[tuple[Channel, ...], tuple[Malformed, ...]]:
+    """A list of channels or threads: those that hold messages, and those nobody understands."""
+    read = [c for c in _read_each(items, lambda d: channel(d, guild_id)) if c is not None]
+    return (
+        tuple(c for c in read if isinstance(c, Channel)),
+        tuple(c for c in read if isinstance(c, Malformed)),
+    )
 
 
 def channel(data: Data, guild_id: int) -> Channel | None:
@@ -134,14 +235,14 @@ def channel(data: Data, guild_id: int) -> Channel | None:
             return None
         thread = kind == "thread"
         return Channel(
-            id=int(d["id"]),
+            id=_id(d["id"]),
             guild_id=guild_id,
-            name=d["name"],
+            name=_text(d, "name"),
             kind=kind,
             # Without its channel a thread can't be judged; a channel may be in no category.
-            parent_id=int(d["parent_id"]) if thread else _id(d.get("parent_id")),
+            parent_id=_id(d["parent_id"]) if thread else _maybe_id(d.get("parent_id")),
             private=_PRIVATE.get(d["type"]),
-            owner_id=_id(d.get("owner_id")) if thread else None,
+            owner_id=_maybe_id(d.get("owner_id")) if thread else None,
         )
 
     return _checked("channel", data, read)
@@ -151,33 +252,51 @@ def message(data: Data) -> Message:
     """A message as Discord shows it now."""
 
     def read(d: Data) -> Message:
-        mid, number = int(d["id"]), d["type"]
+        mid, number = _id(d["id"]), d["type"]
+        content, mentions = _text(d, "content"), tuple(_id(u["id"]) for u in d["mentions"])
+        if number in _NAMES_A_THREAD:
+            content, mentions = "", ()
         return Message(
             id=mid,
-            channel_id=int(d["channel_id"]),
+            channel_id=_id(d["channel_id"]),
             author=_author(d["author"], webhook=d.get("webhook_id") is not None),
             created_at=snowflake_time(mid),  # as gaps count it, to the millisecond
-            content=d["content"],
+            content=content,
             kind=_MESSAGE_KINDS.get(number, f"type_{int(number)}"),
-            reply_to_id=_id((d.get("message_reference") or {}).get("message_id"))
+            reply_to_id=_maybe_id((d.get("message_reference") or {}).get("message_id"))
             if number == REPLY
             else None,
             pinned=bool(d.get("pinned", False)),
             edited_at=_time(d["edited_timestamp"]),
-            embeds=tuple(dict(e) for e in d["embeds"]),
-            mentions=tuple(int(u["id"]) for u in d["mentions"]),
+            embeds=_embeds(d),
+            mentions=mentions,
             attachments=tuple(_attachment(a) for a in d["attachments"]),
             left_out=_left_out(d),
+            unknown_fields=_unknown_fields(d),
         )
 
     return _checked("message", data, read)
+
+
+def _embeds(d: Data) -> tuple[dict[str, Any], ...]:
+    """Without a poll's result, which quotes the poll. An automatic moderation note may quote what
+    it blocked: none of it until the test server shows what is in there."""
+    if d["type"] == _AUTO_MODERATION:
+        return ()
+    return tuple(dict(e) for e in d["embeds"] if e.get("type") != _POLL_RESULT)
+
+
+def _unknown_fields(d: Data) -> tuple[str, ...]:
+    """Names only. They are Discord's; a name that doesn't look like one isn't repeated."""
+    new = d.keys() - _MESSAGE_FIELDS
+    return tuple(sorted({n if _FIELD_NAME.fullmatch(n) else "(not a field name)" for n in new}))
 
 
 def _left_out(d: Data) -> tuple[str, ...]:
     forwarded = (d.get("message_reference") or {}).get("type") == FORWARDED
     there = (
         (FORWARD, forwarded or d.get("message_snapshots")),
-        (POLL, d.get("poll")),
+        (POLL, d.get("poll") or any(e.get("type") == _POLL_RESULT for e in d["embeds"])),
         (STICKER, d.get("sticker_items") or d.get("stickers")),
         (BUTTONS, d.get("components")),
     )
@@ -186,30 +305,26 @@ def _left_out(d: Data) -> tuple[str, ...]:
 
 def _author(d: Data, webhook: bool) -> Author:
     return Author(
-        id=int(d["id"]),
+        id=_id(d["id"]),
         is_bot=bool(d.get("bot", False)) or bool(d.get("system", False)),
-        username=d["username"],
-        display_name=d.get("global_name") or d["username"],
-        avatar=d.get("avatar"),
+        username=_text(d, "username"),
+        display_name=_maybe_text(d, "global_name") or _text(d, "username"),
+        avatar=_maybe_text(d, "avatar"),
         webhook=webhook,
     )
 
 
 def _attachment(d: Data) -> Attachment:
     return Attachment(
-        id=int(d["id"]),
-        filename=d["filename"],
-        url=d["url"],
-        description=d.get("description"),
-        content_type=d.get("content_type"),
+        id=_id(d["id"]),
+        filename=_text(d, "filename"),
+        url=_text(d, "url"),
+        description=_maybe_text(d, "description"),
+        content_type=_maybe_text(d, "content_type"),
         size=int(d["size"]),
         width=d.get("width"),
         height=d.get("height"),
     )
-
-
-def _id(value: str | int | None) -> int | None:
-    return None if value is None else int(value)
 
 
 def _time(value: str | None) -> datetime | None:
@@ -225,11 +340,24 @@ def _time(value: str | None) -> datetime | None:
 
 
 def event(name: str, data: Data, guild_id: int) -> Event | None:
-    """A gateway event the archive acts on; None for every other one, and for other servers and
-    direct messages. A lost connection isn't here: the adapter itself notices that."""
-    if name not in _EVENTS or str(data.get("guild_id")) != str(guild_id):
+    """A gateway event the archive acts on; None for every other one, and for other servers. A lost
+    connection isn't here: the adapter itself notices that.
+
+    Naming the server is optional for Discord. A deletion that doesn't is taken as ours: its IDs
+    exist only once, so one from elsewhere removes nothing. A message that doesn't is an error."""
+    if name not in _EVENTS:
         return None
-    return _checked(name.lower().replace("_", " "), data, _EVENTS[name])
+
+    def read(d: Data) -> Event | None:
+        where = _maybe_id(d.get("guild_id"))
+        if where is not None and where != guild_id:
+            return None
+        found = _EVENTS[name](d)
+        if where is None and isinstance(found, MessageCreated | MessageEdited):
+            raise KeyError("guild_id")
+        return found
+
+    return _checked(name.lower().replace("_", " "), data, read)
 
 
 def _created(d: Data) -> Event | None:
@@ -250,12 +378,12 @@ def _for_one_member(d: Data) -> bool:
 _EVENTS: dict[str, Callable[[Data], Event | None]] = {
     "MESSAGE_CREATE": _created,
     "MESSAGE_UPDATE": _edited,
-    "MESSAGE_DELETE": lambda d: MessagesDeleted(int(d["channel_id"]), (int(d["id"]),)),
+    "MESSAGE_DELETE": lambda d: MessagesDeleted(_id(d["channel_id"]), (_id(d["id"]),)),
     "MESSAGE_DELETE_BULK": lambda d: MessagesDeleted(
-        int(d["channel_id"]), tuple(int(i) for i in d["ids"])
+        _id(d["channel_id"]), tuple(_id(i) for i in d["ids"])
     ),
-    "CHANNEL_DELETE": lambda d: ChannelDeleted(int(d["id"])),
-    "THREAD_DELETE": lambda d: ChannelDeleted(int(d["id"])),
+    "CHANNEL_DELETE": lambda d: ChannelDeleted(_id(d["id"])),
+    "THREAD_DELETE": lambda d: ChannelDeleted(_id(d["id"])),
 }
 
 
@@ -286,7 +414,8 @@ def answered_at(headers: Mapping[str, str]) -> datetime:
 def refusal(status: int, retry_after: float | None = None) -> SourceError | None:
     """What a refused request means whatever it was about; None if that depends on it."""
     if status == 429:
-        return RateLimitedError(_WAIT if retry_after is None else max(0.0, float(retry_after)))
+        wait = _WAIT if retry_after is None or math.isnan(retry_after) else float(retry_after)
+        return RateLimitedError(min(max(wait, _WAIT_LEAST), _WAIT_MOST))
     if status >= 500 or status in (401, 408):  # 401: the token; no channel is to blame
         return SourceUnavailableError(status)
     return None
@@ -311,6 +440,6 @@ def file_refusal(attachment_id: int, status: int, retry_after: float | None = No
     return refusal(status, retry_after) or AttachmentLinkExpiredError(attachment_id)
 
 
-def messages(page: Sequence[Data]) -> tuple[Message, ...]:
+def messages(page: Sequence[Data]) -> tuple[Message | Malformed, ...]:
     """A history page, in Discord's order. Nothing is left out: an empty page means the end."""
-    return tuple(message(m) for m in page)
+    return tuple(_read_each(page, message))

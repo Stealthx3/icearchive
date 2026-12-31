@@ -18,6 +18,7 @@ from icearchive.capture.source import (
     MessagesDeleted,
     RateLimitedError,
     SourceUnavailableError,
+    UnexpectedDataError,
 )
 from icearchive.store.archive import snowflake_at
 from tests.synthetic import ALEX, GENERAL, GUILD, SAM, T0
@@ -268,12 +269,12 @@ def test_what_is_no_channel_to_archive(kind: int) -> None:
 
 
 def test_a_channel_without_a_name_is_refused() -> None:
-    with pytest.raises(discord.UnexpectedDataError):
+    with pytest.raises(UnexpectedDataError):
         discord.channel(raw_channel(0, name=None), GUILD)
 
 
 def test_a_thread_without_its_channel_is_refused() -> None:
-    with pytest.raises(discord.UnexpectedDataError):
+    with pytest.raises(UnexpectedDataError):
         discord.channel(raw_channel(11), GUILD)
 
 
@@ -318,9 +319,10 @@ def test_an_event_that_does_not_name_its_server(more: JSON) -> None:
     assert discord.event("MESSAGE_DELETE_BULK", many, GUILD) == MessagesDeleted(5, (7, 8))
     assert discord.event("CHANNEL_DELETE", {"id": "5", **more}, GUILD) == ChannelDeleted(5)
     assert discord.event("THREAD_DELETE", {"id": "6", **more}, GUILD) == ChannelDeleted(6)
+    when = "2025-03-01T13:00:00+00:00"
     for name in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
-        with pytest.raises(discord.UnexpectedDataError, match="guild_id"):
-            discord.event(name, msg(**more), GUILD)
+        with pytest.raises(UnexpectedDataError, match="guild_id"):
+            discord.event(name, msg(edited_timestamp=when, **more), GUILD)
         # What only one member sees never names a server.
         assert discord.event(name, msg(flags=1 << 6, **more), GUILD) is None
 
@@ -350,7 +352,7 @@ def test_an_event_that_does_not_name_its_server(more: JSON) -> None:
     ],
 )
 def test_errors_quote_nobody(broken: JSON) -> None:
-    with pytest.raises(discord.UnexpectedDataError) as caught:
+    with pytest.raises(UnexpectedDataError) as caught:
         discord.event("MESSAGE_CREATE", of_guild(broken), GUILD)
     assert OTHER not in str(caught.value)
     assert caught.value.__cause__ is None
@@ -369,7 +371,7 @@ def test_the_message_content_intent(flags: int, may: bool) -> None:
 
 
 def test_the_intent_when_discord_does_not_say() -> None:
-    with pytest.raises(discord.UnexpectedDataError):
+    with pytest.raises(UnexpectedDataError):
         discord.may_see_content({"id": "1"})
 
 

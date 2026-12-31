@@ -8,6 +8,24 @@ A member's own request works **at once**: leaving the archive and erasing their 
 wait at most for a write of that member already in progress. A book already published keeps what it has until
 its next edition. (The commands for members come with Phase 3.)
 
+Until then you do it for them. **Act only on a request made from the member's own Discord account**; the commands can't
+check that. Copy the ID there: right-click the member → **Copy User ID** (needs Developer Mode).
+
+| Command | What it does |
+| --- | --- |
+| `icearchive member stop` | nothing new of the member is archived; what is stored stays |
+| `icearchive member start` | archives them again from now on; what they wrote meanwhile is never read |
+| `icearchive member erase` | removes everything of theirs and never archives them again. **Can't be undone** |
+
+- With Docker: `docker compose run --rm bot member erase`, for example. Always the `bot` service, because only it has
+  the file volume; elsewhere `erase` refuses.
+- They run beside the bot and ask for the ID. Don't put it in the command line: it would stay in your shell's history,
+  also after an erasure.
+- They show how much is stored before anything happens, never names or words. `erase` asks for the ID twice.
+- If nothing is stored from an ID, they ask whether it is the right one. A member may ask before they ever wrote.
+- **Back up the `rights` schema right after each of them.** A restore with an older one wouldn't know of it.
+- Backups made before an erasure still hold the data until they age out.
+
 A member who left the archive keeps what was stored before, unless they ask for it to be erased. If they **edit**
 one of those messages on Discord while they are out, the archive doesn't keep the new words and stops showing the
 old ones. After they come back, editing the message once more brings it back.

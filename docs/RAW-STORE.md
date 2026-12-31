@@ -113,7 +113,8 @@ the archive; Phase 3 writes the procedure.
 - **Mentions** in thread names and attachment descriptions become pseudonyms, as in messages.
 - **Retention on a channel covers its threads:** their messages, and the names of threads started before
   the cutoff. A message already past it is never stored. If an admin lengthens the retention or turns it
-  off, a thread's name can come back when the thread is saved again; removed messages stay removed.
+  off, a thread's name can come back when the thread is saved again; removed messages stay removed, and
+  a finished backfill doesn't go back for messages it left out.
 - **The redactions of one erasure show only the day** (UTC) in `redacted_at`, not one exact time that
   would mark them as one person's. So `redacted_at` can lie before a message's own time that day.
 - **An erasure reaches every writer's memory:** each forgets its cached keys at its next write or

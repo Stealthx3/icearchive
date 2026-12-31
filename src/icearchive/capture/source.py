@@ -8,8 +8,8 @@ What a source promises, and what it doesn't:
 * **History pages are snapshots.** By the time a page is stored, its messages may have been edited
   or deleted; the events saying so may already have been delivered.
 * **Only an empty page is the end of a channel**, and only if the history could be read. A short
-  page isn't the end. Discord also answers with an empty page when the bot may not read the history. A
-  source raises :class:`ChannelUnreadableError` when it knows, and the engine asks
+  page isn't the end. Discord also answers with an empty page when the bot may not read the
+  history. A source raises :class:`ChannelUnreadableError` when it knows, and the engine asks
   ``can_read_history`` before it believes any empty page.
 * **Events may repeat, arrive out of order, or be lost.** After a loss the source delivers
   :class:`Gap`; whatever happened to earlier messages in the meantime has to be found by reading

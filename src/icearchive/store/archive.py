@@ -176,6 +176,7 @@ class ChannelSaved(Enum):
     STORED = "stored"
     DELETED = "deleted"  # the channel, or the thread's channel, was deleted: drop it for good
     PARENT_NOT_STORED = "parent not stored"  # save the thread's channel first, then try again
+    TIME_NOT_LATER = "time not later"  # not put back: what was missed can't be told by these times
 
 
 class FileProblem(Enum):
@@ -555,7 +556,8 @@ class Archive:
         """
         with self._write():
             if not channel.is_thread:
-                self._note_listing(channel.id, listing)
+                if not self._note_listing(channel.id, listing):
+                    return ChannelSaved.TIME_NOT_LATER
                 return self._store_channel(channel, channel.name, archived, listing=listing)
             author = self._thread_owner(channel.owner_id)  # locks the member before any row
             parent = self._execute(
@@ -567,7 +569,8 @@ class Archive:
                 return ChannelSaved.PARENT_NOT_STORED
             if parent[0]:
                 return ChannelSaved.DELETED
-            self._note_listing(channel.id, listing)
+            if not self._note_listing(channel.id, listing):
+                return ChannelSaved.TIME_NOT_LATER
             stored = self._execute(
                 "SELECT archived, retention_days, listed_itself FROM channels"
                 " WHERE channel_id = %s FOR NO KEY UPDATE",
@@ -645,18 +648,30 @@ class Archive:
         ).fetchone()
         return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
 
-    def _note_listing(self, channel_id: int, listing: Listing | None) -> None:
+    def _note_listing(self, channel_id: int, listing: Listing | None) -> bool:
         """Inside a write, before the row changes: if this puts the channel back on the list, note
-        what was missed. The end is rounded up, because the time given is only exact to a second."""
-        if listing is not None:
-            self._execute(
-                "INSERT INTO rights.capture_gaps (channel_id, started_at, ended_at)"
-                " SELECT channel_id, listed_at, %s FROM channels WHERE channel_id = %s"
-                " AND NOT archived AND listed_at < %s AND deleted_at IS NULL"
-                " ON CONFLICT (channel_id, started_at) DO UPDATE"
-                " SET ended_at = greatest(rights.capture_gaps.ended_at, EXCLUDED.ended_at)",
-                (listing.at + timedelta(seconds=1), channel_id, listing.at + timedelta(seconds=1)),
-            )
+        what was missed. The end is rounded up, because the time given is only exact to a second.
+
+        Returns False, with nothing written, if the time isn't later than the one the channel was
+        last seen listed at: one of the two is wrong, and the gap would be too."""
+        if listing is None:
+            return True
+        row = self._execute(
+            "SELECT listed_at FROM channels WHERE channel_id = %s AND NOT archived"
+            " AND listed_at IS NOT NULL AND deleted_at IS NULL FOR NO KEY UPDATE",
+            (channel_id,),
+        ).fetchone()
+        if row is None:
+            return True
+        if listing.at <= row[0]:
+            return False
+        self._execute(
+            "INSERT INTO rights.capture_gaps (channel_id, started_at, ended_at)"
+            " VALUES (%s, %s, %s) ON CONFLICT (channel_id, started_at) DO UPDATE"
+            " SET ended_at = greatest(rights.capture_gaps.ended_at, EXCLUDED.ended_at)",
+            (channel_id, row[0], listing.at + timedelta(seconds=1)),
+        )
+        return True
 
     def _in_gap(self, channel_id: int, parent_id: int | None, when: datetime) -> bool:
         ids = [c for c in (channel_id, parent_id) if c is not None]

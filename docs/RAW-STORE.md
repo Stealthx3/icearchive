@@ -106,6 +106,10 @@ the archive; Phase 3 writes the procedure.
   confirmed the channel as listed to when a run first saw it listed again. Both times are Discord's, never
   this machine's. It holds for the channel's threads too, except those listed by their own ID. What was
   posted before the gap and not read yet is read as usual. Every report names every gap.
+  A channel isn't put back if Discord's time isn't later than when it was last seen listed, and a run ends if
+  Discord's time and this machine's clock are more than an hour apart: a wrong time, once stored, would let in
+  what was posted meanwhile. (An archive from before migration 0004 has no such time: a channel that was off the
+  list then has no gap when it is put back.)
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
   stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the

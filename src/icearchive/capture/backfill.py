@@ -32,7 +32,7 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Concatenate, ParamSpec, TypeVar
 
@@ -72,6 +72,7 @@ MAX_TRIES = 8  # in a row, for one request or write; with the waits below, about
 MARK_TRIES = 10  # for a deletion: over eight minutes, longer than any write may hold it off
 FILE_TRIES = 3  # for one file, which then waits for a later run
 MAX_WAIT = 300.0  # seconds between two tries
+CLOCKS_APART = timedelta(hours=1)  # Discord's time and this machine's; more is an alarm
 
 
 class Outcome(Enum):
@@ -109,6 +110,7 @@ class Backfill:
         open_archive: Callable[[], Archive],
         listed: Sequence[int],
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        host_time: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.source = source
         self.listed = tuple(listed)
@@ -116,6 +118,7 @@ class Backfill:
         self._open_archive = open_archive
         self._archive: Archive | None = None
         self._sleep = sleep
+        self._host_time = host_time  # only raises an alarm; it never decides what is read
         self._profiled: set[int] = set()  # members whose profile was looked at in this run
         self._not_written: list[int] = []  # deleted channels the store couldn't remove yet
         self._deleted: set[int] = set()  # channels found deleted in this run
@@ -158,6 +161,10 @@ class Backfill:
         guild = await self._ask(self.source.guild)
         await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
         listing = await self._ask(self.source.channels)
+        # Before anything is saved: a wrong time, once stored, would let in what was posted while a
+        # channel was off the list.
+        if abs(listing.at - self._host_time()) > CLOCKS_APART:
+            raise ClocksDisagreeError
         visible = {c.id: c for c in listing.channels}
         picked = select(visible.values(), self.listed)
         report.missing = picked.missing
@@ -176,8 +183,15 @@ class Backfill:
                 )
         for parent in picked.parents:
             await self._try_to_store(f"channel {parent.id}", Archive.save_channel, parent, False)
-        for chosen_channel in picked.chosen:
-            report.channels[chosen_channel.id] = await self._channel(chosen_channel, listing.at)
+        # All of them first: reading can take hours, and a stop meanwhile must not make the gap of a
+        # channel longer that was put back in this run too.
+        for channel_now in picked.chosen:
+            problem = await self._save(channel_now, listing.at)
+            if problem is not None:
+                report.channels[channel_now.id] = problem
+        for channel_now in picked.chosen:
+            if channel_now.id not in report.channels:
+                report.channels[channel_now.id] = await self._channel(channel_now)
         # A thread's name waits until something of its starter's is stored; it may be now.
         for thread in picked.chosen:
             if thread.is_thread and report.channels[thread.id] is Outcome.FINISHED:
@@ -207,23 +221,33 @@ class Backfill:
 
     # ---------- one channel ----------
 
-    async def _channel(self, channel: Channel, seen_at: datetime) -> Outcome:
-        if channel.is_thread and channel.parent_id in self._deleted:
-            return Outcome.DELETED
+    async def _save(self, channel: Channel, seen_at: datetime) -> Outcome | None:
+        """Record that the channel is listed. Returns why it can't be read, or None if it can."""
         if channel.is_thread and channel.parent_id in self._not_saved:
             return Outcome.FAILED  # whether it was off the list meanwhile couldn't be noted
+        listing = Listing(seen_at, itself=channel.id in self.listed)
         try:
-            listing = Listing(seen_at, itself=channel.id in self.listed)
             saved = await self._store(Archive.save_channel, channel, True, listing)
         except StoreError as exc:
             log.warning("channel %s can't be saved: %s", channel.id, exc)
             self._not_saved.add(channel.id)
             return Outcome.FAILED
+        if saved is ChannelSaved.STORED:
+            return None
+        if saved is ChannelSaved.DELETED:
+            return Outcome.DELETED
+        self._not_saved.add(channel.id)
+        if saved is ChannelSaved.TIME_NOT_LATER:
+            self.report.steps_skipped.append(
+                f"putting channel {channel.id} back: Discord's time isn't later than when it was"
+                " last seen listed"
+            )
+        return Outcome.FAILED  # or storing the thread's channel failed, just before
+
+    async def _channel(self, channel: Channel) -> Outcome:
+        if channel.is_thread and channel.parent_id in self._deleted:
+            return Outcome.DELETED
         try:
-            if saved is ChannelSaved.DELETED:
-                return Outcome.DELETED
-            if saved is ChannelSaved.PARENT_NOT_STORED:  # storing it failed, just before
-                return Outcome.FAILED
             await self._catch_up(channel.id)
             await self._go_back(channel.id)
             await self._catch_up(channel.id)  # posted meanwhile
@@ -533,6 +557,14 @@ class Backfill:
                     raise
                 log.warning("store: %s; trying again", exc)
                 await self._sleep(_wait(failures))
+
+
+class ClocksDisagreeError(SourceError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Discord's time and this machine's clock are more than an hour apart; nothing was read."
+            " Check this machine's clock."
+        )
 
 
 def _said(exc: Exception) -> str:

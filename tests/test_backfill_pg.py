@@ -78,7 +78,9 @@ class Runner:
         at: int = 1000,
     ) -> Report:
         server.now = T0 + timedelta(minutes=at)
-        run = Backfill(server, open_archive or self.open, listed, clock or Clock()).run()
+        run = Backfill(
+            server, open_archive or self.open, listed, clock or Clock(), lambda: server.now
+        ).run()
         return asyncio.run(asyncio.wait_for(run, 30))
 
 
@@ -909,6 +911,22 @@ def test_a_stop_while_reading_makes_no_gap_longer(archive: Archive, start: Runne
         assert archive.stored_ids(channel) == [1 + n, 35 + n]
 
 
+@pytest.mark.parametrize("hours", [-2, 2])
+def test_clocks_that_disagree_end_the_run(archive: Archive, start: Runner, hours: int) -> None:
+    server = make_server()
+
+    def here() -> datetime:
+        return server.now + timedelta(hours=hours)
+
+    report = asyncio.run(Backfill(server, start.open, [GENERAL], Clock(), here).run())
+    assert report.ended_early is not None
+    assert "more than an hour apart" in report.ended_early
+    assert server.log == ["guild", "channels"]
+    assert archive.stored_ids(GENERAL) == []
+    assert archive.gaps() == []
+    assert not any(c.listed and c.id != GENERAL for c in archive.stored_channels())
+
+
 def test_a_time_that_is_not_later_puts_nothing_back(archive: Archive, start: Runner) -> None:
     """One answer said it was a day later than it was."""
     server = make_server(GENERAL_CH, THREAD)
@@ -926,7 +944,8 @@ def test_a_time_that_is_not_later_puts_nothing_back(archive: Archive, start: Run
     server.post(message(day + 15, minutes=day + 15))
     report = start(server, at=20 + day)
     assert report.channels == {GENERAL: Outcome.FINISHED, THREAD.id: Outcome.FINISHED}
-    assert [(g.start, g.end) for g in report.passed_over][0] == (
+    gap = report.passed_over[0]
+    assert (gap.start, gap.end) == (
         T0 + timedelta(minutes=10 + day),
         T0 + timedelta(minutes=20 + day, seconds=1),
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
@@ -108,6 +108,14 @@ def test_database_refuses_a_thread_name_in_clear(archive: Archive, pg_conn: Conn
             "INSERT INTO channels (channel_id, guild_id, kind, name) VALUES (5, %s, 'thread', 'x')",
             (GUILD,),
         )
+    know(archive, ROBIN)
+    archive.save_channel(THREAD)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg_conn.execute(
+            "UPDATE channels SET sealed_name = 'a title in clear, long enough to pass'"
+            " WHERE channel_id = %s",
+            (THREAD.id,),
+        )
 
 
 def test_no_name_until_the_starter_is_known_as_a_person(archive: Archive) -> None:
@@ -210,6 +218,83 @@ def test_connection_lost_before_the_commit_arrived(
     assert archive.sweep_orphans() == 1
     assert archive.read_attachment(5001) is not None
     assert archive.save_message(msg, "backfill", data)
+
+
+def _erased(a: Archive) -> bool:
+    a.sweep()
+    return a.is_excluded(ALEX.id) and a.stored_ids(GENERAL) == [] and not blob_files(a.blobs.root)
+
+
+REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], object]]] = {
+    "opt_out": (lambda a: a.opt_out(SAM.id), lambda a: a.is_excluded(SAM.id)),
+    "opt_in": (lambda a: a.opt_in(ROBIN.id), lambda a: not a.is_excluded(ROBIN.id)),
+    "erase": (lambda a: a.erase(ALEX.id), _erased),
+    "ensure_guild": (
+        lambda a: a.ensure_guild(GUILD, "Renamed"),
+        lambda a: count(a.conn, "SELECT count(*) FROM guilds WHERE name = 'Renamed'") == 1,
+    ),
+    "save_channel": (
+        lambda a: a.save_channel(replace(THREAD, owner_id=ALEX.id)),
+        lambda a: a.channel_name(THREAD.id) == THREAD.name,
+    ),
+    "redact_channel": (
+        lambda a: a.redact_channel(GENERAL),
+        lambda a: a.stored_ids(GENERAL) == [] and a.finish_deleted_channels() == 0,
+    ),
+    "apply_retention": (
+        lambda a: a.apply_retention(T0 + timedelta(days=100)),
+        lambda a: a.stored_ids(GENERAL) == [],
+    ),
+    "advance_cursor": (
+        lambda a: a.advance_cursor(GENERAL, 5, 9, True),
+        lambda a: a.cursor(GENERAL) == Cursor(5, 9, True),
+    ),
+    "attach_file": (
+        lambda a: a.attach_file(1, 5001, b"D" * 1024),
+        lambda a: a.read_attachment(5001) == b"D" * 1024 and len(blob_files(a.blobs.root)) == 1,
+    ),
+    "save_edit": (
+        lambda a: a.save_edit(1, ALEX, T0 + timedelta(hours=1), PAYLOAD),
+        lambda a: (a.read_message(1) or {})["content"] == "edited" and a.revisions(1) == 1,
+    ),
+    "delete_message": (
+        lambda a: a.delete_message(1, GENERAL),
+        lambda a: (
+            count(a.conn, "SELECT count(*) FROM redactions") == 1
+            and count(a.conn, "SELECT count(*) FROM early_deletions") == 0
+        ),
+    ),
+    "save_profile": (
+        lambda a: a.save_profile(SAM, T0),
+        lambda a: count(a.conn, "SELECT count(*) FROM author_profiles") == 1,
+    ),
+    "expire_early": (
+        lambda a: a.expire_early(timedelta(0)),
+        lambda a: count(a.conn, "SELECT count(*) FROM early_deletions") == 0,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", REPEATED)
+def test_every_write_can_be_repeated_after_an_unknown_commit(
+    archive: Archive, proxy: BreakingProxy, pg_conn: Conn, name: str
+) -> None:
+    """The server committed, the caller doesn't know, and calls the method again."""
+    call, holds = REPEATED[name]
+    msg, data = with_file(1, 5001)
+    archive.save_message(msg, "live", None if name == "attach_file" else data)
+    archive.opt_out(ROBIN.id)
+    if name == "expire_early":
+        archive.delete_message(99, GENERAL)
+    if name == "apply_retention":
+        pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
+    broken = Archive(proxy.connect(), KEYRING, archive.blobs)
+    proxy.cut = "after"
+    with pytest.raises(CommitUnknownError):
+        call(broken)
+    assert proxy.server_confirmed.is_set()
+    call(archive)
+    assert holds(archive)
 
 
 def _live(mid: int, aid: int) -> tuple[Message, str, dict[int, bytes]]:
@@ -321,6 +406,9 @@ def test_a_write_that_takes_too_long_is_ended(
         second.save_message(*_live(1, 5001))
     assert archive.read_message(1) is None
     assert blob_files(tmp_path / "blobs") == []
+    with pytest.raises(StoreError) as caught:  # the server closed the connection with it
+        second.is_excluded(ALEX.id)
+    assert not caught.value.retryable
 
 
 def test_orphan_sweep_refuses_beside_an_empty_database(
@@ -441,7 +529,7 @@ def test_thread_first_seen_after_its_channel_was_deleted(archive: Archive) -> No
     """It was listed, its channel was deleted, and only then is it stored."""
     archive.redact_channel(GENERAL)
     archive.save_channel(THREAD)
-    with suppress(StoreError):  # refused either way: no such channel, or a deleted one
+    with suppress(StoreError):  # no such channel
         archive.save_message(message(1, channel=THREAD.id), "backfill")
     assert archive.read_message(1) is None
     archive.save_channel(THREAD)
@@ -470,7 +558,7 @@ def test_threads_of_a_deleted_channel_take_no_message_after_a_crash(
     def stop_at_the_thread(channel_id: int) -> bool:
         if channel_id == THREAD.id:
             raise KeyboardInterrupt
-        return bool(mark(channel_id))
+        return mark(channel_id)
 
     monkeypatch.setattr(archive, "_mark_channel_deleted", stop_at_the_thread)
     with pytest.raises(KeyboardInterrupt):
@@ -521,13 +609,49 @@ def test_an_erasures_redactions_show_only_the_day(archive: Archive, pg_conn: Con
     archive.save_message(message(2, author=SAM), "live")
     archive.erase(ALEX.id)
     archive.delete_message(2, GENERAL)
-    rows = dict(
+    rows: dict[int, bool] = dict(
         pg_conn.execute(
             "SELECT message_id, redacted_at = date_trunc('day', redacted_at, 'UTC')"
             " AND redacted_at <= now() AND redacted_at > now() - interval '1 day' FROM redactions"
         ).fetchall()
     )
     assert rows == {1: True, 2: False}
+
+
+def test_unknown_channels_are_reported(archive: Archive) -> None:
+    assert archive.redact_channel(MEDIA) is None
+    assert archive.redact_channel(GENERAL) == 0
+    assert not archive.save_channel(replace(THREAD, parent_id=MEDIA))  # save the channel first
+    assert not archive.save_channel(Channel(GENERAL, GUILD, "general"))
+
+
+@pytest.mark.parametrize("first", ["erasure", "batch"])
+@pytest.mark.parametrize("batch", ["retention", "channel"])
+def test_a_batch_and_an_erasure_at_the_same_time(
+    archive: Archive, second: Archive, pg_conn: Conn, batch: str, first: str
+) -> None:
+    """Whichever comes first, the other waits, and both finish with every message gone once."""
+    now = T0 + timedelta(days=100)
+    for mid, author in ((1, ALEX), (2, SAM), (3, ALEX), (4, SAM)):
+        archive.save_message(message(mid, author=author), "live")
+    pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
+
+    def remove(a: Archive) -> object:
+        return a.apply_retention(now) if batch == "retention" else a.redact_channel(GENERAL)
+
+    def erase(a: Archive) -> object:
+        return a.erase(ALEX.id)
+
+    one, other = (erase, remove) if first == "erasure" else (remove, erase)
+    with second._write():  # done, but not committed
+        one(second)
+        t, out = in_thread(lambda: other(archive))
+        assert blocked(t)
+    t.join(8)
+    assert len(out) == 1, "it must finish, without an error"
+    assert archive.stored_ids(GENERAL) == []
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == 4
+    assert archive.is_excluded(ALEX.id)
 
 
 # ---------- progress and files ----------

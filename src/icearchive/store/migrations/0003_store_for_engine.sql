@@ -27,9 +27,14 @@ ALTER TABLE channels
              ELSE name IS NOT NULL AND sealed_name IS NULL AND owner_id IS NULL END),
     ADD CONSTRAINT channels_sealed_name_has_key_and_owner CHECK (
         (sealed_name IS NULL AND name_key_id IS NULL)
-        OR (sealed_name IS NOT NULL AND name_key_id IS NOT NULL AND owner_id IS NOT NULL));
+        OR (sealed_name IS NOT NULL AND name_key_id IS NOT NULL AND owner_id IS NOT NULL)),
+    -- version 1, nonce, tag: text in clear can't pass for a sealed value by accident
+    ADD CONSTRAINT channels_sealed_name_looks_sealed CHECK (
+        sealed_name IS NULL
+        OR (octet_length(sealed_name) >= 29 AND get_byte(sealed_name, 0) = 1));
 
 CREATE INDEX channels_owner_idx ON channels (owner_id) WHERE owner_id IS NOT NULL;
+CREATE INDEX channels_parent_idx ON channels (parent_id) WHERE parent_id IS NOT NULL;
 
 -- ---------- capture progress ----------
 
@@ -81,8 +86,10 @@ BEGIN
     RETURN QUERY
         SELECT a.blob_path FROM attachments a JOIN messages m USING (message_id)
         WHERE m.author_id = p_author_id AND a.blob_path IS NOT NULL;
-    INSERT INTO redactions (message_id, channel_id, created_at, reason)
-        SELECT message_id, channel_id, created_at, 'member_erasure'
+    -- Only the day (UTC): one exact time would mark all these records as one person's.
+    INSERT INTO redactions (message_id, channel_id, created_at, reason, redacted_at)
+        SELECT message_id, channel_id, created_at, 'member_erasure',
+               date_trunc('day', now(), 'UTC')
         FROM messages WHERE author_id = p_author_id ORDER BY message_id
         ON CONFLICT (message_id) DO NOTHING;
     DELETE FROM messages WHERE author_id = p_author_id;
@@ -106,8 +113,11 @@ CREATE OR REPLACE FUNCTION refuse_removed_message() RETURNS trigger LANGUAGE plp
 BEGIN
     IF EXISTS (SELECT 1 FROM redactions WHERE message_id = NEW.message_id)
        OR EXISTS (SELECT 1 FROM early_deletions WHERE message_id = NEW.message_id)
-       OR EXISTS (SELECT 1 FROM channels
-                  WHERE channel_id = NEW.channel_id AND deleted_at IS NOT NULL) THEN
+       OR EXISTS (SELECT 1 FROM channels c
+                  WHERE c.channel_id = NEW.channel_id AND (c.deleted_at IS NOT NULL
+                     OR (c.kind = 'thread' AND EXISTS (
+                         SELECT 1 FROM channels p
+                         WHERE p.channel_id = c.parent_id AND p.deleted_at IS NOT NULL)))) THEN
         RAISE EXCEPTION 'message % was removed and is not stored again', NEW.message_id
             USING ERRCODE = 'check_violation';
     END IF;

@@ -86,8 +86,9 @@ the archive; Phase 3 writes the procedure.
   Discord reported, keep their metadata only.
 - **A commit's outcome can be unknown.** If the connection fails before the commit is sent, nothing was
   written and the files go at once. If it fails while committing, the write may have happened, so the
-  files stay and `CommitUnknownError` is raised; the orphan sweep settles it. Every method can be
-  called again safely.
+  files stay and `CommitUnknownError` is raised; the orphan sweep settles it. Then call the method
+  again on a new connection; a test repeats every writing method after such a commit. (Repeating
+  `apply_retention` can log a run twice.)
 - **A newer version replaces the text.** A backfilled message with a later `edited_at` than the stored
   one replaces it; the same or an older version changes nothing.
 - **Time limits.** Waiting for a lock ends after 10 seconds and a whole write after 5 minutes, well
@@ -98,9 +99,20 @@ the archive; Phase 3 writes the procedure.
 - **Lock order:** member, message, then rows, several messages in ascending ID order. Retention and
   channel deletion work in batches of 500, because each message costs a lock; an erasure works on
   whole sets under the member's lock.
-- **A deleted channel** (`redact_channel`) is marked first, which waits for writes in flight and refuses
-  later ones; then its messages and its threads' are redacted. Only for a certain deletion, never for
-  a channel that can't be read.
+- **A deleted channel** (`redact_channel`) is marked first, which waits for writes in flight to it and
+  its threads and refuses later ones, new threads included; then its messages and its threads' are
+  redacted. If that is interrupted, `finish_deleted_channels` does the rest at start-up. Only for a
+  certain deletion, never for a channel that can't be read. A channel that isn't stored is reported,
+  so the caller doesn't store it afterwards.
+- **A thread needs its channel stored first**, and its name is left out until its starter is known as a
+  person: a bot's thread can be named after a member ("help-…"), and nothing would remove that name
+  with the member's data. It's also left out for an unlisted private thread. A name changed by a
+  moderator is sealed under the starter's key too, so it stays if only the moderator is erased.
+- **Mentions** in thread names and attachment descriptions become pseudonyms, as in messages.
+- **Retention on a channel covers its threads:** their messages, and the names of threads started before
+  the cutoff.
+- **The redactions of one erasure show only the day** (UTC) in `redacted_at`, not one exact time that
+  would mark them as one person's.
 - **An erasure reaches every writer's memory:** each forgets its cached keys at its next write or
   periodic sweep.
 - **Errors say little.** Database errors surface as `StoreError` with only the SQLSTATE, and the data

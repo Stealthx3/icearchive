@@ -138,7 +138,7 @@ too ([design](design/live-engine.md)).
       `Archive.expire_marks` deletes the marks of withheld messages that no backup can bring back any more
       ([design](design/marks-and-restores.md)). The privacy policy draft says how long they stay.
 - [ ] The engine's schedule runs `expire_marks` daily, with the days from the settings.
-- [ ] Before any member's real message, too (its own PR): the IDs of threads whose name was hidden are kept in `rights`,
+- [x] Before any member's real message, too (its own PR): the IDs of threads whose name was hidden are kept in `rights`,
       so that a restore of an older backup can't bring such a name back after its mark is gone.
 - [ ] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
       stays hidden. After a restore the stored name may be an old one.

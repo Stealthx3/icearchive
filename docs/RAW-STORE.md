@@ -23,6 +23,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `early_edits` | Edits seen before their message was stored, sealed with the author's key | Sealed |
 | `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
 | `rights.withheld` | IDs of stored messages whose words their member replaced while opted out | No |
+| `rights.hidden_names` | IDs of threads whose name was hidden, and when, so that no older backup shows it again | No |
 | `rights.capture_gaps` | When a channel was off the list, in Discord's time | No |
 | `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
@@ -113,7 +114,8 @@ the archive; Phase 3 writes the procedure.
   meanwhile, and keeps none after the mark is gone until the thread is renamed (`channels.name_hidden`): editing a
   message doesn't rename its thread. A rename is noticed by comparing with the stored name, so without one the name
   stays hidden. A post in a forum gets its title back with the message, because the title is a text of its own.
-  A restored archive backup from before the mark has lost this; its messages are hidden until they are checked, too.
+  An archive backup from before the name was hidden doesn't know this; `rights.hidden_names` does, and `Checks.restored`
+  hides the name again.
   The mark is the message's ID and nothing else, and never made for a bot.
   Emptying the message counts as editing it. A message that is deleted is removed as always; its mark stays, for
   the case that an old archive backup brings the message back.
@@ -249,7 +251,7 @@ what stops an old backup from bringing an excluded member back
 | --- | --- | --- | --- |
 | Archive | Every schema except `keystore` and `rights`: ciphertext, metadata, redaction records; plus the blob volume | Logical dump, `pg_dump --exclude-schema=keystore --exclude-schema=rights` | Bounded: **35 days** |
 | Keystore | Only `keystore` (wrapped data keys) | Logical dump, `pg_dump --schema=keystore` | Short: **7 days** |
-| Rights | Only `rights` (exclusion lists, check values, marks of withheld messages, gaps) | Logical dump, `pg_dump --schema=rights`, after every change and daily. A mark made by capture counts as a change; marks may be collected, for an hour at most | Keep the newest; **a restore always uses the newest**, never one matching an older archive |
+| Rights | Only `rights` (exclusion lists, check values, marks of withheld messages, hidden thread names, gaps) | Logical dump, `pg_dump --schema=rights`, after every change and daily. A mark made by capture counts as a change; marks may be collected, for an hour at most | Keep the newest; **a restore always uses the newest**, never one matching an older archive |
 
 Rules:
 

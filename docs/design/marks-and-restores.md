@@ -26,9 +26,8 @@ With neither, the mark stays.
 - a backup service cleans up once a day;
 - a backup shows the data as it was when the dump began, but its age counts from when it was finished.
 
-Deleting a mark shows no message. A thread's hidden name stays hidden by itself (`name_hidden`), **except after a
-restore of a backup from before the mark, if the mark is gone by then: nothing remembers it.** To be closed before
-members' real messages, by its own pull request.
+Deleting a mark shows no message, and a thread's hidden name stays hidden by itself (`name_hidden`), also after a
+restore (section 3).
 
 **The setting:** `[backups] archive_days = 35`. It is the age of the oldest backup that could still be restored. If
 it is too small, a restore can show words that a member replaced. An unknown key in `[backups]`, or an unknown section,
@@ -59,6 +58,32 @@ hidden too, by its own channel. Messages stored during that time are hidden with
 their files are fetched and stored as usual.
 A channel that can't be read stays hidden; `status` shows since when it has been owed a check.
 
+## 3. Hidden thread names
+
+A thread started from a message often has its words as a name. That name stays hidden until the thread is renamed, also
+when the mark is gone. Only the thread's row in the archive says so, and a backup from before doesn't know.
+
+`rights.hidden_names` keeps the thread's ID and **when its name was hidden**. The thread's own row keeps the same time
+(`name_hidden_at`), also after a rename. Both are set by trigger. `Checks.restored()` compares them:
+
+| The backup is from | Its row has | The name |
+| --- | --- | --- |
+| before it was hidden | no time, or an earlier one | is hidden again, until the check finds that the thread has another name |
+| after that, before a rename | the time | is hidden; the row says so itself |
+| after the rename | the time | shows once the check is done |
+| before the thread was stored | no row | is hidden when the thread is saved again, until it is renamed |
+
+**When it ends:** every backup from after the name was hidden knows that itself. So a row is needed only as long as an
+older one could be restored: the later of its time and the last restore, plus the backups' lifetime and three days.
+It doesn't matter when the name leaves the store, or how.
+
+**Limits,** each on the safe side:
+
+- In the last row of the table, a thread that was renamed in the meantime is hidden, too, until its next rename.
+- A thread that later got its old name back stays hidden after a restore.
+- If a thread is first stored after its message was removed, but while the mark is still there, its row ends up to 38
+  days later than the mark.
+
 ## Not here
 
 - The restore command, erasing listed members again, and refusing to start on a restored archive that hasn't seen
@@ -70,3 +95,5 @@ A channel that can't be read stays hidden; `status` shows since when it has been
 - `restores`, which holds nothing but times (coordinating session).
 - Three days, not one, and the later of record and restore (coordinating session, after the review of icearchive#16).
 - A check that was running in the backup starts again (coordinating session).
+- `rights.hidden_names` (coordinating session). It keeps when a name was hidden, not when it left the store: then no
+  row can stay for ever, and nothing that removes a name has to report it (claude).

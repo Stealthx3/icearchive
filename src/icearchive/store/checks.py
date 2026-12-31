@@ -103,10 +103,19 @@ class Checks:
         with a._write():
             a._execute("INSERT INTO restores VALUES (now()) ON CONFLICT DO NOTHING")
             # As in migration 0007: the backup may be from before the mark, which outlived it.
+            # Not if the row says when it was hidden: then the thread was renamed since.
             a._execute(
                 "UPDATE channels c SET name_hidden = true"
-                " WHERE c.kind = 'thread' AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
+                " WHERE c.kind = 'thread' AND c.name_hidden_at IS NULL"
+                " AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
                 " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
+            )
+            # The mark is gone, but the backup is from before the name was hidden. A row that has
+            # the time is from after, and right: the thread may have been renamed since.
+            a._execute(
+                "UPDATE channels c SET name_hidden = true, name_hidden_at = h.hidden_at"
+                " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
+                " AND (c.name_hidden_at IS NULL OR c.name_hidden_at < h.hidden_at)"
             )
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"

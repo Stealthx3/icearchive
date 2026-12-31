@@ -656,7 +656,8 @@ def test_a_restore_remembers_that_a_threads_name_is_hidden(
     thread = Channel(1, GUILD, "the old words", "thread", GENERAL, private=False, owner_id=ALEX.id)
     stored.save_channel(thread, True)
     marked(stored, pg_conn)
-    pg_conn.execute("UPDATE channels SET name_hidden = false")
+    pg_conn.execute("UPDATE channels SET name_hidden = false, name_hidden_at = NULL")
+    pg_conn.execute("DELETE FROM rights.hidden_names")  # the mark alone must do
     checks = Checks(stored)
     checks.restored()
     for channel in (GENERAL, 1):
@@ -734,6 +735,15 @@ def test_a_backup_from_after_the_rename_keeps_its_name(stored: Archive, pg_conn:
     hidden_without_mark(stored, pg_conn)
     stored.save_channel(RENAMED, True)
     restore(stored, pg_conn, backup(pg_conn))
+    assert stored.channel_name(1) == "Lunch"
+
+
+def test_that_name_also_stays_while_the_mark_is_there(stored: Archive, pg_conn: Conn) -> None:
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    restore(stored, pg_conn, backup(pg_conn))
+    assert marks(pg_conn) == [1]
     assert stored.channel_name(1) == "Lunch"
 
 

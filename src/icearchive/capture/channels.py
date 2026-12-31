@@ -1,0 +1,36 @@
+"""Which channels capture may read: only the ones the admin listed.
+
+* A listed channel covers its public threads, including ones made later.
+* A **private** thread is captured only if its own ID is listed: listing its channel says nothing
+  about a conversation most of that channel can't see.
+* Listing a category doesn't list the channels in it. The admin names each channel.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from icearchive.model import Channel
+
+
+@dataclass(frozen=True)
+class Selection:
+    chosen: tuple[Channel, ...]  # listed channels first, then their threads, each by ID
+    missing: tuple[int, ...]  # listed IDs the source doesn't have: deleted, unreadable or mistyped
+
+
+def is_listed(channel: Channel, listed: frozenset[int]) -> bool:
+    if channel.id in listed:
+        return True
+    return channel.is_thread and not channel.private and channel.parent_id in listed
+
+
+def select(channels: Iterable[Channel], listed: Iterable[int]) -> Selection:
+    """Pick the channels to capture from the settings file's ``discord.channels``."""
+    wanted = frozenset(listed)
+    known = {c.id: c for c in channels}
+    chosen = sorted(
+        (c for c in known.values() if is_listed(c, wanted)), key=lambda c: (c.is_thread, c.id)
+    )
+    return Selection(tuple(chosen), tuple(sorted(wanted - known.keys())))

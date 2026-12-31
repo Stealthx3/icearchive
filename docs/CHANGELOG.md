@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Capture's source interface (`icearchive.capture.source`), channel selection from the settings file
+  (`icearchive.capture.channels`), and a synthetic fixture source for the engine's tests.
 - Capture store (`icearchive.store.archive`): opt-out and erasure checks under a per-member lock,
   per-author keys, sealed messages, edits, deletions, profiles and attachments; early deletions and
   edits; queued file clean-up and an orphan sweep; mentions as keyed pseudonyms; a `rights` schema with

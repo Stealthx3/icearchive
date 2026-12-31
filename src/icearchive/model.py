@@ -61,3 +61,23 @@ class Message:
             "embeds": list(self.embeds),
             "mentions": list(self.mentions),
         }
+
+
+@dataclass(frozen=True)
+class Guild:
+    id: int
+    name: str
+
+
+@dataclass(frozen=True)
+class Channel:
+    id: int
+    guild_id: int
+    name: str
+    kind: str = "text"  # one of the kinds the store accepts (channels.kind)
+    parent_id: int | None = None  # a thread's channel, or a channel's category
+    private: bool = False  # a private thread: only its invited members can read it
+
+    @property
+    def is_thread(self) -> bool:
+        return self.kind == "thread"

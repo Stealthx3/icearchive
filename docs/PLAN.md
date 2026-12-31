@@ -91,8 +91,10 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
 - [x] Store layer: per-author keys made on first sight; sealed messages, edits as revisions, deletions as
       content-free redactions, bulk deletes, sealed profile snapshots; removed messages never restored.
 - [x] Attachments sealed with the author's key onto the blob volume (content-addressed, atomic writes).
-- [ ] A Discord-neutral capture model and source interface, with a synthetic fixture source.
-- [ ] Admin channel list (settings file first, panel in Phase 6).
+- [x] A Discord-neutral capture model and source interface, with a synthetic fixture source that produces
+      the awkward cases on demand (`tests/fixture_source.py`).
+- [x] Admin channel list (settings file first, panel in Phase 6): a listed channel covers its public
+      threads; a private thread needs its own listing. The engine applies it.
 - [ ] REST backfill with resumable cursors (`capture_cursors`), rate-limit backoff, restart without gaps.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
 - [ ] Before any live data (second review of the capture store, 31 Dec), in the engine's PR:
@@ -137,7 +139,9 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
 redaction records and a destroyed key. Take both backups before the erasure, then let the keystore
 backups age out (simulated): restoring the archive backup with the current keystore can't open that
 author's content.
-**Gate:** owner.
+**Gate:** owner, and not before the **restore command is built and tested**: from an archive backup older
+than an erasure, plus the newest rights backup, no row of the erased member is left when capture starts.
+The draft privacy policy promises this.
 
 ## Phase 4: Renderer and six templates
 

@@ -36,8 +36,8 @@ THREAD = Channel(
     GENERAL + 500, GUILD, "a thread", "thread", GENERAL, private=False, owner_id=ROBIN.id
 )
 PRIVATE = Channel(MEDIA + 500, GUILD, "a circle", "thread", MEDIA, private=True, owner_id=ROBIN.id)
-# With only GENERAL listed: 1 guild, 2 channels, 3 the first page, 4 what comes after it.
-FIRST_PAGE = 3
+# With only GENERAL listed: 1 the intent, 2 guild, 3 channels, 4 the first page, 5 what comes after.
+FIRST_PAGE = 4
 
 
 def make_server(*channels: Channel, messages: int = 6) -> FixtureSource:
@@ -236,7 +236,7 @@ def test_opt_out_in_the_middle(archive: Archive, start: Runner) -> None:
     for mid in range(1, 7):
         author = (ALEX, SAM)[mid % 2]
         server.post(message(mid, author=author, attachments=(image(5000 + mid),)))
-    # Each message of the first page (6 and 5) also asks for its file: requests 4 and 5.
+    # Each message of the first page (6 and 5) also asks for its file: requests 5 and 6.
     server.during(6, lambda: archive.opt_out(SAM.id))
     start(server)
     assert archive.stored_ids(GENERAL) == [2, 4, 5, 6]  # 5 was SAM's, from before the opt-out
@@ -290,7 +290,7 @@ def test_file_link_expired_or_file_gone(archive: Archive, start: Runner) -> None
     start(server)
     assert_complete(archive, server)
     msg = server.post(message(3, attachments=(image(5004),)))
-    server.during(server.requests + 3, lambda: server.edit(msg, "without the picture", keep=[]))
+    server.during(server.requests + 4, lambda: server.edit(msg, "without the picture", keep=[]))
     start(server)
     assert archive.read_attachment(5004) is None
 
@@ -325,7 +325,7 @@ def test_permission_back_just_after_an_empty_page(archive: Archive, start: Runne
     def get_it_back() -> None:
         server.hide_history(GENERAL, hidden=False)
 
-    server.during(FIRST_PAGE, lose_it)  # request 4 is empty, 5 asks for the permission
+    server.during(FIRST_PAGE, lose_it)  # the next is empty, then it asks for the permission
     server.during(FIRST_PAGE + 1, get_it_back)
     start(server)
     assert_complete(archive, server)
@@ -832,7 +832,9 @@ def test_a_thread_listed_itself_has_no_gap(archive: Archive, start: Runner) -> N
     start(server, [MEDIA, PRIVATE.id], at=10)
     start(server, [PRIVATE.id], at=20)
     server.post(message(21, channel=MEDIA))
-    server.during(server.requests + 3, lambda: server.post(message(22, channel=PRIVATE.id)))
+    server.during(
+        server.requests + FIRST_PAGE, lambda: server.post(message(22, channel=PRIVATE.id))
+    )
     start(server, [MEDIA, PRIVATE.id], at=30)
     start(server, [MEDIA, PRIVATE.id], at=40)
     assert archive.stored_ids(MEDIA) == [1]
@@ -922,7 +924,7 @@ def test_clocks_that_disagree_end_the_run(archive: Archive, start: Runner, hours
     report = asyncio.run(Backfill(server, start.open, [GENERAL], Clock(), here).run())
     assert report.ended_early is not None
     assert "more than an hour apart" in report.ended_early
-    assert server.log == ["guild", "channels"]
+    assert server.log == ["may see content", "guild", "channels"]
     assert archive.stored_ids(GENERAL) == []
     assert archive.gaps() == []
     assert not any(c.listed and c.id != GENERAL for c in archive.stored_channels())
@@ -1040,7 +1042,7 @@ def test_nothing_is_read_without_the_content_intent(
     report = start(server)
     assert report.ended_early is not None
     assert "message content intent" in report.ended_early
-    assert server.log == []
+    assert server.log == ["may see content"]
     assert archive.stored_ids(GENERAL) == []
     server.content_intent = True
     start(server)
@@ -1066,6 +1068,82 @@ def test_intent_lost_in_the_middle_deletes_nothing(
     blank = replace(msg, content="", attachments=(), edited_at=T0 + timedelta(days=1))
     assert blank.edited_at is not None
     assert not archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set())
+
+
+def _switch(server: FixtureSource, request: int, on: bool) -> None:
+    """The owner switches the intent, just after the server has answered that request."""
+    server.during(request, lambda: setattr(server, "content_intent", on))
+
+
+def test_intent_lost_at_any_moment(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    """Nothing new is stored empty, no cursor passes it, and a gap isn't taken for read."""
+    nth, requests, ended = 0, 1, 0
+    while nth < requests:
+        nth += 1
+        _reset(pg_conn, archive)
+        pg_conn.execute("TRUNCATE rights.capture_gaps, rights.off_list")
+        server, _, ids = _with_a_gap(start)
+        for channel, posted in ids.items():
+            posted += [_post_at(server, minute, channel) for minute in (45, 46, 47)]
+        archive.read_passed_over(GENERAL)
+        asked = server.requests
+        _switch(server, asked + nth, False)
+        report = start(server, at=50)
+        requests = max(requests, server.requests - asked)
+        for channel in ids:
+            assert all(contents(archive, channel).values()), f"stored empty, request {nth}"
+        if report.ended_early is not None:
+            assert "message content intent" in report.ended_early
+            ended += 1
+        server.content_intent = True
+        assert start(server, at=60).ended_early is None
+        assert _listed_messages(archive, ids) == ids, f"passed over, request {nth}"
+        assert archive.gaps() == []
+    assert ended > 10
+
+
+def test_intent_back_before_anyone_asked(archive: Archive, start: Runner) -> None:
+    """The page came empty, but the answer about the intent is yes: the page is read once more."""
+    server = make_server()
+    _switch(server, FIRST_PAGE - 1, False)
+    _switch(server, FIRST_PAGE, True)
+    assert start(server).ended_early is None
+    assert_complete(archive, server)
+
+
+def test_intent_lost_twice(archive: Archive, start: Runner) -> None:
+    """The second look comes empty as well, because the intent went again after the answer."""
+    server = make_server()
+    _switch(server, FIRST_PAGE - 1, False)
+    _switch(server, FIRST_PAGE, True)
+    _switch(server, FIRST_PAGE + 1, False)
+    assert start(server).ended_early is not None
+    assert archive.stored_ids(GENERAL) == []
+    server.content_intent = True
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_permission_lost_before_the_second_look(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    _switch(server, FIRST_PAGE - 1, False)
+    _switch(server, FIRST_PAGE, True)
+    server.during(FIRST_PAGE + 1, lambda: server.hide_history(GENERAL))
+    assert start(server).channels == {GENERAL: Outcome.UNREADABLE}
+    server.hide_history(GENERAL, False)
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_a_member_empties_a_message(archive: Archive, start: Runner) -> None:
+    """They took the words and the file away and left a sticker, say: the archive follows."""
+    server = make_server(messages=0)
+    msg = server.post(message(1, attachments=(image(5001),)))
+    archive.save_message(msg, "live", {5001: b"P" * 1024})
+    server.edit(msg, "", keep=[])
+    start(server)
+    assert contents(archive, GENERAL) == {1: ""}
+    assert archive.read_attachment(5001) is None
 
 
 def test_one_answer_that_a_file_is_gone_is_not_enough(archive: Archive, start: Runner) -> None:
@@ -1184,6 +1262,10 @@ def _post_at(server: FixtureSource, minute: int, channel: int = GENERAL) -> int:
     return server.post(message(mid, channel=channel, minutes=minute)).id
 
 
+def _listed_messages(archive: Archive, ids: dict[int, list[int]]) -> dict[int, list[int]]:
+    return {channel: archive.stored_ids(channel) for channel in ids}
+
+
 def _with_a_gap(start: Runner) -> tuple[FixtureSource, Channel, dict[int, list[int]]]:
     """A channel, a thread from before and a new one, each with a message in the gap 10 to 30."""
     server = make_server(GENERAL_CH, THREAD, messages=0)
@@ -1230,12 +1312,78 @@ def test_a_gap_stays_until_it_was_really_read(archive: Archive, start: Runner) -
 def test_asking_while_a_run_is_reading(archive: Archive, start: Runner) -> None:
     server, _, ids = _with_a_gap(start)
     asked: list[int] = []
-    server.during(server.requests + 3, lambda: asked.append(archive.read_passed_over(GENERAL)))
+    server.during(server.requests + 4, lambda: asked.append(archive.read_passed_over(GENERAL)))
     start(server, at=50)
     start(server, at=60)
     assert asked == [2]
     assert archive.stored_ids(GENERAL) == ids[GENERAL]
     assert archive.gaps() == []
+
+
+def test_a_gap_beside_a_private_thread_that_is_off(archive: Archive, start: Runner) -> None:
+    """The channel's gap doesn't wait for a private thread nobody listed."""
+    server = make_server(MEDIA_CH, PRIVATE, messages=0)
+    start(server, [MEDIA, PRIVATE.id], at=10)
+    start(server, [], at=20)
+    mid = _post_at(server, 25, MEDIA)
+    start(server, [MEDIA], at=30)
+    assert archive.read_passed_over(MEDIA) == 1
+    assert start(server, [MEDIA], at=40).passed_over == []
+    assert archive.stored_ids(MEDIA) == [mid]
+
+
+def test_asking_for_a_channel_says_nothing_of_a_private_thread(
+    archive: Archive, start: Runner
+) -> None:
+    server = make_server(MEDIA_CH, PRIVATE, messages=0)
+    both = [MEDIA, PRIVATE.id]
+    start(server, both, at=10)
+    start(server, [MEDIA], at=20)
+    _post_at(server, 25, PRIVATE.id)
+    start(server, both, at=30)  # the thread's own gap
+    start(server, [MEDIA], at=40)
+    assert archive.read_passed_over(MEDIA) == 0
+    start(server, both, at=50)
+    assert archive.stored_ids(PRIVATE.id) == []
+
+
+def test_a_public_thread_listed_itself_since_the_gap(archive: Archive, start: Runner) -> None:
+    server, late, ids = _with_a_gap(start)
+    both = [GENERAL, late.id]
+    start(server, both, at=50)
+    archive.read_passed_over(GENERAL)
+    assert start(server, both, at=60).passed_over == []
+    assert _listed_messages(archive, ids) == ids
+
+
+def test_a_threads_gap_is_asked_for_with_its_channel(archive: Archive, start: Runner) -> None:
+    """Alone it would be taken for read, while the channel's gap still holds its messages back."""
+    _with_a_gap(start)
+    with pytest.raises(ValueError, match="channel"):
+        archive.read_passed_over(THREAD.id)
+    assert not any(gap.asked for gap in archive.gaps())
+
+
+def test_a_deleted_channel_has_no_gaps(archive: Archive, start: Runner) -> None:
+    server, _, _ = _with_a_gap(start)
+    assert len(archive.gaps()) == 2
+    server.delete_channel(GENERAL)
+    assert start(server, at=50).passed_over == []
+
+
+def test_the_last_millisecond_of_a_gap(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    start(server, at=10)
+    start(server, [], at=20)
+    start(server, at=30)
+    (gap,) = archive.gaps()
+    ms = int(gap.end.timestamp() * 1000) - 1_420_070_400_000
+    server.post(replace(message((ms << 22) + 7), created_at=gap.end))
+    start(server, at=40)
+    assert archive.stored_ids(GENERAL) == []
+    archive.read_passed_over(GENERAL)
+    start(server, at=50)
+    assert archive.stored_ids(GENERAL) == [(ms << 22) + 7]
 
 
 # ---------- a report, whatever happens ----------
@@ -1340,7 +1488,7 @@ def _busy_server() -> FixtureSource:
     server = make_server(GENERAL_CH, THREAD, MEDIA_CH, PRIVATE, messages=3)
     server.post(message(4, attachments=(image(5001),)))
     server.post(message(5, author=ROBIN, channel=THREAD.id))
-    server.post(message(6, author=ROBIN, channel=PRIVATE.id))
+    server.post(message(6, author=ROBIN, channel=PRIVATE.id, content=""))  # a sticker, say
     return server
 
 

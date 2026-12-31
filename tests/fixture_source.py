@@ -14,7 +14,8 @@
 * **a lost permission** as opposed to a deletion, with an error (``lose_access``) or, as Discord
   does for the history permission, with empty pages (``hide_history``);
 * **expired file links** (``expire_links``) as opposed to deleted files;
-* **no message content intent** (``content_intent = False``): messages come without their content;
+* **no message content intent** (``content_intent = False``, at any time, as when the owner switches it
+  off in the middle of a run): messages come without their content;
 * **no time from the server** (``sends_time = False``);
 * **rate limits and failures**: ``fail(n, error)`` makes the nth request fail, doing nothing;
 * **a restart at every step**: raise :class:`Crash` with ``fail`` or from ``during``, for each n in
@@ -257,7 +258,10 @@ class FixtureSource:
         return answer
 
     async def has_message_content(self) -> bool:
-        return self.content_intent  # known from the connection: not a request
+        request = self._ask("may see content")
+        allowed = self.content_intent
+        await self._on_the_way(request)
+        return allowed
 
     async def can_read_history(self, channel_id: int) -> bool:
         await self._on_the_way(self._ask(f"may read {channel_id}"))

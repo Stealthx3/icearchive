@@ -15,13 +15,14 @@ import pytest
 from icearchive.capture import backfill
 from icearchive.capture.backfill import Backfill, Outcome, Report
 from icearchive.capture.source import (
+    AttachmentGoneError,
     ChannelGoneError,
     RateLimitedError,
     SourceUnavailableError,
 )
 from icearchive.model import Channel, Guild, Message
 from icearchive.policy import CapturePolicy
-from icearchive.store.archive import Archive, Keyring, StoreError, snowflake_time
+from icearchive.store.archive import Archive, Keyring, StoreError, snowflake_at, snowflake_time
 from icearchive.store.blobs import BlobStore
 from tests.conftest import TEST_DSN
 from tests.fixture_source import Crash, FixtureSource
@@ -392,7 +393,7 @@ def test_a_deletion_that_cannot_be_written_yet_holds_nothing_up(
         server.delete_channel(GENERAL)
 
     server.during(FIRST_PAGE, meanwhile)
-    # 4: gone; 5: not in a fresh list either; 6: the next channel's first page
+    # then: gone; not in a fresh list either; and the next channel's first page
     server.during(FIRST_PAGE + 3, held.rollback)
     report = start(server, [GENERAL, MEDIA], clock=Clock(_patient), open_archive=_impatient(start))
     assert report.channels == {GENERAL: Outcome.DELETED, MEDIA: Outcome.FINISHED}
@@ -644,7 +645,7 @@ def test_skipped_steps_are_reported(
 
     monkeypatch.setattr(Archive, "stored_channels", broken)
     report = start(make_server())
-    assert report.steps_skipped == ["deleted channels"]
+    assert report.steps_skipped == ["unlisting", "deleted channels"]
     assert report.channels == {GENERAL: Outcome.FINISHED}
 
 
@@ -842,7 +843,7 @@ def test_what_was_unread_before_the_gap_is_still_read(archive: Archive, start: R
     """A channel with nothing of its own, such as a forum: its threads hold everything."""
     server = make_server(GENERAL_CH, THREAD, messages=0)
     server.post(message(5, channel=THREAD.id))
-    # 1 server, 2 channels, 3 to 5 the empty channel, twice for what came meanwhile; then the thread
+    # The empty channel takes six requests, three of them for what came meanwhile; then the thread.
     server.during(FIRST_PAGE, lambda: _outage(server, 1 + 5))
     start(server, at=10)
     assert archive.stored_ids(THREAD.id) == []
@@ -872,7 +873,7 @@ def test_put_back_and_stopped_at_any_write(archive: Archive, pg_conn: Conn) -> N
     stopping = Runner(archive.blobs, StoppingArchive)
     for nth in range(1, 40):
         _reset(pg_conn, archive)
-        pg_conn.execute("TRUNCATE rights.capture_gaps")
+        pg_conn.execute("TRUNCATE rights.capture_gaps, rights.off_list")
         server = make_server()
         stopping(server, at=10)
         stopping(server, [], at=20)
@@ -1025,6 +1026,215 @@ def test_a_thread_started_during_an_opt_out_has_no_name(
     start(server)
     assert archive.stored_ids(THREAD.id) == [7]  # written later
     assert archive.channel_name(THREAD.id) is None
+
+
+# ---------- before any real data ----------
+
+
+def test_nothing_is_read_without_the_content_intent(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, attachments=(image(5001),)))
+    server.content_intent = False
+    report = start(server)
+    assert report.ended_early is not None
+    assert "message content intent" in report.ended_early
+    assert server.log == []
+    assert archive.stored_ids(GENERAL) == []
+    server.content_intent = True
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_intent_lost_in_the_middle_deletes_nothing(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    """A stored text, and a file still to be fetched, survive messages that come without content."""
+    server = make_server(messages=0)
+    msg = server.post(message(1, attachments=(image(5001),)))
+    archive.save_message(msg, "live")
+    server.edit(msg, "newer words")
+
+    def lose_it() -> None:
+        server.content_intent = False
+
+    server.during(FIRST_PAGE - 1, lose_it)
+    start(server)
+    assert contents(archive, GENERAL) == {1: msg.content}
+    assert archive.file_counts() == {"waiting": 1}
+    blank = replace(msg, content="", attachments=(), edited_at=T0 + timedelta(days=1))
+    assert blank.edited_at is not None
+    assert not archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set())
+
+
+def test_one_answer_that_a_file_is_gone_is_not_enough(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, attachments=(image(5001),)))
+    server.fail(FIRST_PAGE + 1, AttachmentGoneError(5001))
+    start(server)
+    assert_complete(archive, server)
+    assert archive.read_attachment(5001) is not None
+
+
+def test_a_file_said_to_be_gone_that_its_message_still_has(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, attachments=(image(5001),)))
+    for n in (FIRST_PAGE + 1, FIRST_PAGE + 3):  # before and after reading the message again
+        server.fail(n, AttachmentGoneError(5001))
+    assert start(server).files_missing == {"waiting": 1}
+
+
+def test_taken_off_the_list_while_discord_is_out(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    start(server, at=10)
+    _outage(server, 1)
+    assert start(server, [], at=20).ended_early is not None
+    server.post(message(25))
+    start(server, at=30)
+    server.post(message(35))
+    start(server, at=40)
+    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6, 35]
+
+
+def test_an_old_archive_with_the_newest_rights(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    """A restored backup from before the channel was taken off says it is still listed."""
+    server = make_server()
+    start(server, at=10)
+    old = pg_conn.execute(
+        "SELECT archived, listed_at, listed_itself FROM channels WHERE channel_id = %s", (GENERAL,)
+    ).fetchone()
+    assert old is not None
+
+    def restore() -> None:
+        pg_conn.execute(
+            "UPDATE channels SET archived = %s, listed_at = %s, listed_itself = %s"
+            " WHERE channel_id = %s",
+            (*old, GENERAL),
+        )
+        pg_conn.execute("UPDATE capture_cursors SET newest_message_id = 6")
+
+    start(server, [], at=20)
+    server.post(message(25))
+    restore()
+    start(server, at=30)  # put back: the archive never knew it was off
+    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6]
+    restore()  # and once more, from the same old backup
+    start(server, at=40)
+    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6]
+
+
+def test_nothing_is_read_without_discords_time(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    server.sends_time = False
+    assert start(server).ended_early == "source unavailable"
+    assert archive.stored_ids(GENERAL) == []
+    server.sends_time = True
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_a_stored_message_in_a_gap_still_takes_edits(archive: Archive, start: Runner) -> None:
+    """A gap starts with the last run that saw the channel, and that run read on."""
+    server = make_server()
+    server.during(FIRST_PAGE, lambda: server.post(message(12)))
+    start(server, at=10)
+    assert 12 in archive.stored_ids(GENERAL)
+    start(server, [], at=20)
+    start(server, at=30)
+    newer = replace(message(12, content="changed"), edited_at=T0 + timedelta(minutes=25))
+    assert archive.save_message(newer, "backfill")
+    assert contents(archive, GENERAL)[12] == "changed"
+    assert not archive.save_message(message(13), "backfill")
+
+
+def test_a_private_thread_taken_off_while_unseen(archive: Archive, start: Runner) -> None:
+    """Its channel stays listed, which says nothing about a private thread."""
+    server = make_server(MEDIA_CH, PRIVATE, messages=0)
+    server.post(message(1, channel=PRIVATE.id))
+    both = [MEDIA, PRIVATE.id]
+    start(server, both, at=10)
+    server.lose_access(PRIVATE.id)
+    start(server, [MEDIA], at=20)
+    server.post(message(25, channel=PRIVATE.id))
+    server.regain_access(PRIVATE.id)
+    start(server, both, at=30)
+    server.post(message(35, channel=PRIVATE.id))
+    start(server, both, at=40)
+    assert archive.stored_ids(PRIVATE.id) == [1, 35]
+
+
+def test_a_public_thread_listed_twice_loses_nothing(archive: Archive, start: Runner) -> None:
+    """Its own ID is taken off, but its channel still covers it."""
+    server = make_server(GENERAL_CH, THREAD, messages=0)
+    server.post(message(1, channel=THREAD.id))
+    start(server, [GENERAL, THREAD.id], at=10)
+    server.post(message(15, channel=THREAD.id))
+    start(server, [GENERAL], at=20)
+    assert archive.stored_ids(THREAD.id) == [1, 15]
+    assert archive.gaps() == []
+
+
+def _post_at(server: FixtureSource, minute: int, channel: int = GENERAL) -> int:
+    """With an ID that really carries its time, as Discord's do."""
+    mid = snowflake_at(T0 + timedelta(minutes=minute)) + 1 + (channel - GENERAL)
+    return server.post(message(mid, channel=channel, minutes=minute)).id
+
+
+def _with_a_gap(start: Runner) -> tuple[FixtureSource, Channel, dict[int, list[int]]]:
+    """A channel, a thread from before and a new one, each with a message in the gap 10 to 30."""
+    server = make_server(GENERAL_CH, THREAD, messages=0)
+    late = Channel(THREAD.id + 1, GUILD, "new", "thread", GENERAL, private=False)
+    ids = {c: [_post_at(server, 5, c)] for c in (GENERAL, THREAD.id)}
+    start(server, at=10)
+    start(server, [], at=20)
+    server.add_channel(late)
+    for channel in (GENERAL, THREAD.id, late.id):
+        ids.setdefault(channel, []).append(_post_at(server, 25, channel))
+    start(server, at=30)
+    for channel in ids:
+        ids[channel].append(_post_at(server, 35, channel))
+    start(server, at=40)
+    return server, late, ids
+
+
+def test_what_was_passed_over_can_be_asked_for(archive: Archive, start: Runner) -> None:
+    server, late, ids = _with_a_gap(start)
+    for channel, posted in ids.items():
+        assert len(archive.stored_ids(channel)) == len(posted) - 1
+    assert archive.read_passed_over(GENERAL) == 2  # its own gap, and the older thread's
+    assert archive.stored_ids(GENERAL) != ids[GENERAL]  # only marked
+    report = start(server, at=50)
+    assert report.passed_over == []
+    for channel, posted in ids.items():
+        assert archive.stored_ids(channel) == posted
+    assert late.id in ids
+    assert archive.read_passed_over(GENERAL) == 0
+
+
+def test_a_gap_stays_until_it_was_really_read(archive: Archive, start: Runner) -> None:
+    server, late, ids = _with_a_gap(start)
+    server.lose_access(late.id)
+    archive.read_passed_over(GENERAL)
+    report = start(server, at=50)
+    assert [g.asked for g in report.passed_over] == [True]
+    assert archive.stored_ids(GENERAL) == ids[GENERAL]
+    server.regain_access(late.id)
+    assert start(server, at=60).passed_over == []
+    assert archive.stored_ids(late.id) == ids[late.id]
+
+
+def test_asking_while_a_run_is_reading(archive: Archive, start: Runner) -> None:
+    server, _, ids = _with_a_gap(start)
+    asked: list[int] = []
+    server.during(server.requests + 3, lambda: asked.append(archive.read_passed_over(GENERAL)))
+    start(server, at=50)
+    start(server, at=60)
+    assert asked == [2]
+    assert archive.stored_ids(GENERAL) == ids[GENERAL]
+    assert archive.gaps() == []
 
 
 # ---------- a report, whatever happens ----------

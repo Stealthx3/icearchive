@@ -280,6 +280,14 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
             and [c.listed for c in a.stored_channels()] == [True]
         ),
     ),
+    "read_passed_over": (
+        lambda a: a.read_passed_over(GENERAL),
+        lambda a: [g.asked for g in a.gaps()] == [True],
+    ),
+    "gap_was_read": (
+        lambda a: a.gap_was_read(Gap(GENERAL, T0, T0 + timedelta(days=1))),
+        lambda a: a.gaps() == [],
+    ),
     "unlist": (
         lambda a: a.unlist(GENERAL),
         lambda a: not any(c.listed for c in a.stored_channels()),
@@ -304,6 +312,13 @@ def test_every_write_can_be_repeated_after_an_unknown_commit(
         general = Channel(GENERAL, GUILD, "general")
         archive.save_channel(general, True, Listing(T0 - timedelta(days=1), True))
         archive.unlist(GENERAL)
+    if name in ("read_passed_over", "gap_was_read"):
+        pg_conn.execute(
+            "INSERT INTO rights.capture_gaps VALUES (%s, %s, %s)",
+            (GENERAL, T0, T0 + timedelta(days=1)),
+        )
+    if name == "gap_was_read":
+        archive.read_passed_over(GENERAL)
     if name == "expire_early":
         archive.delete_message(99, GENERAL)
     if name == "apply_retention":

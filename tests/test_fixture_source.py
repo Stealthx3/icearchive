@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import traceback
 from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
 
 import pytest
 
@@ -13,6 +14,7 @@ from icearchive.capture.source import (
     AttachmentLinkExpiredError,
     ChannelDeleted,
     ChannelGoneError,
+    ChannelList,
     ChannelUnreadableError,
     Event,
     Gap,
@@ -300,6 +302,11 @@ def test_something_can_happen_while_an_error_is_on_its_way(server: FixtureSource
     with pytest.raises(ChannelUnreadableError):
         before(server)
     assert before(server) == []
+
+
+def test_a_time_without_a_zone_is_refused() -> None:
+    with pytest.raises(ValueError, match="zone"):
+        ChannelList((), datetime(2025, 3, 1))
 
 
 def test_unavailable_then_back(server: FixtureSource) -> None:

@@ -14,6 +14,8 @@
 * **a lost permission** as opposed to a deletion, with an error (``lose_access``) or, as Discord
   does for the history permission, with empty pages (``hide_history``);
 * **expired file links** (``expire_links``) as opposed to deleted files;
+* **no message content intent** (``content_intent = False``): messages come without their content;
+* **no time from the server** (``sends_time = False``);
 * **rate limits and failures**: ``fail(n, error)`` makes the nth request fail, doing nothing;
 * **a restart at every step**: raise :class:`Crash` with ``fail`` or from ``during``, for each n in
   ``range(1, source.requests + 1)``, taking ``requests`` from an undisturbed run.
@@ -43,6 +45,7 @@ from icearchive.capture.source import (
     MessageEdited,
     MessagesDeleted,
     SourceError,
+    SourceUnavailableError,
 )
 from icearchive.model import Attachment, Channel, Guild, Message
 
@@ -69,6 +72,8 @@ class FixtureSource:
         self._during: dict[int, Callable[[], object]] = {}
         self._fail: dict[int, BaseException] = {}
         self.now = datetime(2025, 3, 31, tzinfo=UTC)  # the server's own clock
+        self.sends_time = True
+        self.content_intent = True
         self.requests = 0
         self.log: list[str] = []  # what each request asked, in order
 
@@ -245,9 +250,14 @@ class FixtureSource:
     async def channels(self) -> ChannelList:
         request = self._ask("channels")
         seen = tuple(c for c in self._channels.values() if c.id not in self._unreadable)
+        if not self.sends_time:
+            await self._refuse(request, SourceUnavailableError())
         answer = ChannelList(seen, self.now.replace(microsecond=0))
         await self._on_the_way(request)
         return answer
+
+    async def has_message_content(self) -> bool:
+        return self.content_intent  # known from the connection: not a request
 
     async def can_read_history(self, channel_id: int) -> bool:
         await self._on_the_way(self._ask(f"may read {channel_id}"))
@@ -272,7 +282,12 @@ class FixtureSource:
         return page[: min(limit, self.short_pages)]
 
     def _visible(self, channel_id: int) -> list[Message]:
-        return [] if channel_id in self._hidden else self.current(channel_id)
+        if channel_id in self._hidden:
+            return []
+        messages = self.current(channel_id)
+        if self.content_intent:
+            return messages
+        return [replace(m, content="", embeds=(), attachments=()) for m in messages]
 
     async def _refuse(self, request: int, problem: SourceError | None) -> None:
         """An error is an answer too: something can happen while it is on its way."""

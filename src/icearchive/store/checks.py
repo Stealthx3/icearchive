@@ -120,7 +120,7 @@ class Checks:
             a._execute(
                 "UPDATE capture_checks SET covered_until = started_at, owed_since = owed_again,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, unreadable_since = NULL"
-                " WHERE channel_id = %s",
+                " WHERE channel_id = %s AND started_at IS NOT NULL",
                 (channel_id,),
             )
         return self.state(channel_id)

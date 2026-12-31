@@ -743,7 +743,7 @@ def test_deleted_and_too_large_files(archive: Archive, start: Runner, pg_conn: C
     server = make_server(messages=0)
     unknown = replace(image(5001), size=None)  # nobody knows how large it is
     server.post(message(1, attachments=(unknown,)), {5001: b"x" * 1024})
-    msg = server.post(message(2, attachments=(image(5002),)))
+    msg = server.post(message(2, attachments=(replace(image(5002), size=500),)))
     server.during(FIRST_PAGE, lambda: server.edit(msg, "without it", keep=[]))
     small = Runner(archive.blobs, SmallCapArchive)
     assert small(server).files_missing == {"gone": 1, "too_large": 1}

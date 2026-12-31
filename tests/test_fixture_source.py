@@ -294,6 +294,14 @@ def test_crash_with_the_answer_on_its_way(server: FixtureSource) -> None:
     assert before(server) == [1]
 
 
+def test_something_can_happen_while_an_error_is_on_its_way(server: FixtureSource) -> None:
+    server.lose_access(GENERAL)
+    server.during(1, lambda: server.regain_access(GENERAL))
+    with pytest.raises(ChannelUnreadableError):
+        before(server)
+    assert before(server) == []
+
+
 def test_unavailable_then_back(server: FixtureSource) -> None:
     server.post(message(1))
     server.fail(1, SourceUnavailableError(503))

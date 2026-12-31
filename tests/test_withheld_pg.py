@@ -14,8 +14,8 @@ from icearchive.model import Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive
-from tests.pg import KEYRING, Conn, count
-from tests.synthetic import ALEX, BOT, GENERAL, GUILD, SAM, T0, image, message
+from tests.pg import KEYRING, Conn, blocked, count, in_thread
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, image, message
 from tests.test_backfill_pg import Runner, make_server
 
 pytestmark = pytest.mark.pg
@@ -353,6 +353,137 @@ def test_a_thread_renamed_while_its_owner_is_out(stored: Archive) -> None:
     assert stored.channel_name(OWN.id) is None
     stored.save_channel(renamed, True)
     assert stored.channel_name(OWN.id) == "something else"
+
+
+RENAMED = replace(FROM_1, name="something else")
+
+
+def lifted(archive: Archive) -> None:
+    assert edit_event(archive, edited(LATER, minutes(91)))
+
+
+def test_the_name_stays_hidden_when_the_mark_goes(stored: Archive, pg_conn: Conn) -> None:
+    """Editing a message doesn't rename its thread: the name still says the old words."""
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    lifted(stored)
+    assert shown(stored) == LATER
+    assert stored.channel_name(1) is None
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_it_stays_hidden_after_an_erasure(stored: Archive, pg_conn: Conn) -> None:
+    """The name is Alex's to have; the words in it were Sam's."""
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    stored.erase(SAM.id)
+    assert count(pg_conn, "SELECT count(*) FROM rights.withheld") == 0
+    assert stored.channel_name(1) is None
+
+
+def test_a_thread_first_saved_while_its_message_is_withheld(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    stored.save_channel(FROM_1, True)
+    lifted(stored)
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_without_a_stored_name_nobody_can_tell_a_rename(stored: Archive, pg_conn: Conn) -> None:
+    thread = replace(FROM_1, owner_id=ROBIN.id)  # nothing of Robin's is stored, so no name is
+    marked(stored, pg_conn)
+    stored.save_channel(thread, True)
+    lifted(stored)
+    stored.save_message(message(3, author=ROBIN), "live")
+    stored.save_channel(thread, True)
+    assert stored.channel_name(1) is None
+    stored.save_channel(replace(thread, name="something else"), True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_renamed_while_the_message_is_withheld(stored: Archive, pg_conn: Conn) -> None:
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) is None  # as long as the message is
+    lifted(stored)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_a_new_name_that_is_not_kept_shows_nothing_old(stored: Archive, pg_conn: Conn) -> None:
+    """Alex opted out too and renames the thread: the old name must not come back for that."""
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    lifted(stored)
+    stored.opt_out(ALEX.id)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) is None
+    stored.opt_in(ALEX.id)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) == "something else"
+
+
+def test_a_rename_is_noticed_while_the_own_message_is_withheld(
+    stored: Archive, pg_conn: Conn
+) -> None:
+    """Sam started the thread from their own message. The name goes although nobody can see it."""
+    own = replace(FROM_1, owner_id=SAM.id)
+    stored.save_channel(own, True)
+    stored.opt_out(SAM.id)
+    edit_event(stored, edited(NEW, minutes(60)))
+    stored.save_channel(replace(own, name="something else"), True)
+    assert count(pg_conn, "SELECT count(*) FROM channels WHERE sealed_name IS NOT NULL") == 0
+
+
+def test_a_posts_title_comes_back_with_its_message(archive: Archive, pg_conn: Conn) -> None:
+    """A post in a forum has its first message's ID, but the title is a text of its own."""
+    forum = Channel(GENERAL + 5, GUILD, "ideas", "forum")
+    post = Channel(20, GUILD, "Sam's title", "thread", forum.id, private=False, owner_id=SAM.id)
+    archive.save_channel(forum, True)
+    archive.save_channel(post, True)
+    archive.save_message(replace(message(20, author=SAM), channel_id=post.id), "live")
+    archive.save_channel(post, True)
+    assert archive.channel_name(post.id) == "Sam's title"
+    archive.opt_out(SAM.id)
+    archive.save_edit(20, SAM, minutes(60), {"content": NEW}, set())
+    pg_conn.execute("DELETE FROM rights.opt_outs")
+    was_out(pg_conn, 30, 90)
+    assert archive.read_message(20) == {"withheld": True}
+    assert archive.channel_name(post.id) is None
+    assert archive.save_edit(20, SAM, minutes(91), {"content": LATER}, set())
+    assert archive.channel_name(post.id) == "Sam's title"
+
+
+def test_a_thread_saved_just_as_its_message_is_marked(
+    stored: Archive, second: Archive, pg_conn: Conn
+) -> None:
+    """Neither of the two may miss the other."""
+    was_out(pg_conn, 30, 90)
+    with second.conn.transaction():
+        second._lock_message(1)
+        second._withhold_if_replaced(1, SAM, minutes(60))
+        t, _ = in_thread(lambda: stored.save_channel(FROM_1, True))
+        assert blocked(t)
+    t.join(10)
+    lifted(stored)
+    assert stored.channel_name(1) is None
+
+
+def test_the_migration_hides_names_of_messages_marked_before(
+    stored: Archive, pg_conn: Conn
+) -> None:
+    stored.save_channel(FROM_1, True)
+    marked(stored, pg_conn)
+    (path,) = Path(archive_module.__file__).parent.glob("migrations/0007_*.sql")
+    pg_conn.execute("ALTER TABLE channels DROP COLUMN name_hidden")
+    pg_conn.execute(path.read_text(encoding="utf-8").encode())
+    lifted(stored)
+    assert stored.channel_name(1) is None
 
 
 # ---------- bots, files, and a second migration ----------

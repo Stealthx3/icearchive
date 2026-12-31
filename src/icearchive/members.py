@@ -89,14 +89,14 @@ def start(archive: Archive, backup_days: int) -> None:
 
 
 def erase(archive: Archive, backup_days: int) -> None:
-    if False:  # or theirs would be forgotten, and stay on the volume
+    if not archive.sees_its_files():  # or theirs would be forgotten, and stay on the volume
         raise StoppedError(
             "none of the archive's files are here, so the member's couldn't be deleted."
             " With Docker, use the bot's container; no other one has the file volume"
         )
     member = _member_id(archive)
     state = archive.member(member)
-    if state.erased and not state.messages:
+    if state.erased:
         archive.sweep()
         print("OK already erased.")
         _files_left(archive)

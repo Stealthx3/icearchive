@@ -25,6 +25,7 @@ pytestmark = pytest.mark.pg
 SEEDS = range(40)
 STEPS = 70
 Scenario = Callable[[World, Member], None]
+TOLD = "shows version 0, but the archive was told of version 1"
 _reached: Counter[str] = Counter()
 _ran: set[int] = set()
 
@@ -197,7 +198,7 @@ def test_a_thread_named_after_words_that_were_replaced(world: World, sam: Member
 
 @not_built(
     "remember an edit that is refused for a wish",
-    "shows version 0, but the archive was told of version 1",
+    TOLD,
 )
 def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
@@ -212,7 +213,7 @@ def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> N
 
 @not_built(
     "remember an edit that is refused for a wish",
-    "shows version 0, but the archive was told of version 1",
+    TOLD,
 )
 def test_an_edit_while_out_that_is_read_before_the_first_event(world: World, sam: Member) -> None:
     """Found by the random steps. The reader is told of the edit while the first event waits."""
@@ -224,9 +225,7 @@ def test_an_edit_while_out_that_is_read_before_the_first_event(world: World, sam
     world.settle()
 
 
-@not_built(
-    "a margin for answers that lag", "shows version 0, but the archive was told of version 1"
-)
+@not_built("a margin for answers that lag", TOLD)
 def test_an_answer_that_lags(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()

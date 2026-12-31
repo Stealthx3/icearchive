@@ -460,8 +460,8 @@ class World:
         if len(present) == len(self.members) and chance.random() < 0.1:
             steps.append((3, lambda: self.erase(chance.choice(present))))
         steps.append((1, self.backup))
-        if self.has_backup and chance.random() < 0.3:
-            steps.append((2, self._restore_and_check))
+        if self.has_backup and chance.random() < 0.5:
+            steps.append((4, self._restore_and_check))
         weights, calls = zip(*steps, strict=True)
         chance.choices(calls, weights)[0]()
 

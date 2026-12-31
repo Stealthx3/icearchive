@@ -23,7 +23,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `early_edits` | Edits seen before their message was stored, sealed with the author's key | Sealed |
 | `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
 | `rights.withheld` | IDs of stored messages whose words their member replaced while opted out | No |
-| `rights.hidden_names` | IDs of threads whose name was hidden, and when, so that no older backup shows it again | No |
+| `rights.hidden_names` | IDs of threads whose name was hidden, how often, and the day, so that no older backup shows it again | No |
 | `rights.capture_gaps` | When a channel was off the list, in Discord's time | No |
 | `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |

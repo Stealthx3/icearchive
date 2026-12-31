@@ -1953,14 +1953,16 @@ class Archive:
         With neither, the mark stays.
 
         What is remembered about hidden thread names (migration 0011) ends likewise, counted from
-        when the name was hidden: every later backup knows that itself. It isn't in the result."""
+        the day the name was hidden: every later backup knows that itself. It isn't in the
+        result."""
         if backup_days < 1:
             raise ValueError("backups are kept for at least 1 day")
         kept = timedelta(days=backup_days) + BACKUP_MARGIN
         with self._write():
             self._execute(
                 "DELETE FROM rights.hidden_names WHERE"
-                " greatest(hidden_at, (SELECT max(restored_at) FROM restores)) < now() - %s",
+                " greatest(hidden_on::timestamp AT TIME ZONE 'UTC',"
+                " (SELECT max(restored_at) FROM restores)) < now() - %s",
                 (kept,),
             )
             return self._execute(

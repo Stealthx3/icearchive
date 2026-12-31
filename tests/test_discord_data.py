@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from icearchive.capture import discord_data as discord
+from icearchive.capture import source
 from icearchive.capture.source import (
     AttachmentLinkExpiredError,
     ChannelDeleted,
@@ -331,7 +332,7 @@ def test_other_servers(name: str) -> None:
 @pytest.mark.parametrize("more", [{}, {"guild_id": None}])
 def test_an_event_that_does_not_name_its_server(more: JSON) -> None:
     """The field is optional. A deletion must not get lost over that: its IDs exist only once, so
-    one from elsewhere removes nothing. Anything else is an error, and no silence."""
+    one from elsewhere removes nothing. Anything else is not understood, and never silence."""
     one = {"id": "7", "channel_id": "5", **more}
     assert discord.event("MESSAGE_DELETE", one, GUILD) == MessagesDeleted(5, (7,))
     many = {"ids": ["7", "8"], "channel_id": "5", **more}
@@ -340,8 +341,8 @@ def test_an_event_that_does_not_name_its_server(more: JSON) -> None:
     assert discord.event("THREAD_DELETE", {"id": "6", **more}, GUILD) == ChannelDeleted(6)
     when = "2025-03-01T13:00:00+00:00"
     for name in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
-        with pytest.raises(UnexpectedDataError, match="guild_id"):
-            discord.event(name, msg(edited_timestamp=when, **more), GUILD)
+        found = discord.event(name, msg(edited_timestamp=when, **more), GUILD)
+        assert found == source.NotUnderstood(GENERAL, (MID,), False, "no guild_id")
         # What only one member sees never names a server.
         assert discord.event(name, msg(flags=1 << 6, **more), GUILD) is None
 
@@ -372,10 +373,46 @@ def test_an_event_that_does_not_name_its_server(more: JSON) -> None:
 )
 def test_errors_quote_nobody(broken: JSON) -> None:
     with pytest.raises(UnexpectedDataError) as caught:
-        discord.event("MESSAGE_CREATE", of_guild(broken), GUILD)
+        discord.message(broken)
     assert OTHER not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__suppress_context__
+    found = discord.event("MESSAGE_CREATE", of_guild(broken), GUILD)
+    assert isinstance(found, source.NotUnderstood)
+    assert found.channel_id == GENERAL
+    assert OTHER not in repr(found)
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "channel_id", "ids", "deleted"),
+    [
+        ("MESSAGE_UPDATE", {"id": "7", "channel_id": "5", "edited_timestamp": "x"}, 5, (7,), False),
+        ("MESSAGE_CREATE", {"id": OTHER, "channel_id": "5"}, 5, (), False),
+        ("MESSAGE_CREATE", {"id": "7"}, None, (7,), False),
+        ("MESSAGE_DELETE", {"id": OTHER, "channel_id": "5"}, 5, (), True),
+        ("MESSAGE_DELETE", {"id": "7", "channel_id": None}, None, (7,), True),
+        ("MESSAGE_DELETE_BULK", {"channel_id": "5"}, 5, (), True),
+        ("MESSAGE_DELETE_BULK", {"ids": "78", "channel_id": "5"}, 5, (), True),
+        ("MESSAGE_DELETE_BULK", {"ids": ["7", OTHER]}, None, (7,), True),
+        ("CHANNEL_DELETE", {"id": OTHER}, None, (), True),
+        ("THREAD_DELETE", {}, None, (), True),
+    ],
+)
+def test_an_event_nobody_understands_says_what_it_can(
+    name: str, data: JSON, channel_id: int | None, ids: tuple[int, ...], deleted: bool
+) -> None:
+    """An error would only stop the stream. This tells whose check is owed."""
+    found = discord.event(name, of_guild(data), GUILD)
+    assert isinstance(found, source.NotUnderstood)
+    assert (found.channel_id, found.message_ids, found.deleted) == (channel_id, ids, deleted)
+    assert OTHER not in repr(found)
+
+
+def test_one_odd_id_in_a_bulk_deletion() -> None:
+    """The others are deleted at once. That something was missing isn't forgotten."""
+    odd = of_guild({"ids": ["7", OTHER, "8"], "channel_id": "5"})
+    found = discord.event("MESSAGE_DELETE_BULK", odd, GUILD)
+    assert found == source.MessagesDeleted(5, (7, 8), incomplete=True)
 
 
 # ---------- the intent, the time, and refusals ----------

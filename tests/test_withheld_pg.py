@@ -845,6 +845,21 @@ def test_a_thread_the_backup_does_not_hold(stored: Archive, pg_conn: Conn) -> No
     assert remembered(pg_conn) == []
 
 
+def test_the_count_goes_on_where_rights_left_off(stored: Archive, pg_conn: Conn) -> None:
+    """Hidden twice; then a restore without the thread, which is saved as new. A backup from
+    between the two hidings must still look older."""
+    hidden_without_mark(stored, pg_conn)
+    stored.save_channel(RENAMED, True)
+    between = backup(pg_conn)
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
+    restore(stored, pg_conn, None)
+    stored.save_channel(RENAMED, True)
+    assert hidings(pg_conn) == (3, 3)
+    restore(stored, pg_conn, between)
+    stored.save_channel(RENAMED, True)
+    assert stored.channel_name(1) is None
+
+
 @pytest.mark.parametrize("gone", ["renamed", "off the list", "deleted"])
 def test_the_name_is_remembered_when_it_leaves(stored: Archive, pg_conn: Conn, gone: str) -> None:
     before = hidden_without_mark(stored, pg_conn)

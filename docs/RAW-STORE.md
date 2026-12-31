@@ -98,7 +98,7 @@ change touches one place.
 | --- | --- | --- |
 | Edited messages: keep earlier versions? | No: only the latest text is kept. Earlier versions aren't archived | `capture.keep_edit_history` (false) |
 | An attachment removed by an edit | Removed here too, file included | `Archive._record_edit` |
-| An erased member mentioned in others' messages | Mentions are stored as keyed pseudonyms, never the ID or a name, so erasure breaks the link. Words of theirs that others quoted stay, as part of the other member's message | `Keyring.mention`, `Archive._pseudonymize` |
+| An erased member mentioned in others' messages | Mentions are stored as keyed pseudonyms, never the ID or a name, so erasure breaks the link inside the store. Someone holding both the secret pepper and the member's Discord ID could still recompute the pseudonym. Words of theirs that others quoted stay, as part of the other member's message | `Keyring.mention`, `pseudonymize` |
 | Bots and webhooks | Not captured: they can repost an excluded member's words | `capture.capture_bots` (false) |
 | Restoring an old backup | Exclusion lists live in the `rights` schema, backed up apart from the archive; the newest opt-out and erasure lists always win over a restored backup; capture never starts without them | *Backups*, `Archive.check_rights` |
 

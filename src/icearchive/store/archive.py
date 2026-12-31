@@ -100,6 +100,23 @@ def _json(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")
 
 
+def pseudonymize(keyring: Keyring, payload: dict[str, Any]) -> dict[str, Any]:
+    """Replace user mentions with keyed pseudonyms: in the text, in every string of the embeds, and
+    in the mention list."""
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return _USER_MENTION.sub(lambda m: f"<@~{keyring.mention(int(m.group(1)))}>", value)
+        if isinstance(value, dict):
+            return {clean(k): clean(v) for k, v in value.items()}
+        if isinstance(value, list | tuple):
+            return [clean(v) for v in value]
+        return value
+
+    mentions = [keyring.mention(int(i)) for i in payload.get("mentions", [])]
+    return {**{k: clean(v) for k, v in payload.items()}, "mentions": mentions}
+
+
 def _int32(value: int) -> int:
     v = (value ^ (value >> 32)) & 0xFFFFFFFF
     return v - (1 << 32) if v >= 1 << 31 else v
@@ -353,15 +370,6 @@ class Archive:
 
     # ---------- content ----------
 
-    def _pseudonymize(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Replace user mentions with keyed pseudonyms, in the text and the mention list."""
-        text = _USER_MENTION.sub(
-            lambda m: f"<@~{self.keyring.mention(int(m.group(1)))}>",
-            str(payload.get("content", "")),
-        )
-        mentions = [self.keyring.mention(int(i)) for i in payload.get("mentions", [])]
-        return {**payload, "content": text, "mentions": mentions}
-
     def _seal_revision(
         self,
         message_id: int,
@@ -371,7 +379,9 @@ class Archive:
         payload: dict[str, Any],
     ) -> None:
         sealed = crypto.seal(
-            key[1], _json(self._pseudonymize(payload)), f"message:{message_id}:{revision}".encode()
+            key[1],
+            _json(pseudonymize(self.keyring, payload)),
+            f"message:{message_id}:{revision}".encode(),
         )
         self.conn.execute(
             "INSERT INTO message_revisions (message_id, revision, edited_at, key_id, sealed)"

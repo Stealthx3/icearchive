@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from icearchive.store.archive import Keyring, snowflake_time
+from icearchive.store.archive import Keyring, pseudonymize, snowflake_time
 from tests.synthetic import ALEX, image, message
 
 
@@ -28,3 +28,17 @@ def test_mention_pseudonym_is_keyed_and_separate() -> None:
     assert a.mention(5) == a.mention(5)
     assert a.mention(5) != b.mention(5)
     assert a.mention(5) != a.author_hash(5).hex()[:32]
+
+
+def test_mentions_pseudonymized_everywhere_in_the_payload() -> None:
+    ring = Keyring("k", b"0" * 32, b"pepper-one-0123456789abcdef")
+    uid = ALEX.id
+    payload = {
+        "content": f"hi <@{uid}>",
+        "embeds": [{"description": f"by <@!{uid}>", "fields": [{"value": f"<@{uid}>", "n": 1}]}],
+        "mentions": [uid],
+    }
+    out = pseudonymize(ring, payload)
+    assert str(uid) not in repr(out)
+    assert out["embeds"][0]["fields"][0] == {"value": f"<@~{ring.mention(uid)}>", "n": 1}
+    assert out["mentions"] == [ring.mention(uid)]

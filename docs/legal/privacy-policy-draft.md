@@ -25,7 +25,8 @@ We don't collect messages from other channels, direct messages, messages posted 
 your server membership list, your presence or activity, or anything from other servers.
 
 When someone mentions you, we store the mention as a code that only the archive can link to you, never
-your ID or name. If you erase your data, nothing links that code to you any more. Your words that
+your ID or name. If you erase your data, the archive no longer holds anything that links that code to
+you; only someone with both the archive's secret key and your Discord ID could work it out. Your words that
 another member quoted in their own message stay, as part of their message.
 
 ## Why

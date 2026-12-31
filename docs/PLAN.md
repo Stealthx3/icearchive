@@ -139,17 +139,30 @@ too ([design](design/live-engine.md)).
       Until then a mark can outlive its member's erasure. The privacy policy draft says how long it can stay.
 - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
-      report). If system messages such as "joined the server" make it nearly every page, tell by the message
-      type which ones are blank by nature, and ask only for the others.
+      report). Those that Discord writes itself, such as "joined the server", no longer count.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
-- [ ] Later: remember a refused message's ID; read the cursor again after claiming the reader's lock on a new
+- [ ] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
+- [ ] Before any member's real message, too: **a refused message is remembered.** Its ID is stored in the step that
+      moves the cursor, and every report names it until the message is stored. Malformed messages in a row count
+      across pages and channels. An entry without an ID in the list of channels doesn't end the run; no channel
+      counts as deleted in that run.
+- [ ] With the check: a stored message whose newer version is malformed leaves its channel owed a check, and its
+      text isn't shown until that is done. IDs of malformed messages count as present.
+- [ ] Later: read the cursor again after claiming the reader's lock on a new
       connection; a test that a stopped migration leaves nothing behind.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
+- [x] Discord's data turned into the archive's records (`icearchive.capture.discord_data`), from its public
+      documentation and made-up examples; no connection, no token.
+- [ ] The adapter requests the message content intent when it connects. `may_see_content` reads only the switch in the
+      Developer Portal; without the request, live events could come blank while the switch is on.
+- [ ] Later, if the owner wants them: polls, with the same rules as any text (the question is its author's words);
+      stickers and buttons. Until then the archive says only that one was there. They can still be read while they
+      exist on Discord.
 - [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)
       [assumption]. Runs only once the Discord application and test server exist. It checks the history
       permission itself: without it Discord returns an empty page, not an error (checked in Discord's
@@ -197,6 +210,8 @@ restore that backup with the newest rights backup. The member's rows and files a
 
 **Goal.** Yearly books from the raw store, with media and volumes, valid under EPUBCheck.
 
+- [ ] What a message held and the archive doesn't keep is named in its place: "forwarded message", "poll".
+      A note that a thread was started or renamed takes the name from `channel_name`; the message itself has none.
 - [ ] A withheld message (`read_message` says so) is shown like a removed one.
 - [ ] Glacier first, then Chat, Paperback, Yearbook, Transcript and Gallery.
 - [ ] Media inside the book; volumes when a year is too large [assumption: size threshold set here].

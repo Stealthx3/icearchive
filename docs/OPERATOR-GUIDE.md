@@ -30,6 +30,8 @@ old ones. After they come back, editing the message once more brings it back.
   channel with its public threads; ask for the channel, not for such a thread. There is no command for that yet.
 - **A private thread** is captured only if you list its own ID.
 - **A channel the bot can't see at all** is reported as missing, not as unreadable.
+- **If a report counts refused messages, malformed channels or new fields**, Discord probably changed something. The
+  messages aren't in the archive. Report it to the developer; nothing in the report holds anybody's words.
 
 ## What is deleted on Discord
 

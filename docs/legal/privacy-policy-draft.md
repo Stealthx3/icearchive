@@ -16,7 +16,8 @@ ebooks for the server's members. Contact for anything in this policy: [role cont
 
 From the channels the server's admins choose to archive, and only those:
 
-- your messages: text, replies, embeds, stickers and attachments (images and files). When you edit a
+- your messages: text, replies, embeds and attachments (images and files). Of forwarded messages, polls, stickers
+  and buttons we keep only that there was one, not what it said. When you edit a
   message, we keep only the latest version; an attachment you remove in an edit is removed here too;
 - the time of each message and its channel;
 - your Discord user ID, user name, display name and avatar, as they appear with your messages.

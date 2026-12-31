@@ -9,6 +9,7 @@ no member's words.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -39,6 +40,41 @@ class Attachment:
     height: int | None = None
 
 
+# Kinds that Discord writes itself. Nothing a member wrote is kept of them: a blank one is missing
+# nothing.
+BLANK_BY_NATURE = frozenset(
+    {
+        "auto_moderation_action",
+        "channel_name_change",
+        "channel_pinned_message",
+        "guild_boost",
+        "guild_boost_tier_1",
+        "guild_boost_tier_2",
+        "guild_boost_tier_3",
+        "thread_created",
+        "thread_starter_message",
+        "user_join",
+    }
+)
+# What a message can hold that the archive doesn't keep. A book names it in its place.
+FORWARD, POLL, STICKER, BUTTONS = "forwarded message", "poll", "sticker", "buttons"
+# Discord leaves these out without the message content intent; where one is, the intent was there.
+_PROVES_INTENT = frozenset({POLL, BUTTONS})
+
+
+def is_blank(payload: Mapping[str, Any], has_files: bool, kind: str = "default") -> bool:
+    """Neither text, embeds nor files, where there could be some. Discord sends messages like this
+    when the bot lacks the message content intent, so nothing may be concluded from it. The one
+    place that decides, for capture and for the store."""
+    return not (
+        payload.get("content")
+        or payload.get("embeds")
+        or has_files
+        or kind in BLANK_BY_NATURE
+        or _PROVES_INTENT.intersection(payload.get("left_out", ()))
+    )
+
+
 @dataclass(frozen=True)
 class Message:
     id: int
@@ -53,20 +89,21 @@ class Message:
     embeds: tuple[dict[str, Any], ...] = field(default=(), repr=False)
     mentions: tuple[int, ...] = field(default=(), repr=False)
     attachments: tuple[Attachment, ...] = field(default=())
+    left_out: tuple[str, ...] = ()  # what was there and isn't kept, by kind, without its words
+    unknown_fields: tuple[str, ...] = ()  # Discord's names for what we don't know; for the report
 
     @property
     def is_blank(self) -> bool:
-        """Neither text, embeds nor files. Discord sends messages like this when the bot lacks the
-        message content intent, so nothing may be concluded from it."""
-        return not (self.content or self.embeds or self.attachments)
+        return is_blank(self.payload(), bool(self.attachments), self.kind)
 
     def payload(self) -> dict[str, Any]:
         """The member content that is sealed: everything a book shows, nothing else."""
-        return {
+        payload = {
             "content": self.content,
             "embeds": list(self.embeds),
             "mentions": list(self.mentions),
         }
+        return {**payload, "left_out": list(self.left_out)} if self.left_out else payload
 
 
 @dataclass(frozen=True)

@@ -50,7 +50,10 @@ class RawSource(FixtureSource):
         return discord.messages([self._raw(m) for m in page])
 
     def _raw_channel(self, c: Channel) -> dict[str, Any]:
-        raw = {"id": str(c.id), "type": 0, "name": c.name, "parent_id": None}
+        raw: dict[str, Any] = {"id": str(c.id), "type": 0, "name": c.name, "parent_id": None}
+        if c.is_thread:
+            raw |= {"type": 12 if c.private else 11, "parent_id": str(c.parent_id)}
+            raw["owner_id"] = str(c.owner_id)
         if c.id in self.spoiled:
             del raw["name"]
         return raw

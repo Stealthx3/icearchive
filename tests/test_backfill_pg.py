@@ -1718,11 +1718,15 @@ def test_one_odd_message_is_counted_and_passed(archive: Archive, start: Runner) 
     assert_complete(archive, server, MEDIA)
 
 
-def test_three_odd_messages_on_a_page_stop_the_channel(archive: Archive, start: Runner) -> None:
+def test_three_odd_messages_on_a_page_stop_the_channel(
+    archive: Archive, start: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
     """Then it is rather Discord's format that changed, and the cursor would pass everything."""
     server = raw_server()
-    spoil(server, GENERAL, 1, 3, 5)
+    odd = spoil(server, GENERAL, 1, 3, 5)
     report = start(server, (GENERAL, MEDIA))
+    for mid in odd:  # which ones and why: what the operator has to pass on
+        assert f"message {mid} can't be understood: no mentions" in caplog.text
     assert report.ended_early is None
     assert report.channels == {GENERAL: Outcome.FAILED, MEDIA: Outcome.FINISHED}
     assert report.messages_refused == {GENERAL: 3}
@@ -1730,6 +1734,20 @@ def test_three_odd_messages_on_a_page_stop_the_channel(archive: Archive, start: 
     assert archive.cursor(GENERAL).oldest is None
     server.spoiled.clear()
     start(server, (GENERAL, MEDIA))
+    assert_complete(archive, server)
+
+
+def test_three_odd_messages_while_catching_up(archive: Archive, start: Runner) -> None:
+    server = raw_server(GENERAL_CH)
+    start(server)
+    before = archive.cursor(GENERAL)
+    for n in (7, 8, 9, 10):
+        server.post(message(odd_id(GENERAL, n)))
+    spoil(server, GENERAL, 7, 8, 9)
+    assert start(server).channels == {GENERAL: Outcome.FAILED}
+    assert archive.cursor(GENERAL) == before
+    server.spoiled.clear()
+    start(server)
     assert_complete(archive, server)
 
 
@@ -1758,6 +1776,17 @@ def test_an_odd_channel_in_the_list(archive: Archive, start: Runner) -> None:
     assert report.missing == ()
     assert len(archive.stored_ids(GENERAL)) == 6
     assert_complete(archive, server, MEDIA)
+
+
+@pytest.mark.parametrize("listed", [(GENERAL, MEDIA), (MEDIA, THREAD.id)])
+def test_the_threads_of_an_odd_channel(start: Runner, listed: tuple[int, ...]) -> None:
+    """Discord shows them, so they aren't missing; without their channel they can't be stored."""
+    server = raw_server(GENERAL_CH, MEDIA_CH, THREAD, PRIVATE)
+    server.spoiled.add(GENERAL)
+    report = start(server, listed)
+    assert report.missing == ()
+    odd = {GENERAL, THREAD.id} & {*listed, THREAD.id}
+    assert report.channels == {MEDIA: Outcome.FINISHED, **dict.fromkeys(odd, Outcome.FAILED)}
 
 
 def test_a_gone_channel_that_is_oddly_listed_stays(archive: Archive, start: Runner) -> None:

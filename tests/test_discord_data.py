@@ -190,17 +190,36 @@ def test_a_polls_result_quotes_the_poll() -> None:
     ]
     link = {"type": "link", "url": "https://example.com"}
     result = {"type": "poll_result", "fields": fields}
-    got = discord.message(msg(type=46, content="", embeds=[result, link]))
-    assert got.embeds == (link,)
-    assert got.left_out == ("poll",)
-    assert OTHER not in str(got.payload())
-    assert not got.is_blank
+    anywhere = discord.message(msg(embeds=[result, link]))
+    assert anywhere.embeds == (link,)
+    assert anywhere.left_out == ("poll",)
+    more = {"mentions": [user(SAM)], "attachments": [file(description=OTHER)]}
+    for embeds in ([result, link], []):  # without the intent there are none
+        got = discord.message(msg(type=46, content=OTHER, embeds=embeds, **more))
+        assert got.payload() == {**NOTHING, "left_out": ["poll"]}
+        assert got.attachments == ()
+        assert not got.is_blank
+
+
+NOTHING = {"content": "", "embeds": [], "mentions": []}
 
 
 def test_what_auto_moderation_blocked_is_not_kept() -> None:
     alert = {"type": "auto_moderation_message", "description": OTHER}
-    got = discord.message(msg(type=24, content="", embeds=[alert]))
-    assert OTHER not in str(got.payload())
+    more = {"mentions": [user(SAM)], "attachments": [file(description=OTHER)]}
+    got = discord.message(msg(type=24, content=OTHER, embeds=[alert], **more))
+    assert got.payload() == NOTHING
+    assert got.attachments == ()
+    assert not got.is_blank  # nothing of it is kept, so nothing can be missing
+
+
+@pytest.mark.parametrize("kind", ["18", 18.0, True, None])
+def test_a_type_is_a_whole_number(kind: object) -> None:
+    """Anything else would get past the rules for its kind, and a channel would seem to be gone."""
+    with pytest.raises(UnexpectedDataError):
+        discord.message(msg(type=kind, content=OTHER))
+    with pytest.raises(UnexpectedDataError):
+        discord.channel({**raw_channel(0), "type": kind}, GUILD)
 
 
 def test_new_fields_are_named_and_never_quoted() -> None:

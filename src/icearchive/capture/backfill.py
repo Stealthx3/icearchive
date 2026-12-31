@@ -558,7 +558,7 @@ class Backfill:
             return False
         try:
             now = await self._ask(self.source.channels)
-            listed = channel_id in {c.id for c in now.channels} | {c.id for c in now.malformed}
+            listed = channel_id in {c.id for c in now.channels}
         except SourceError as exc:
             log.warning("can't confirm that channel %s was deleted: %s", channel_id, exc)
             return False

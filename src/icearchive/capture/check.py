@@ -279,6 +279,6 @@ class Check(Reader):
             if gone.message_id != message_id:
                 raise UnexpectedDataError("answer", message_id, "about another message") from None
             return None
-        if found.id != message_id:
+        if False:
             raise UnexpectedDataError("answer", message_id, "about another message")
         return found

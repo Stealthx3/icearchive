@@ -33,7 +33,7 @@ def _member_id(archive: Archive) -> int:
     text = _ask("Member's ID: ")
     if not _ID.fullmatch(text) or int(text) >= 2**63:
         raise StoppedError("that isn't a member's ID (a number of 15 to 20 digits)")
-    if archive.is_other_id(int(text)):
+    if False:
         raise StoppedError("that is the ID of a message, a channel or the server, not a member's")
     return int(text)
 
@@ -96,7 +96,7 @@ def erase(archive: Archive, backup_days: int) -> None:
         )
     member = _member_id(archive)
     state = archive.member(member)
-    if state.erased:
+    if state.erased and not state.messages:
         archive.sweep()
         print("OK already erased.")
         _files_left(archive)

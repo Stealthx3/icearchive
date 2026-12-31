@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import Any
 
 import pytest
 
@@ -18,6 +19,7 @@ from icearchive.capture.source import (
     MessageGoneError,
     RateLimitedError,
     SourceUnavailableError,
+    UnexpectedDataError,
 )
 from icearchive.model import Channel, Message
 from icearchive.store.archive import Archive, StoreError
@@ -298,6 +300,36 @@ def test_an_outage_ends_the_pass(archive: Archive, start: Runner, check: CheckRu
     assert owed(archive, MEDIA)
 
 
+def test_an_odd_answer_is_not_an_outage(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    """Discord answers, so only the one channel fails."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(21, channel=MEDIA))
+    start(server, (GENERAL, MEDIA))
+    for n in range(MAX_TRIES):
+        server.fail(server.requests + FIRST_PAGE + n, SourceUnavailableError(503))
+    about_the_server = server.requests + FIRST_PAGE + MAX_TRIES
+    server.fail(about_the_server, UnexpectedDataError("guild", GUILD, "odd"))
+    report = check(server, (GENERAL, MEDIA))
+    assert report.ended_early is None
+    assert report.channels == {GENERAL: Outcome.FAILED, MEDIA: Outcome.FINISHED}
+
+
+def test_the_first_message_of_an_empty_channel(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    """The backfill found nothing. Then a message came that couldn't be stored."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    start(server, (GENERAL, MEDIA))
+    cursor = archive.cursor(MEDIA)
+    assert (cursor.oldest, cursor.backfill_done) == (None, True)
+    server.post(message(21, channel=MEDIA))
+    Checks(archive).owe([MEDIA])
+    check(server, (GENERAL, MEDIA))
+    assert archive.stored_ids(MEDIA) == [21]
+
+
 @pytest.mark.parametrize("request_no", [None, 1, 2, FIRST_PAGE, FIRST_PAGE + 1])
 def test_without_the_intent_nothing_is_lost(
     archive: Archive, start: Runner, check: CheckRunner, request_no: int | None
@@ -560,16 +592,18 @@ def test_an_erasure_during_a_check(archive: Archive, start: Runner, check: Check
     assert archive.stored_ids(GENERAL) == [2, 4, 6]  # Alex's
 
 
+@pytest.mark.parametrize("listed", [(GENERAL,), ()], ids=["on the list", "off the list"])
 def test_a_thread_renamed_to_words_that_are_withheld_later(
-    archive: Archive, start: Runner, check: CheckRunner
+    archive: Archive, start: Runner, check: CheckRunner, listed: tuple[int, ...]
 ) -> None:
     """During the stop a thread got its message's words as a name, and then the message's member
     opted out and edited it. The new name must be stored before the message is compared, or it
-    looks like a rename that came after."""
+    looks like a rename that came after. Off the list, the backfill is what stores it later."""
     thread = Channel(1, GUILD, "plan", "thread", GENERAL, private=False, owner_id=ROBIN.id)
     server = make_server(GENERAL_CH, thread)
     server.post(message(50, author=ROBIN, channel=1))
     start(server)
+    start(server, listed)
     assert archive.channel_name(1) == "plan"
     first = server.current(GENERAL)[0]
     assert first.author == SAM
@@ -578,13 +612,44 @@ def test_a_thread_renamed_to_words_that_are_withheld_later(
     server.edit(first, "new words")
     # Really a channel's ID is lower than its threads', so its check comes first. Not here.
     Checks(archive).owe([GENERAL])
-    check(server)
+    check(server, listed)
+    start(server, listed)
     assert archive.read_message(1) == {"withheld": True}
     archive.opt_in(SAM.id)
     server.edit(first, "newer words", at=datetime.now(UTC) + timedelta(minutes=1))
-    check(server)
+    check(server, listed)
     assert contents(archive, GENERAL)[1] == "newer words"
     assert archive.channel_name(1) is None
+
+
+def test_a_name_that_could_not_be_stored(
+    archive: Archive, start: Runner, check: CheckRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Then its message mustn't be compared either, nor the thread."""
+    server = make_server(GENERAL_CH, THREAD, MEDIA_CH)
+    server.post(message(50, author=ROBIN, channel=THREAD.id))
+    server.post(message(21, channel=MEDIA))
+    start(server, (GENERAL, MEDIA))
+    save = Archive.save_channel
+
+    def refuse(self: Archive, channel: Channel, *args: Any, **kwargs: Any) -> Any:
+        if channel.id == THREAD.id:
+            raise StoreError("database error 42501", "42501")
+        return save(self, channel, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "save_channel", refuse)
+        report = check(server, (GENERAL, MEDIA))
+    assert report.channels == {
+        GENERAL: Outcome.FAILED,
+        THREAD.id: Outcome.FAILED,
+        MEDIA: Outcome.FINISHED,
+    }
+    assert owed(archive)
+    assert owed(archive, THREAD.id)
+    check(server, (GENERAL, MEDIA))
+    assert not owed(archive)
+    assert not owed(archive, THREAD.id)
 
 
 # ---------- after a restore ----------

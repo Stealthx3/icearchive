@@ -70,7 +70,7 @@ when the mark is gone. Only the thread's row in the archive says so, and a backu
 | --- | --- | --- |
 | before it was hidden | no time, or an earlier one | is hidden again, until the check finds that the thread has another name |
 | after that, before a rename | the time | is hidden; the row says so itself |
-| after the rename | the time | shows once the check is done |
+| after the rename | the time | shows once the check is done, and its message is no longer marked |
 | before the thread was stored | no row | is hidden when the thread is saved again, until it is renamed |
 
 **When it ends:** every backup from after the name was hidden knows that itself. So a row is needed only as long as an

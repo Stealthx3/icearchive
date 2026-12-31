@@ -698,9 +698,6 @@ def remembered(conn: Conn) -> list[int]:
     return [thread_id for (thread_id,) in rows]
 
 
-RENAMED = replace(FROM_1, name="Lunch")
-
-
 def hidden_without_mark(archive: Archive, conn: Conn) -> tuple[Any, ...] | None:
     """Return the backup from before the name was hidden. The mark is gone since."""
     archive.save_channel(FROM_1, True)
@@ -718,7 +715,7 @@ def test_a_backup_from_before_the_name_was_hidden(stored: Archive, pg_conn: Conn
     stored.save_channel(FROM_1, True)  # Discord still has the same name
     assert stored.channel_name(1) is None
     stored.save_channel(RENAMED, True)
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
 
 
 def test_that_backup_after_the_thread_was_renamed(stored: Archive, pg_conn: Conn) -> None:
@@ -727,7 +724,7 @@ def test_that_backup_after_the_thread_was_renamed(stored: Archive, pg_conn: Conn
     restore(stored, pg_conn, before)
     assert stored.channel_name(1) is None
     stored.save_channel(RENAMED, True)
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
 
 
 def test_a_backup_from_after_the_rename_keeps_its_name(stored: Archive, pg_conn: Conn) -> None:
@@ -735,7 +732,7 @@ def test_a_backup_from_after_the_rename_keeps_its_name(stored: Archive, pg_conn:
     hidden_without_mark(stored, pg_conn)
     stored.save_channel(RENAMED, True)
     restore(stored, pg_conn, backup(pg_conn))
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
 
 
 def test_that_name_also_stays_while_the_mark_is_there(stored: Archive, pg_conn: Conn) -> None:
@@ -744,7 +741,8 @@ def test_that_name_also_stays_while_the_mark_is_there(stored: Archive, pg_conn: 
     stored.save_channel(RENAMED, True)
     restore(stored, pg_conn, backup(pg_conn))
     assert marks(pg_conn) == [1]
-    assert stored.channel_name(1) == "Lunch"
+    lifted(stored)  # until then no name is shown at all
+    assert stored.channel_name(1) == "something else"
 
 
 def test_a_backup_from_between_hiding_and_renaming(stored: Archive, pg_conn: Conn) -> None:
@@ -754,9 +752,9 @@ def test_a_backup_from_between_hiding_and_renaming(stored: Archive, pg_conn: Con
     restore(stored, pg_conn, between)
     assert stored.channel_name(1) is None
     stored.save_channel(RENAMED, True)
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
     restore(stored, pg_conn, backup(pg_conn))
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
 
 
 def test_an_old_backup_and_then_a_new_one(stored: Archive, pg_conn: Conn) -> None:
@@ -765,7 +763,7 @@ def test_an_old_backup_and_then_a_new_one(stored: Archive, pg_conn: Conn) -> Non
     stored.save_channel(RENAMED, True)
     after = backup(pg_conn)
     restore(stored, pg_conn, after)
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
     restore(stored, pg_conn, before)
     assert stored.channel_name(1) is None
 
@@ -789,7 +787,7 @@ def test_a_thread_the_backup_does_not_hold(stored: Archive, pg_conn: Conn) -> No
     stored.save_channel(FROM_1, True)
     assert stored.channel_name(1) is None
     stored.save_channel(RENAMED, True)
-    assert stored.channel_name(1) == "Lunch"
+    assert stored.channel_name(1) == "something else"
     pg_conn.execute("UPDATE rights.hidden_names SET hidden_at = now() - interval '39 days'")
     pg_conn.execute("UPDATE restores SET restored_at = now() - interval '39 days'")
     stored.expire_marks(35)

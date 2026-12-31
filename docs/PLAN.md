@@ -179,16 +179,14 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [x] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
         stays hidden. After a restore the stored name may be an old one.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
-  - [ ] The [design](design/live-capture.md) is reviewed. Where it differs from the points below, it counts.
+  - [x] The [design](design/live-capture.md) is reviewed. Where it differs from the points below, it counts.
+  - [ ] The test against a model of what may be shown, first against the store alone.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
   - [ ] A check is owed at the program's start and at a gap, not at every pass: `owe()` moves out of `Check`.
-  - [ ] **Before live events:** a thread's name has a time of its own, "name read at", from the database's clock, taken
-        before the list of channels is asked for. An older reading never changes a name, nor counts as a rename. A
-        thread event brings no name of its own, because it may have waited; it triggers a fresh reading. (`listed_at`
-        isn't enough: events don't set it, and it decides about gaps.)
+  - [ ] **Before live events:** thread names go by the count of hidings, as in the design (instead of a time).
   - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
         in `due()`, which would otherwise stay first.
   - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to

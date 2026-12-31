@@ -30,7 +30,9 @@ CREATE TABLE rights.key_checks (
 CREATE TABLE early_deletions (
     message_id      bigint      PRIMARY KEY CHECK (message_id > 0),
     channel_id      bigint      NOT NULL,
-    reason          text        NOT NULL,
+    reason          text        NOT NULL CHECK (reason IN
+                        ('deleted_on_discord', 'member_request', 'member_erasure',
+                         'moderator', 'retention')),   -- as in redactions, which it becomes
     seen_at         timestamptz NOT NULL DEFAULT now()
 );
 

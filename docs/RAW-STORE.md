@@ -148,6 +148,12 @@ Rules:
   created after that keystore dump is lost, along with the content sealed under it. Take the keystore
   dump at least as often as the archive dump.
 
+- `icearchive rights init` refuses a store that already holds data but has no exclusion lists, and says to
+  restore the newest rights backup.
+- A restored archive still holds the rows of members erased since that backup, and single messages
+  deleted since. The erasures must be applied again before capture starts (Phase 3's restore command,
+  not built yet). Single deletions can't be: the backup's lifetime bounds how long that lasts.
+
 **What an erasure reaches, and when:**
 
 | After | Gone |

@@ -66,8 +66,13 @@ else: no advertising, no profiling, no training of AI models, no sale.
 As long as the server keeps the archive, unless a channel has a shorter retention period [list, if any].
 If the archive closes, every key is destroyed and the archive deleted.
 
-If the archive is ever restored from a backup, the newest list of members who opted out or erased their
-data always applies, so a restore never brings back what you removed.
+Backups are kept for [35] days. If the archive is ever restored from one:
+
+- the newest list of members who opted out or erased their data always applies: opted-out members aren't
+  archived again, and erased members' data is removed again before the archive starts;
+- a single message you deleted after that backup was made can come back, because the backup still holds
+  it. [Owner: how members are told about a restore, so they can delete such a message again.] Once the
+  backup is [35] days old it's gone, and so is that copy.
 
 ## Children
 

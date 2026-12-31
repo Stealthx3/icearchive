@@ -51,6 +51,7 @@ DISCORD_EPOCH_MS = 1_420_070_400_000
 _MEMBER_LOCK = 0x1CEA_0001
 _MESSAGE_LOCK = 0x1CEA_0002
 _PEPPER_CHECK = b"icearchive:pepper-check:v1"
+_RESTORE_RIGHTS = "restore the newest rights backup (the `rights` schema) before capture"
 _USER_MENTION = re.compile(r"<@!?(\d{15,21})>")
 
 
@@ -102,7 +103,11 @@ def _json(value: Any) -> bytes:
 
 def pseudonymize(keyring: Keyring, payload: dict[str, Any]) -> dict[str, Any]:
     """Replace user mentions with keyed pseudonyms: in the text, in every string of the embeds, and
-    in the mention list."""
+    in the mention list.
+
+    Called once, on entry to :meth:`Archive.save_message` and :meth:`Archive.save_edit`, so nothing
+    is ever sealed with a member's ID in it, an early edit included.
+    """
 
     def clean(value: Any) -> Any:
         if isinstance(value, str):
@@ -154,9 +159,20 @@ class Archive:
     def initialize_rights(conn: psycopg.Connection[tuple[Any, ...]], keyring: Keyring) -> bool:
         """Record the pepper's and the KEK's check values once (``icearchive rights init``).
 
-        Returns True if it recorded them now, False if they were there and match. Refuses if the
-        exclusion lists hold entries but no check values (a restored or mixed-up store).
+        Returns True if it recorded them now, False if they were there and match. Refuses when the
+        check values are missing but the store isn't new: the exclusion lists hold entries, or the
+        archive holds data (restored without its rights backup). Starting then would capture erased
+        and opted-out members again.
         """
+        try:
+            return Archive._initialize_rights(conn, keyring)
+        except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
+            raise RightsNotReadyError(f"the rights schema is missing; {_RESTORE_RIGHTS}") from None
+        except psycopg.Error as exc:
+            raise StoreError(f"database error {exc.sqlstate}") from None
+
+    @staticmethod
+    def _initialize_rights(conn: psycopg.Connection[tuple[Any, ...]], keyring: Keyring) -> bool:
         with conn.transaction():
             rows = {
                 str(r[0]): bytes(r[1])
@@ -171,7 +187,15 @@ class Archive:
             ).fetchone()
             if listed and listed[0]:
                 raise RightsNotReadyError(
-                    "exclusion lists exist without check values; restore the rights backup"
+                    f"exclusion lists exist without check values; {_RESTORE_RIGHTS}"
+                )
+            used = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM authors) OR EXISTS (SELECT 1 FROM messages)"
+                " OR EXISTS (SELECT 1 FROM redactions)"
+            ).fetchone()
+            if used and used[0]:
+                raise RightsNotReadyError(
+                    f"the archive holds data but its exclusion lists are gone; {_RESTORE_RIGHTS}"
                 )
             conn.execute(
                 "INSERT INTO rights.key_checks (name, value) VALUES ('pepper', %s), (%s, %s)",
@@ -387,7 +411,7 @@ class Archive:
     ) -> None:
         sealed = crypto.seal(
             key[1],
-            _json(pseudonymize(self.keyring, payload)),
+            _json(payload),
             f"message:{message_id}:{revision}".encode(),
         )
         self._execute(
@@ -450,6 +474,7 @@ class Archive:
             raise ValueError("source is 'backfill' or 'live'")
         if self.is_excluded(msg.author.id):  # cheap early exit; the check that counts is below
             return False
+        payload = pseudonymize(self.keyring, msg.payload())  # once, before anything is sealed
         written: list[str] = []
         stored = False
         try:
@@ -480,7 +505,7 @@ class Archive:
                 ).fetchone()
                 if row is None:
                     return False
-                self._seal_revision(msg.id, 0, None, key, msg.payload())
+                self._seal_revision(msg.id, 0, None, key, payload)
                 for att in msg.attachments:
                     data = (attachment_data or {}).get(att.id)
                     self._insert_attachment(msg.id, att, key, data, written)
@@ -585,6 +610,7 @@ class Archive:
         """
         if self.is_excluded(author.id):
             return False
+        payload = pseudonymize(self.keyring, payload)  # once, before anything is sealed
         with self._write():
             if not self._admit(author):
                 return False

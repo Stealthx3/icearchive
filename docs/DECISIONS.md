@@ -54,3 +54,4 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Mentions of members are stored as keyed pseudonyms that erasure breaks; words of an erased member that others quoted stay, as part of the other member's message (owner)
 - **2026-12-31** · decision · Bot and webhook messages aren't captured (owner)
 - **2026-12-31** · decision · The newest opt-out and erasure lists always win over a restored backup; capture never starts without them (owner)
+- **2026-12-31** · decision · After the second review of icearchive#4: mentions become pseudonyms once, on entry, so an early edit never holds a member's ID; `rights init` refuses a store that holds data without its exclusion lists; a restore must erase listed members again before capture starts (Phase 3) (by claude)

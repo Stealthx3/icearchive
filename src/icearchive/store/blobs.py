@@ -14,7 +14,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-_BLOB = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})\.bin$")
+_BLOB = re.compile(r"([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})\.bin")
 
 
 class BlobError(Exception):
@@ -26,7 +26,7 @@ class BlobStore:
         self.root = root
 
     def _resolve(self, rel: str) -> Path:
-        m = _BLOB.match(rel)
+        m = _BLOB.fullmatch(rel)
         if m is None or not m.group(3).startswith(m.group(1) + m.group(2)):
             raise BlobError("not a blob path")
         return self.root / m.group(1) / m.group(2) / f"{m.group(3)}.bin"
@@ -67,7 +67,7 @@ class BlobStore:
             return 0
         for path in self.root.glob("*/*/*"):
             rel = path.relative_to(self.root).as_posix()
-            is_blob = _BLOB.match(rel) is not None
+            is_blob = _BLOB.fullmatch(rel) is not None
             is_tmp = ".tmp" in path.name
             if not (is_blob or is_tmp) or (is_blob and rel in referenced):
                 continue

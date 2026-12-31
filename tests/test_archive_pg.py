@@ -171,7 +171,7 @@ def test_rights_init_is_idempotent_and_refuses_lists_without_checks(
         Archive.initialize_rights(pg_conn, KEYRING)
 
 
-@pytest.mark.parametrize("left", ["messages", "authors", "redactions"])
+@pytest.mark.parametrize("left", ["messages", "authors", "redactions", "no schema"])
 def test_rights_init_refuses_an_archive_that_lost_its_lists(
     archive: Archive, pg_conn: Conn, left: str
 ) -> None:
@@ -182,11 +182,13 @@ def test_rights_init_refuses_an_archive_that_lost_its_lists(
         archive.save_message(message(1, author=ROBIN), "live")
     if left == "redactions":
         archive.erase(ROBIN.id)
-    for table in ("key_checks", "erasures", "opt_outs"):
-        pg_conn.execute(sql.SQL("DELETE FROM rights.{}").format(sql.Identifier(table)))
+    if left == "no schema":  # what a restored archive dump looks like
+        pg_conn.execute("DROP SCHEMA rights CASCADE")
+    else:
+        for table in ("key_checks", "erasures", "opt_outs"):
+            pg_conn.execute(sql.SQL("DELETE FROM rights.{}").format(sql.Identifier(table)))
     with pytest.raises(RightsNotReadyError, match="newest rights backup"):
         Archive.initialize_rights(pg_conn, KEYRING)
-    assert count(pg_conn, "SELECT count(*) FROM rights.key_checks") == 0
 
 
 # ---------- exclusions ----------

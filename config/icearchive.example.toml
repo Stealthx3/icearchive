@@ -27,3 +27,6 @@ blob_dir = "/var/lib/icearchive/blobs" # sealed attachments
 keep_edit_history = false              # keep only the latest version of an edited message
 capture_bots = false                   # bots and webhooks can repost an excluded member's words
 max_attachment_mb = 100                # larger files keep their metadata only
+
+[backups]
+archive_days = 35                      # how long archive backups are really kept; never less than that

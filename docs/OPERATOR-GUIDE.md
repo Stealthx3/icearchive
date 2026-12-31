@@ -41,6 +41,13 @@ old ones. After they come back, editing the message once more brings it back.
 member deletes a single message there, in any channel, on the list or not. That comes with the live engine, and
 members' real messages aren't read before the check that finds such deletions exists and is tested.
 
+## Backups
+
+Set `[backups] archive_days` to how long your backup service really keeps the archive's backups, **before the first
+real message**. The archive uses it to decide when it may forget that a message must not come back. If the number is
+too small, a restore can show words that a member has replaced. Raising it later doesn't bring back marks that already
+ended. Lower it only once the older backups are gone.
+
 ## What a run needs
 
 - The bot's **message content intent**. Without it a run reads nothing. If you switch it off

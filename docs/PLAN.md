@@ -134,17 +134,18 @@ too ([design](design/live-engine.md)).
   - [x] If the intent is lost during a run, nothing is stored empty, and no cursor or gap passes it.
 - [x] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
       opt-out appears nowhere from then on.
-- [ ] Before any member's real message (its own PR): the archive backups' lifetime becomes a setting (35 days), and
-      a daily job deletes the marks of withheld messages that were removed longer ago than that plus a day.
-      Until then a mark can outlive its member's erasure. The privacy policy draft says how long it can stay.
+- [x] Before any member's real message (its own PR): the archive backups' lifetime is a setting (35 days), and
+      `Archive.expire_marks` deletes the marks of withheld messages that no backup can bring back any more
+      ([design](design/marks-and-restores.md)). The privacy policy draft says how long they stay.
+- [ ] The engine's schedule runs `expire_marks` daily, with the days from the settings.
 - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
       report). Those that Discord writes itself, such as "joined the server", no longer count.
 - [x] The store part for checks (migration 0009): which channel is owed a comparison with Discord, since when, and
       how far it has come.
 - [ ] The check after a stop, on the fixture source.
-- [ ] After an archive backup is restored, every channel owes a check before anything is printed: the restored
-      rows say what was owed back then.
+- [x] After an archive backup is restored, every channel owes a check and is hidden until it is done
+      (`Checks.restored`). The restore command calls it (Phase 3).
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
 - [x] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
@@ -200,7 +201,7 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
       their rows). Capture's exclusion check alone doesn't remove them. Capture refuses to start on a restored
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
-  - [ ] Every channel owes a check afterwards. Until it is done, nothing of that channel is shown anywhere:
+  - [ ] It calls `Checks.restored()`: every channel owes a check. Until it is done, nothing of that channel is shown:
         books, search and exports included. Thread names too. The restored rows can hold deleted and replaced words.
   - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in
         `rights` exist already, and the migration must neither fail nor empty them (0006 is written that way).

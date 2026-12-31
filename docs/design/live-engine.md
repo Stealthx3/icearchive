@@ -70,7 +70,7 @@ reader (catching up, checking, backfilling) works beside them on its own databas
 | Event for a message past the retention, or of an excluded member | the store refuses it (built) |
 | **New message while catching up isn't finished** | stored, but `newest` doesn't move: it means "everything up to here was read". Live events move it only once the channel has caught up since the last gap |
 | Unknown channel | drop the event, list the channels again (once a minute* at most), select again; a newly selected channel is backfilled |
-| Channel or thread deleted | marked by a task of its own, until written |
+| Channel or thread deleted | confirmed (gone from its history **and** from a fresh channel list), then marked |
 | `Gap`, or more than 10,000* events waiting | every channel owes catching up and a check |
 
 Files are fetched by a separate worker after their message is stored, so a large one holds nothing up.
@@ -85,7 +85,7 @@ A rate limit pauses the reader for as long as Discord says; events go on.
 
 | What fails | Tries |
 | --- | --- |
-| Writing down a deletion (message or channel) | until it is written; a warning, and `status` unhealthy after 10 minutes* |
+| Writing down a deletion (message or channel) | until it is written, in a **list of its own that blocks nothing**: other deletions, events and reading go on. The wait doubles up to 5 minutes*. An error that can't go away by itself (a permission, wrong keys) is reported at once. `status` is unhealthy after 10 minutes* |
 | Storing a new message or edit | 8 (about 2 minutes), then the channel owes a check, which brings it back |
 | A request to Discord | 8, then the channel waits 15 minutes* and stays owed |
 | Rate limit | as often as Discord says; not a failure |
@@ -103,6 +103,11 @@ error's text:
 | `too large` | over the size cap | when the cap is raised |
 
 An opted-out member's files aren't asked for and don't count as tries; opting in again resumes them.
+
+**What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
+member decided not to be recorded then. A channel put back on the admin's list is captured from that moment;
+what was posted while it was off the list is read only when the operator asks for it. The operator's guide says
+what that means: members may have written there because it wasn't archived.
 
 ## 5. What the operator sees
 

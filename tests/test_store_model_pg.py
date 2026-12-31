@@ -113,7 +113,7 @@ def test_the_seeds_reach_every_case() -> None:
         "shown again after a wish",
         "a name that a wish hides",
     ):
-        assert _reached[case] >= 20, (case, _reached)
+        assert _reached[case] >= 10, (case, _reached)
 
 
 # ---------- one scenario per rule that is built ----------

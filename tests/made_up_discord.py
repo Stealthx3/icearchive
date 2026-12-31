@@ -61,7 +61,9 @@ def plan(chance: random.Random, length: int) -> list[Step]:
         elif kind in ("edit", "delete", "name", "ask"):
             if posts:
                 # Half of the time one of the first three, so more than one thing happens to them.
-                post = chance.choice([chance.randrange(posts), chance.randrange(min(posts, 3))])
+                # Not when it is deleted, or little would be left to see in the end.
+                early = kind != "delete" and chance.random() < 0.5
+                post = chance.randrange(min(posts, 3) if early else posts)
                 steps.append((kind, (post, *_some(chance, 5, 3))))
         else:
             steps.append((kind, (chance.randrange(2),)))
@@ -122,7 +124,8 @@ class Page:
 
 class World:
     # Until step 1 of the design is built, everything on its way arrives before the random steps let
-    # a member back in: older words of theirs could be among it. Two scenarios marked ``not_built`` say what goes wrong.
+    # a member back in: older words of theirs could be among it. Two scenarios marked ``not_built``
+    # say what goes wrong.
     opt_in_at_any_time = False
 
     def __init__(self, archive: Archive, conn: Conn) -> None:

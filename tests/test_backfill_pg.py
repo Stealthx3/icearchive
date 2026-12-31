@@ -22,7 +22,7 @@ from icearchive.capture.source import (
 )
 from icearchive.model import Channel, Guild, Message
 from icearchive.policy import CapturePolicy
-from icearchive.store.archive import Archive, Keyring, StoreError, snowflake_at, snowflake_time
+from icearchive.store.archive import Archive, Keyring, StoreError, snowflake_time
 from icearchive.store.blobs import BlobStore
 from tests.conftest import TEST_DSN
 from tests.fixture_source import Crash, FixtureSource
@@ -1179,7 +1179,8 @@ def test_a_public_thread_listed_twice_loses_nothing(archive: Archive, start: Run
 
 def _post_at(server: FixtureSource, minute: int, channel: int = GENERAL) -> int:
     """With an ID that really carries its time, as Discord's do."""
-    mid = snowflake_at(T0 + timedelta(minutes=minute)) + 1 + (channel - GENERAL)
+    ms = int((T0 + timedelta(minutes=minute)).timestamp() * 1000) - 1_420_070_400_000
+    mid = (ms << 22) + (channel - GENERAL)
     return server.post(message(mid, channel=channel, minutes=minute)).id
 
 

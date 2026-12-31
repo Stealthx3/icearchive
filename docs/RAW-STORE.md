@@ -17,6 +17,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `attachments` | Attachment metadata (sealed name and description), size, type, and the sealed file's path and hash | Sealed |
 | `redactions` | What stands where a message was removed: message ID, channel, original time, reason, when | **Never** |
 | `erasures` | Keyed hashes of erased members, so the bot doesn't capture them again | No ID |
+| `opt_outs` | Keyed hashes of members who asked not to be archived from now on (migration 0002) | No ID |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
 | `capture_cursors` | Backfill progress per channel | No |
@@ -51,6 +52,21 @@ the run. Channels without a value keep their messages until a member or the owne
 
 **Shutdown.** Destroying every data key and the KEK, then dropping the database and the blob volume, ends
 the archive; Phase 3 writes the procedure.
+
+## How capture writes (`icearchive.store.archive`)
+
+- **Exclusions first.** Before anything is stored, a member's keyed hash is checked against `erasures`
+  and `opt_outs`. An excluded member gets no author row, no key, no message, no profile and no file.
+  Opting out is forward-looking and can be undone; erasure can't.
+- **A removed message stays removed.** A message with a redaction record is never stored again, so a
+  later backfill can't bring back something a member deleted.
+- **Keys on first sight.** A member's data key is made with their first stored message and reused
+  after that; it's cached unwrapped in memory only while the process runs.
+- **Edits** become new revisions, once each (an edit seen twice is ignored); an edit claiming another
+  author is refused.
+- **Attachments** are sealed with the author's key and written to the blob volume under the SHA-256 of
+  the ciphertext (temporary file, then rename). A failed database write removes the files it just made;
+  a deletion removes its files after the database commits.
 
 ## Backups
 

@@ -82,12 +82,21 @@ session, 26 Dec).
 
 **Goal.** The IceArchive bot captures the admin-listed channels of one server into the raw store.
 
-- [ ] Bot connection with the least intents (Guilds, Guild Messages, Message Content) [assumption].
+Started ahead of the Phase 1 gate on the coordinating session's call (31 Dec): everything that needs neither
+the owner's IceTome answers nor the Discord application is built against synthetic fixtures first. None of
+the five IceTome answers affects Phase 2. The live parts need the Discord application and test server.
+
+- [x] Capture exclusions: an opt-out list beside the erasure list, both by keyed hash, checked before
+      anything is stored (migration 0002).
+- [x] Store layer: per-author keys made on first sight; sealed messages, edits as revisions, deletions as
+      content-free redactions, bulk deletes, sealed profile snapshots; removed messages never restored.
+- [x] Attachments sealed with the author's key onto the blob volume (content-addressed, atomic writes).
+- [ ] A Discord-neutral capture model and source interface, with a synthetic fixture source.
 - [ ] Admin channel list (settings file first, panel in Phase 6).
-- [ ] REST backfill with resumable cursors (`capture_cursors`).
+- [ ] REST backfill with resumable cursors (`capture_cursors`), rate-limit backoff, restart without gaps.
 - [ ] Live capture: create, edit (new revision), delete (redaction record), bulk delete.
-- [ ] Attachments fetched, encrypted with the author's key, stored on the blob volume.
-- [ ] Rate-limit handling; restart without gaps.
+- [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)
+      [assumption]. Runs only once the Discord application and test server exist.
 
 **Exit test.** In the owner's test server: backfill of a seeded channel, then live edits and deletes, show
 up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner.

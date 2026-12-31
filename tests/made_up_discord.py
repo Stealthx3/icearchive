@@ -78,7 +78,7 @@ def plan(chance: random.Random, length: int) -> list[Step]:
     if chance.random() < 0.4:
         steps.insert(chance.randrange(length // 2, len(steps)), ("erase", (chance.randrange(2),)))
     if chance.random() < 0.7:  # or most of it would stay hidden in the end, and prove little
-        steps += [("catch up", (0,)), ("in", (0,)), ("in", (1,)), ("edit", (post, 1, 1))]
+        steps += [("in", (0,)), ("in", (1,)), ("edit", (post, 1, 1))]
     return steps
 
 
@@ -121,8 +121,8 @@ class Page:
 
 
 class World:
-    # Until step 1 of the design is built, the random steps don't let a member back in while older
-    # words of theirs are on their way. Two scenarios marked ``not_built`` say what goes wrong.
+    # Until step 1 of the design is built, everything on its way arrives before the random steps let
+    # a member back in: older words of theirs could be among it. Two scenarios marked ``not_built`` say what goes wrong.
     opt_in_at_any_time = False
 
     def __init__(self, archive: Archive, conn: Conn) -> None:
@@ -151,13 +151,13 @@ class World:
             self.write(self.members[more[0]], list(CHANNELS)[more[1]], more[2] == 1, number=n)
         elif kind == "event" and self.events:
             self.deliver()
-        elif kind == "catch up":
-            self.catch_up()
         elif kind == "row" and self.page is not None:
             self.write_row()
         elif kind == "out" and not member.out and not member.erased:
             self.opt_out(member)
-        elif kind == "in" and member.out and not member.erased and self._may_opt_in(member):
+        elif kind == "in" and member.out and not member.erased:
+            if not self.opt_in_at_any_time:
+                self.catch_up()
             self.opt_in(member)
         elif kind == "erase":
             self.erase(member)
@@ -185,10 +185,6 @@ class World:
             for each in CHANNELS:
                 self.check(each)
             self.check_names()
-
-    def _may_opt_in(self, member: Member) -> bool:
-        waiting = any(post.member is member for _, post, _ in self.events)
-        return self.opt_in_at_any_time or (self.page is None and not waiting)
 
     def _quoted(self, post: Post) -> str:
         return post.versions[max(post.taken, 0)].words

@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import psycopg
 import pytest
@@ -20,12 +21,12 @@ from icearchive.capture.source import (
 )
 from icearchive.model import Channel, Guild, Message
 from icearchive.policy import CapturePolicy
-from icearchive.store.archive import Archive, Keyring, StoreError
+from icearchive.store.archive import Archive, Keyring, StoreError, snowflake_time
 from icearchive.store.blobs import BlobStore
 from tests.conftest import TEST_DSN
 from tests.fixture_source import Crash, FixtureSource
 from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, count
-from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, image, message
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
 
 pytestmark = pytest.mark.pg
 GENERAL_CH = Channel(GENERAL, GUILD, "general")
@@ -74,10 +75,10 @@ class Runner:
         listed: Sequence[int] = (GENERAL,),
         clock: Clock | None = None,
         open_archive: Callable[[], Archive] | None = None,
-        now_id: int = 1000,
+        at: int = 1000,
     ) -> Report:
         run = Backfill(
-            server, open_archive or self.open, listed, clock or Clock(), lambda: now_id
+            server, open_archive or self.open, listed, clock or Clock(), lambda: at
         ).run()
         return asyncio.run(asyncio.wait_for(run, 30))
 
@@ -783,22 +784,22 @@ def test_a_channel_back_on_the_list_starts_from_that_moment(
 ) -> None:
     server = make_server(GENERAL_CH, THREAD)
     server.post(message(7, channel=THREAD.id))
-    start(server, now_id=10)
-    start(server, [], now_id=20)  # taken off
+    start(server, at=10)
+    start(server, [], at=20)  # taken off
     server.post(message(21))
     server.post(message(22, channel=THREAD.id))
     late = Channel(THREAD.id + 1, GUILD, "new", "thread", GENERAL, private=False)
     server.add_channel(late)
     server.post(message(23, channel=late.id))
-    start(server, now_id=30)  # put back
+    start(server, at=30)  # put back
     for mid, channel in ((31, GENERAL), (32, THREAD.id), (33, late.id)):
         server.post(message(mid, channel=channel))
-    start(server, now_id=40)
+    start(server, at=40)
     assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6, 31]
     assert archive.stored_ids(THREAD.id) == [7, 32]
     assert archive.stored_ids(late.id) == [33]
     assert archive.read_passed_over(GENERAL)  # the operator asks for it
-    start(server, now_id=50)
+    start(server, at=50)
     assert_complete(archive, server)
     assert not archive.read_passed_over(GENERAL)
 
@@ -817,6 +818,200 @@ def test_words_from_an_opt_out_are_never_read(archive: Archive, start: Runner) -
     server.post(replace(message(5, author=ALEX), created_at=during))
     start(server)
     assert archive.stored_ids(GENERAL) == [1, 2, 4, 5]
+
+
+def _outage(server: FixtureSource, request: int) -> None:
+    """Discord stops answering at that request of the next run."""
+    for n in range(backfill.MAX_TRIES):
+        server.fail(server.requests + request + n, SourceUnavailableError(503))
+
+
+def test_a_thread_listed_itself_has_no_gap(archive: Archive, start: Runner) -> None:
+    """Its channel was off the list for a while; the thread never was."""
+    server = make_server(MEDIA_CH, PRIVATE, messages=0)
+    server.post(message(1, channel=MEDIA))
+    server.post(message(2, channel=PRIVATE.id))
+    start(server, [MEDIA, PRIVATE.id], at=10)
+    start(server, [PRIVATE.id], at=20)
+    server.post(message(21, channel=MEDIA))
+    server.during(server.requests + 3, lambda: server.post(message(22, channel=PRIVATE.id)))
+    start(server, [MEDIA, PRIVATE.id], at=30)
+    start(server, [MEDIA, PRIVATE.id], at=40)
+    assert archive.stored_ids(MEDIA) == [1]
+    assert archive.stored_ids(PRIVATE.id) == [2, 22]
+
+
+def test_what_was_unread_before_the_gap_is_still_read(archive: Archive, start: Runner) -> None:
+    """A channel with nothing of its own, such as a forum: its threads hold everything."""
+    server = make_server(GENERAL_CH, THREAD, messages=0)
+    server.post(message(5, channel=THREAD.id))
+    # 1 server, 2 channels, 3 to 5 the empty channel, twice for what came meanwhile; then the thread
+    server.during(FIRST_PAGE, lambda: _outage(server, 1 + 5))
+    start(server, at=10)
+    assert archive.stored_ids(THREAD.id) == []
+    start(server, [], at=20)
+    server.post(message(25, channel=THREAD.id))
+    start(server, at=30)
+    server.post(message(35, channel=THREAD.id))
+    start(server, at=40)
+    assert archive.stored_ids(THREAD.id) == [5, 35]
+
+
+def test_a_channel_taken_off_before_its_first_page(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=5)
+    _outage(server, FIRST_PAGE)
+    start(server, at=10)
+    assert archive.stored_ids(GENERAL) == []
+    start(server, [], at=20)
+    server.post(message(25))
+    start(server, at=30)
+    server.post(message(35))
+    start(server, at=40)
+    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 35]
+
+
+def test_put_back_and_stopped_at_any_write(archive: Archive, pg_conn: Conn) -> None:
+    """Once the channel counts as put back, a stop must not make the gap longer."""
+    stopping = Runner(archive.blobs, StoppingArchive)
+    for nth in range(1, 40):
+        _reset(pg_conn, archive)
+        pg_conn.execute("TRUNCATE capture_gaps")
+        server = make_server()
+        stopping(server, at=10)
+        stopping(server, [], at=20)
+        StoppingArchive.writes, StoppingArchive.stop = 0, (nth, "after")
+        try:
+            stopping(server, at=30)
+        except Crash:
+            begun = count(pg_conn, "SELECT count(*) FROM capture_gaps") > 0
+        else:
+            assert nth > 3
+            break
+        StoppingArchive.stop = None
+        server.post(message(35))
+        stopping(server, at=40)
+        assert (35 in archive.stored_ids(GENERAL)) == begun, f"write {nth}"
+
+
+def test_threads_wait_when_putting_their_channel_back_fails(
+    archive: Archive, start: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = make_server(GENERAL_CH)
+    start(server, at=10)
+    start(server, [], at=20)
+    server.add_channel(THREAD)
+    server.post(message(25, channel=THREAD.id))
+
+    for name in ("relist", "save_channel"):
+        real = getattr(Archive, name, None)
+
+        def refuse_general(self: Archive, channel: Any, *args: Any, real: Any = real) -> object:
+            if getattr(channel, "id", channel) == GENERAL:
+                raise StoreError("database error 42501", "42501")
+            return real(self, channel, *args)
+
+        if real is not None:
+            monkeypatch.setattr(Archive, name, refuse_general)
+    report = start(server, at=30)
+    assert report.channels == {GENERAL: Outcome.FAILED, THREAD.id: Outcome.FAILED}
+    monkeypatch.undo()
+    start(server, at=40)
+    assert archive.stored_ids(THREAD.id) == []
+
+
+def test_a_public_thread_stays_listed_while_its_channel_is_unseen(
+    archive: Archive, start: Runner
+) -> None:
+    server = make_server(GENERAL_CH, THREAD)
+    server.post(message(7, channel=THREAD.id))
+    start(server, at=10)
+    server.lose_access(GENERAL)
+    start(server, at=20)
+    server.post(message(25, channel=THREAD.id))
+    server.regain_access(GENERAL)
+    start(server, at=30)
+    assert archive.stored_ids(THREAD.id) == [7, 25]
+
+
+def _was_out(conn: Conn, member: int, start: datetime, end: datetime) -> None:
+    conn.execute(
+        "INSERT INTO rights.opt_out_periods (author_hash, opted_out_at, opted_in_at)"
+        " VALUES (%s, %s, %s)",
+        (KEYRING.author_hash(member), start, end),
+    )
+
+
+def test_an_edit_made_during_an_opt_out_is_never_stored(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    server = make_server(messages=0)
+    stored = server.post(message(1, author=SAM, content="from before"))
+    archive.save_message(stored, "live")
+    unread = server.post(message(2, author=SAM, content="from before"))
+    minute = timedelta(minutes=1)
+    _was_out(pg_conn, SAM.id, T0 + 60 * minute, T0 + 120 * minute)
+    for msg in (stored, unread):
+        server.edit(msg, "words from the opt-out", at=T0 + 90 * minute)
+    start(server)
+    assert contents(archive, GENERAL) == {1: "from before"}
+    new = server.edit(stored, "arrived late", at=T0 + 100 * minute)
+    assert new.edited_at is not None
+    assert not archive.save_edit(1, SAM, new.edited_at, new.payload(), set())
+
+
+def test_a_thread_started_during_an_opt_out_has_no_name(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    server = make_server(GENERAL_CH, THREAD)
+    server.post(message(7, author=ROBIN, channel=THREAD.id))
+    started = snowflake_time(THREAD.id)
+    _was_out(pg_conn, ROBIN.id, started - timedelta(hours=1), started + timedelta(hours=1))
+    start(server)
+    assert archive.stored_ids(THREAD.id) == [7]  # written later
+    assert archive.channel_name(THREAD.id) is None
+
+
+# ---------- a report, whatever happens ----------
+
+
+def test_one_damaged_key_ends_nothing(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = make_server(messages=2)  # 1 is SAM's, 2 is ALEX's
+    start(server)
+    pg_conn.execute(
+        "UPDATE keystore.author_keys SET wrapped_key = set_byte(wrapped_key, 20,"
+        " (get_byte(wrapped_key, 20) + 1) %% 256) WHERE author_id = %s",
+        (SAM.id,),
+    )
+    server.post(message(3, author=SAM))
+    server.post(message(4, author=ALEX))
+    report = start(server)
+    assert report.ended_early is None
+    assert report.messages_refused == {GENERAL: 1}
+    assert archive.stored_ids(GENERAL) == [1, 2, 4]
+
+
+def test_an_unforeseen_error_still_gives_a_report(
+    archive: Archive, start: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: object) -> object:
+        raise ValueError("words of a member")
+
+    monkeypatch.setattr(Archive, "cursor", broken)
+    assert start(make_server()).ended_early == "ValueError"
+
+
+def test_gaps_are_in_the_report(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    start(server, at=10)
+    start(server, [], at=20)
+    report = start(server, at=30)
+    (gap,) = report.passed_over
+    assert gap.channel_id == GENERAL
+    assert (gap.start, gap.end) == (
+        T0 + timedelta(minutes=10),
+        T0 + timedelta(minutes=30, seconds=1),
+    )
+    assert start(server, at=40).passed_over == report.passed_over  # until the operator acts
 
 
 def test_an_unseen_channel_can_be_taken_off_the_list(

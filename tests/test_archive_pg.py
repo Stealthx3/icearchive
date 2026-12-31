@@ -60,7 +60,8 @@ def test_concurrent_key_creation_settles_on_one_key(
 
 
 def test_rollback_does_not_poison_the_key_cache(archive: Archive) -> None:
-    bad = replace(message(1, author=SAM), channel_id=999)  # no such channel: the insert fails
+    wide = replace(image(5001), width=2**40)  # too big for its column, after the key was made
+    bad = message(1, author=SAM, attachments=(wide,))
     with pytest.raises(StoreError):
         archive.save_message(bad, "live")
     assert SAM.id not in archive._keys
@@ -69,11 +70,10 @@ def test_rollback_does_not_poison_the_key_cache(archive: Archive) -> None:
 
 
 def test_store_errors_carry_no_detail(archive: Archive) -> None:
-    bad = replace(message(1), channel_id=999)
+    wide = replace(image(5001), width=2**40)
     with pytest.raises(StoreError) as caught:
-        archive.save_message(bad, "live")
-    assert str(caught.value).startswith("database error ")
-    assert "999" not in str(caught.value)
+        archive.save_message(message(1, attachments=(wide,)), "live")
+    assert str(caught.value) == "database error 22003"
     assert caught.value.__cause__ is None
 
 

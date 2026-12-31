@@ -1,0 +1,701 @@
+"""The backfill, from the fixture source into a real PostgreSQL."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+
+from icearchive.capture import backfill
+from icearchive.capture.backfill import Backfill, Outcome, Report
+from icearchive.capture.source import (
+    ChannelGoneError,
+    RateLimitedError,
+    SourceUnavailableError,
+)
+from icearchive.model import Channel, Guild, Message
+from icearchive.store.archive import Archive, StoreError
+from icearchive.store.blobs import BlobStore
+from tests.conftest import TEST_DSN
+from tests.fixture_source import Crash, FixtureSource
+from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, count
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, image, message
+
+pytestmark = pytest.mark.pg
+GENERAL_CH = Channel(GENERAL, GUILD, "general")
+MEDIA_CH = Channel(MEDIA, GUILD, "media")
+THREAD = Channel(
+    GENERAL + 500, GUILD, "a thread", "thread", GENERAL, private=False, owner_id=ROBIN.id
+)
+PRIVATE = Channel(MEDIA + 500, GUILD, "a circle", "thread", MEDIA, private=True, owner_id=ROBIN.id)
+# With only GENERAL listed: 1 guild, 2 channels, 3 the first page, 4 what comes after it.
+FIRST_PAGE = 3
+
+
+def make_server(*channels: Channel, messages: int = 6) -> FixtureSource:
+    server = FixtureSource(Guild(GUILD, "Example Server"), channels or (GENERAL_CH,))
+    server.short_pages = 2
+    for mid in range(1, messages + 1):
+        server.post(message(mid, author=(ALEX, SAM)[mid % 2]))
+    return server
+
+
+class Clock:
+    """Instead of waiting: writes down how long, and may do something meanwhile."""
+
+    def __init__(self, then: Callable[[int], object] = lambda n: None) -> None:
+        self.waits: list[float] = []
+        self._then = then
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self._then(len(self.waits))
+
+
+@dataclass
+class Runner:
+    """Starts the backfill like a new process: a new connection, nothing in memory."""
+
+    blobs: BlobStore
+    kind: type[Archive] = Archive
+
+    def open(self) -> Archive:
+        return self.kind(psycopg.connect(TEST_DSN), KEYRING, self.blobs)
+
+    def __call__(
+        self,
+        server: FixtureSource,
+        listed: Sequence[int] = (GENERAL,),
+        clock: Clock | None = None,
+        open_archive: Callable[[], Archive] | None = None,
+    ) -> Report:
+        run = Backfill(server, open_archive or self.open, listed, clock or Clock()).run()
+        return asyncio.run(asyncio.wait_for(run, 30))
+
+
+@pytest.fixture
+def start(archive: Archive) -> Runner:
+    return Runner(archive.blobs)
+
+
+def contents(archive: Archive, channel_id: int) -> dict[int, object]:
+    return {
+        mid: (archive.read_message(mid) or {}).get("content")
+        for mid in archive.stored_ids(channel_id)
+    }
+
+
+def assert_complete(archive: Archive, server: FixtureSource, channel_id: int = GENERAL) -> None:
+    truth = server.current(channel_id)
+    assert contents(archive, channel_id) == {m.id: m.content for m in truth}
+    assert archive.files_missing(channel_id) == []
+    assert archive.cursor(channel_id).backfill_done
+
+
+# ---------- the plain case ----------
+
+
+def test_a_whole_channel(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    pic = image(5001)
+    server.post(message(7, attachments=(pic,)), {pic.id: b"P" * 1024})
+    report = start(server)
+    assert report.channels == {GENERAL: Outcome.FINISHED}
+    assert_complete(archive, server)
+    assert archive.read_attachment(5001) == b"P" * 1024
+    assert archive.read_profile(ALEX.id) == ALEX.profile()
+
+
+def test_a_second_run_catches_up_and_repeats_nothing(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    server = make_server()
+    server.post(message(7, attachments=(image(5001),)))
+    start(server)
+    asked = len(server.log)
+    for mid in (8, 9, 10):
+        server.post(message(mid, author=ROBIN))
+    start(server)
+    assert_complete(archive, server)
+    again = server.log[asked:]
+    assert not [q for q in again if q.startswith(("before", "file"))]
+    assert count(pg_conn, "SELECT count(*) FROM author_profiles") == 3
+
+
+def test_empty_channel_then_its_first_message(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    assert start(server).channels == {GENERAL: Outcome.FINISHED}
+    server.post(message(1))
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_threads_and_the_names_of_known_starters(archive: Archive, start: Runner) -> None:
+    server = make_server(GENERAL_CH, THREAD)
+    server.post(message(20, author=ROBIN, channel=THREAD.id))
+    start(server)
+    assert_complete(archive, server, THREAD.id)
+    assert archive.channel_name(THREAD.id) == "a thread"
+
+
+def test_listed_private_thread_brings_nothing_of_its_channel(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    server = FixtureSource(Guild(GUILD, "Example Server"), [MEDIA_CH, PRIVATE])
+    server.post(message(1, channel=MEDIA))
+    server.post(message(2, channel=PRIVATE.id))
+    report = start(server, [PRIVATE.id])
+    assert report.channels == {PRIVATE.id: Outcome.FINISHED}
+    assert_complete(archive, server, PRIVATE.id)
+    assert archive.stored_ids(MEDIA) == []
+    assert f"before {MEDIA} None" not in server.log
+    rows = pg_conn.execute(
+        "SELECT channel_id, archived FROM channels WHERE channel_id >= %s ORDER BY 1", (MEDIA,)
+    ).fetchall()
+    assert rows == [(MEDIA, False), (PRIVATE.id, True)]
+
+
+def test_missing_and_unlisted_channels(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = make_server()
+    assert start(server, [GENERAL, 77]).missing == (77,)
+    start(server, [])
+    assert archive.stored_ids(GENERAL) != []  # taken off the list: kept, not captured any more
+    assert count(pg_conn, "SELECT count(*) FROM channels WHERE archived") == 0
+
+
+def test_bots_are_left_out_without_asking_for_their_files(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    server.post(message(7, author=BOT, attachments=(image(5001),)))
+    start(server)
+    assert 7 not in archive.stored_ids(GENERAL)
+    assert not [q for q in server.log if q.startswith("file")]
+
+
+# ---------- while a page is on its way ----------
+
+
+def test_deleted_before_its_page_is_stored(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    msg = server.current(GENERAL)[-1]
+
+    def meanwhile() -> None:
+        server.delete(msg)
+        archive.delete_message(msg.id, GENERAL)
+
+    server.during(FIRST_PAGE, meanwhile)
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_edited_before_its_page_is_stored(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    msg = server.current(GENERAL)[-1]
+
+    def meanwhile() -> None:
+        new = server.edit(msg, "the new words")
+        assert new.edited_at is not None
+        archive.save_edit(msg.id, msg.author, new.edited_at, new.payload(), set())
+
+    server.during(FIRST_PAGE, meanwhile)
+    start(server)
+    assert contents(archive, GENERAL)[msg.id] == "the new words"
+    assert_complete(archive, server)
+
+
+def test_edited_and_deleted_before_its_page_is_stored(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    msg = server.current(GENERAL)[-1]
+
+    def meanwhile() -> None:
+        new = server.edit(msg, "the last words")
+        assert new.edited_at is not None
+        archive.save_edit(msg.id, msg.author, new.edited_at, new.payload(), set())
+        server.delete(new)
+        archive.delete_message(msg.id, GENERAL)
+
+    server.during(FIRST_PAGE, meanwhile)
+    start(server)
+    assert archive.read_message(msg.id) is None
+    assert_complete(archive, server)
+
+
+def test_opt_out_in_the_middle(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    for mid in range(1, 7):
+        author = (ALEX, SAM)[mid % 2]
+        server.post(message(mid, author=author, attachments=(image(5000 + mid),)))
+    # Each message of the first page (6 and 5) also asks for its file: requests 4 and 5.
+    server.during(6, lambda: archive.opt_out(SAM.id))
+    start(server)
+    assert archive.stored_ids(GENERAL) == [2, 4, 5, 6]  # 5 was SAM's, from before the opt-out
+    assert "file 5003" not in server.log
+    assert "file 5001" not in server.log
+
+
+def test_erasure_in_the_middle(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = make_server()
+    server.during(FIRST_PAGE + 1, lambda: archive.erase(SAM.id))
+    start(server)
+    assert archive.stored_ids(GENERAL) == [2, 4, 6]
+    assert count(pg_conn, "SELECT count(*) FROM authors WHERE author_id = %s", SAM.id) == 0
+    assert archive.read_profile(SAM.id) is None
+
+
+def test_channel_deleted_halfway(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = make_server(GENERAL_CH, THREAD)
+    server.during(FIRST_PAGE + 1, lambda: server.delete_channel(GENERAL))
+    report = start(server)
+    assert report.channels == {GENERAL: Outcome.DELETED, THREAD.id: Outcome.DELETED}
+    assert archive.stored_ids(GENERAL) == []
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == 4  # the two pages it had
+
+
+def test_messages_posted_meanwhile(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    server.during(FIRST_PAGE + 1, lambda: server.post(message(50)))
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_a_page_is_stored_before_its_files_are_fetched(archive: Archive, start: Runner) -> None:
+    """A page is a snapshot that gets older while files are on their way."""
+    server = make_server(messages=0)
+    for mid in (1, 2):
+        server.post(message(mid, attachments=(image(5000 + mid),)))
+    seen: list[list[int]] = []
+    server.during(FIRST_PAGE + 1, lambda: seen.append(archive.stored_ids(GENERAL)))
+    start(server)
+    assert server.log[FIRST_PAGE].startswith("file")
+    assert seen == [[1, 2]]
+    assert_complete(archive, server)
+
+
+def test_file_link_expired_or_file_gone(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, attachments=(image(5001),)))
+    server.post(message(2, attachments=(image(5002), image(5003))))
+    server.during(FIRST_PAGE, server.expire_links)
+    start(server)
+    assert_complete(archive, server)
+    msg = server.post(message(3, attachments=(image(5004),)))
+    server.during(server.requests + 3, lambda: server.edit(msg, "without the picture", keep=[]))
+    start(server)
+    assert archive.read_attachment(5004) is None
+
+
+# ---------- permissions and deletions ----------
+
+
+@pytest.mark.parametrize("request_number", [0, FIRST_PAGE + 1])
+def test_empty_pages_without_the_permission_finish_nothing(
+    archive: Archive, start: Runner, request_number: int
+) -> None:
+    """Discord answers with an empty page, not an error: before the first page, or later."""
+    server = make_server()
+    if request_number:
+        server.during(request_number, lambda: server.hide_history(GENERAL))
+    else:
+        server.hide_history(GENERAL)
+    assert start(server).channels == {GENERAL: Outcome.UNREADABLE}
+    assert not archive.cursor(GENERAL).backfill_done
+    server.hide_history(GENERAL, hidden=False)
+    assert start(server).channels == {GENERAL: Outcome.FINISHED}
+    assert_complete(archive, server)
+
+
+def test_permission_back_just_after_an_empty_page(archive: Archive, start: Runner) -> None:
+    """The page was empty for want of the permission, but it is there again when asked for."""
+    server = make_server()
+
+    def lose_it() -> None:
+        server.hide_history(GENERAL)
+
+    def get_it_back() -> None:
+        server.hide_history(GENERAL, hidden=False)
+
+    server.during(FIRST_PAGE, lose_it)  # request 4 is empty, 5 asks for the permission
+    server.during(FIRST_PAGE + 1, get_it_back)
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_lost_access_removes_nothing(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = make_server()
+    server.during(FIRST_PAGE, lambda: server.lose_access(GENERAL))
+    assert start(server).channels == {GENERAL: Outcome.UNREADABLE}
+    assert start(server).missing == (GENERAL,)  # not even listed now
+    assert archive.stored_ids(GENERAL) == [5, 6]
+    assert archive.open_channels() == [GENERAL]
+    server.regain_access(GENERAL)
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_channel_deleted_while_capture_was_stopped(archive: Archive, start: Runner) -> None:
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+    start(server, [GENERAL, MEDIA])
+    server.delete_channel(GENERAL)
+    start(server, [GENERAL, MEDIA])
+    assert archive.stored_ids(GENERAL) == []
+    assert archive.open_channels() == [MEDIA]
+    assert_complete(archive, server, MEDIA)
+
+
+@pytest.fixture
+def held(archive: Archive) -> Iterator[Conn]:
+    """A long write in the channel, such as a large file's, that holds a deletion off."""
+    conn = psycopg.connect(TEST_DSN)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _impatient(start: Runner) -> Callable[[], Archive]:
+    def open_archive() -> Archive:
+        a = start.open()
+        a.conn.execute("SET lock_timeout = '50ms'")
+        return a
+
+    return open_archive
+
+
+def _hold(conn: Conn) -> None:
+    conn.execute("SELECT 1 FROM channels WHERE channel_id = %s FOR KEY SHARE", (GENERAL,))
+
+
+def _patient(n: int) -> None:
+    assert n < 60, "one deletion must not hold up everything else for good"
+
+
+def test_a_deletion_that_cannot_be_written_yet_holds_nothing_up(
+    archive: Archive, start: Runner, held: Conn
+) -> None:
+    """A long write holds it off: the other channels are read, then it is tried once more."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+
+    def meanwhile() -> None:
+        _hold(held)
+        server.delete_channel(GENERAL)
+
+    def wait(n: int) -> None:
+        _patient(n)
+        if archive.cursor(MEDIA).backfill_done:  # only read if the deletion doesn't block it
+            held.rollback()
+
+    server.during(FIRST_PAGE, meanwhile)
+    report = start(server, [GENERAL, MEDIA], clock=Clock(wait), open_archive=_impatient(start))
+    assert report.channels == {GENERAL: Outcome.DELETED, MEDIA: Outcome.FINISHED}
+    assert report.deletions_not_written == ()
+    assert archive.open_channels() == [MEDIA]
+
+
+def test_a_deletion_never_written_is_reported_and_found_again(
+    archive: Archive, start: Runner, held: Conn
+) -> None:
+    server = make_server()
+
+    def meanwhile() -> None:
+        _hold(held)
+        server.delete_channel(GENERAL)
+
+    server.during(FIRST_PAGE, meanwhile)
+    clock = Clock(_patient)
+    report = start(server, clock=clock, open_archive=_impatient(start))
+    assert report.channels == {GENERAL: Outcome.DELETION_NOT_WRITTEN}
+    assert report.deletions_not_written == (GENERAL,)
+    assert sum(clock.waits) > 300  # longer than any write may take
+    held.rollback()
+    start(server)
+    assert archive.open_channels() == []
+
+
+def test_a_permanent_error_is_not_waited_for(
+    archive: Archive, start: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interrupted deletions too: the first one failing doesn't stop the second."""
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+    start(server, [GENERAL, MEDIA])
+    for channel in (GENERAL, MEDIA):
+        archive._mark_channel_deleted(channel)
+    redact = Archive.redact_channel
+
+    def refuse_general(self: Archive, channel_id: int) -> int | None:
+        if channel_id == GENERAL:
+            raise StoreError("database error 42501", "42501")
+        return redact(self, channel_id)
+
+    monkeypatch.setattr(Archive, "redact_channel", refuse_general)
+    clock = Clock(_patient)
+    report = start(server, [], clock=clock)
+    assert archive.stored_ids(MEDIA) == []
+    assert archive.stored_ids(GENERAL) != []
+    assert report.deletions_not_written == (GENERAL,)
+    assert clock.waits == []
+
+
+def test_waits_stay_finite() -> None:
+    assert backfill._wait(5000) == backfill.MAX_WAIT
+
+
+def test_one_wrong_answer_does_not_remove_a_channel(archive: Archive, start: Runner) -> None:
+    """ "Gone" from the history, but still in the list of channels."""
+    server = make_server()
+    server.fail(FIRST_PAGE + 1, ChannelGoneError(GENERAL))
+    assert start(server).channels == {GENERAL: Outcome.UNREADABLE}
+    assert archive.stored_ids(GENERAL) == [5, 6]
+    start(server)
+    assert_complete(archive, server)
+
+
+def test_an_answer_about_another_channel_removes_nothing(archive: Archive, start: Runner) -> None:
+    server = make_server(GENERAL_CH, MEDIA_CH)
+    server.post(message(30, channel=MEDIA))
+    start(server, [MEDIA])
+    server.lose_access(MEDIA)  # not in the list of channels
+    server.fail(server.requests + FIRST_PAGE + 1, ChannelGoneError(MEDIA))
+    start(server)
+    assert archive.stored_ids(MEDIA) == [30]
+
+
+def test_a_restart_before_the_deletion_was_marked(
+    archive: Archive, start: Runner, held: Conn
+) -> None:
+    server = make_server()
+
+    def meanwhile() -> None:
+        _hold(held)
+        server.delete_channel(GENERAL)
+
+    def stop(n: int) -> None:
+        raise Crash
+
+    server.during(FIRST_PAGE, meanwhile)
+    with pytest.raises(Crash):
+        start(server, clock=Clock(stop), open_archive=_impatient(start))
+    assert archive.open_channels() == [GENERAL]  # nothing remembers it
+    held.rollback()
+    start(server)
+    assert archive.open_channels() == []
+    assert archive.stored_ids(GENERAL) == []
+
+
+# ---------- patience ----------
+
+
+def test_rate_limits_are_waited_out(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    limits = backfill.MAX_TRIES + 3  # a rate limit is not a failure
+    for n in range(FIRST_PAGE, FIRST_PAGE + limits):
+        server.fail(n, RateLimitedError(7.5))
+    clock = Clock()
+    assert start(server, clock=clock).channels == {GENERAL: Outcome.FINISHED}
+    assert clock.waits == [7.5] * limits
+    assert_complete(archive, server)
+
+
+def test_an_outage_ends_the_channel_for_this_run_only(archive: Archive, start: Runner) -> None:
+    server = make_server()
+    for n in range(FIRST_PAGE + 1, FIRST_PAGE + 1 + backfill.MAX_TRIES):
+        server.fail(n, SourceUnavailableError(503))
+    clock = Clock()
+    assert start(server, clock=clock).channels == {GENERAL: Outcome.FAILED}
+    assert clock.waits == [1, 2, 4, 8, 16, 32, 64]
+    assert archive.stored_ids(GENERAL) == [5, 6]
+    assert start(server).channels == {GENERAL: Outcome.FINISHED}
+    assert_complete(archive, server)
+
+
+def test_a_lost_database_connection_is_replaced(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    opened: list[Archive] = []
+
+    def open_archive() -> Archive:
+        opened.append(start.open())
+        return opened[-1]
+
+    def cut() -> None:
+        pid = opened[-1].conn.info.backend_pid
+        pg_conn.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+
+    server = make_server()
+    server.during(FIRST_PAGE, cut)
+    assert start(server, open_archive=open_archive).channels == {GENERAL: Outcome.FINISHED}
+    assert len(opened) == 2
+    assert_complete(archive, server)
+
+
+def test_database_down_for_a_moment(archive: Archive, start: Runner) -> None:
+    """Connecting fails twice, at the start; then everything works."""
+    failures = 2
+
+    def open_archive() -> Archive:
+        nonlocal failures
+        if failures:
+            failures -= 1
+            psycopg.connect("host=127.0.0.1 port=1 user=someone connect_timeout=1")
+        return start.open()
+
+    server = make_server()
+    clock = Clock()
+    report = start(server, clock=clock, open_archive=open_archive)
+    assert report.channels == {GENERAL: Outcome.FINISHED}
+    assert clock.waits == [1, 2]
+
+
+def test_database_that_stays_down_says_nothing_about_itself(start: Runner) -> None:
+    def open_archive() -> Archive:
+        psycopg.connect("host=127.0.0.1 port=1 user=someone connect_timeout=1")
+        raise AssertionError
+
+    with pytest.raises(StoreError) as caught:
+        start(make_server(), open_archive=open_archive)
+    assert "someone" not in str(caught.value)
+    assert caught.value.__suppress_context__
+
+
+# ---------- a stop at every step ----------
+
+
+class StoppingArchive(Archive):
+    """Stops the process at one write: before it, inside it, or just after its commit."""
+
+    writes = 0
+    stop: tuple[int, str] | None = None
+
+    @contextmanager
+    def _write(self) -> Iterator[None]:
+        cls = type(self)
+        cls.writes += 1
+        if cls.stop == (cls.writes, "before"):
+            raise Crash
+        with super()._write():
+            yield
+            if cls.stop == (cls.writes, "inside"):
+                raise Crash
+        if cls.stop == (cls.writes, "after"):
+            raise Crash
+
+
+LISTED = (GENERAL, PRIVATE.id)
+
+
+def _busy_server() -> FixtureSource:
+    server = make_server(GENERAL_CH, THREAD, MEDIA_CH, PRIVATE, messages=3)
+    server.post(message(4, attachments=(image(5001),)))
+    server.post(message(5, author=ROBIN, channel=THREAD.id))
+    server.post(message(6, author=ROBIN, channel=PRIVATE.id))
+    return server
+
+
+def _reset(conn: Conn, archive: Archive) -> None:
+    conn.execute("TRUNCATE guilds, authors, redactions, early_deletions, blob_garbage CASCADE")
+    for path in blob_files(archive.blobs.root):
+        path.unlink()
+    StoppingArchive.writes, StoppingArchive.stop = 0, None
+
+
+def _result(conn: Conn, archive: Archive) -> object:
+    """What a finished backfill leaves, without times and keys."""
+    channels = archive.open_channels()
+    return {
+        "messages": {c: contents(archive, c) for c in channels},
+        "names": {c: archive.channel_name(c) for c in channels},
+        "cursors": {c: archive.cursor(c) for c in channels},
+        "file": archive.read_attachment(5001),
+        "files": len(blob_files(archive.blobs.root)),
+        "listed": conn.execute("SELECT channel_id, archived FROM channels ORDER BY 1").fetchall(),
+        "profiles": conn.execute("SELECT author_id FROM author_profiles ORDER BY 1").fetchall(),
+        "revisions": count(conn, "SELECT count(*) FROM message_revisions"),
+        "redactions": count(conn, "SELECT count(*) FROM redactions"),
+    }
+
+
+def _nothing_claimed_falsely(archive: Archive, server: FixtureSource) -> None:
+    for channel in archive.open_channels():
+        if archive.cursor(channel).backfill_done:
+            stored = archive.stored_ids(channel)
+            assert stored == [m.id for m in server.current(channel)]
+
+
+def test_a_stop_at_every_request_and_every_write(archive: Archive, pg_conn: Conn) -> None:
+    start = Runner(archive.blobs, StoppingArchive)
+    _reset(pg_conn, archive)
+    server = _busy_server()
+    start(server, LISTED)
+    expected = _result(pg_conn, archive)
+    requests, writes = server.requests, StoppingArchive.writes
+    assert requests > 10
+    assert writes > 20
+
+    def stop_and_start_again(server: FixtureSource, where: str) -> None:
+        with pytest.raises(Crash):
+            start(server, LISTED)
+        _nothing_claimed_falsely(archive, server)
+        StoppingArchive.stop = None
+        start(server, LISTED)
+        assert _result(pg_conn, archive) == expected, where
+
+    def crash() -> None:
+        raise Crash
+
+    for n in range(1, requests + 1):
+        for answered in (False, True):
+            _reset(pg_conn, archive)
+            server = _busy_server()
+            if answered:
+                server.during(n, crash)
+            else:
+                server.fail(n, Crash())
+            stop_and_start_again(server, f"request {n}, answered: {answered}")
+    for n in range(1, writes + 1):
+        for moment in ("before", "inside", "after"):
+            _reset(pg_conn, archive)
+            StoppingArchive.stop = (n, moment)
+            stop_and_start_again(_busy_server(), f"write {n}, {moment}")
+
+
+def test_stopped_again_and_again_it_still_finishes(archive: Archive, start: Runner) -> None:
+    """Every start gets a little further, on the same database."""
+    server = make_server(messages=40)
+    starts, finished = 0, False
+    while not finished and starts < 30:
+        starts += 1
+        server.fail(server.requests + 14, Crash())
+        with suppress(Crash):
+            start(server)
+            finished = True
+    assert finished
+    assert starts > 2
+    assert_complete(archive, server)
+
+
+def test_retention_is_respected(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
+    now = datetime.now(UTC)
+    server = make_server(messages=0)
+    for mid, days in ((1, 90), (2, 40), (3, 20), (4, 1)):
+        old: Message = replace(message(mid), created_at=now - timedelta(days=days))
+        server.post(old)
+    start(server)
+    assert archive.stored_ids(GENERAL) == [3, 4]
+    assert archive.cursor(GENERAL).backfill_done
+
+
+def test_newer_words_from_a_page_win(archive: Archive, start: Runner) -> None:
+    """The store has an older version, from before a stop; the page has the newer one."""
+    server = make_server(messages=1)
+    (msg,) = server.current(GENERAL)
+    archive.save_message(msg, "live")
+    server.edit(msg, str(PAYLOAD["content"]))
+    start(server)
+    assert_complete(archive, server)

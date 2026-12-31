@@ -33,7 +33,17 @@ def test_public_threads_follow_their_channel() -> None:
 def test_private_threads_need_their_own_listing() -> None:
     private = replace(THREAD, private=True)
     assert select([GENERAL_CH, private], [GENERAL]).chosen == (GENERAL_CH,)
-    assert select([GENERAL_CH, private], [private.id]).chosen == (private,)
+    got = select([GENERAL_CH, private], [private.id])
+    assert got.chosen == (private,)
+    assert got.parents == (GENERAL_CH,)  # its row only
+    assert select([GENERAL_CH, private], [GENERAL, private.id]).parents == ()
+
+
+def test_a_thread_whose_channel_is_unknown_is_missing() -> None:
+    private = replace(THREAD, private=True)
+    got = select([private], [private.id])
+    assert got.chosen == ()
+    assert got.missing == (private.id,)
 
 
 def test_a_thread_not_known_to_be_public_counts_as_private() -> None:

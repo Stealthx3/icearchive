@@ -110,12 +110,17 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
   - [x] What the engine needs: attach a file later (when only its metadata was kept), redact a deleted
         channel (only on a certain deletion, never when it's merely unreadable), list the stored IDs
         in a range (to find missed deletions), cursor methods.
-- [ ] REST backfill with resumable cursors (`capture_cursors`), rate-limit backoff, restart without gaps.
+- [x] REST backfill with resumable cursors (`capture_cursors`), rate-limit backoff, restart without gaps.
       Only an empty page ends a channel; when the **first** page is empty, the history permission is
       checked before the channel is marked finished. Tested by stopping at every request and every
       store write.
+- [ ] Before the live engine, from the backfill's review (its own PR): one run at a time; unlist a channel the
+      bot can't see; one bad file or message doesn't hold up its channel; file sizes and refused files; a
+      count of missing files; a channel put back on the list is captured from that moment; a second busy
+      server stopped at every step of the second run.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
+  - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
 - [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)

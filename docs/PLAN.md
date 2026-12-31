@@ -248,6 +248,8 @@ Phases 3 to 8, smallest first; their full lists stay there.
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
   - [ ] Its order: restore, migrate, `Checks.restored()`, and only then anything else.
+  - [ ] An archive that is newer than the rights backup: a migration can count as applied while its table in `rights`
+        is missing. The command says so before anything is stored, or makes the table.
   - [ ] It calls `Checks.restored()`: every channel owes a check. Until it is done, nothing of that channel is shown:
         books, search and exports included. Thread names too. The restored rows can hold deleted and replaced words.
   - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in

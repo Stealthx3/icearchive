@@ -67,8 +67,7 @@ def truth(server: FixtureSource, channel_id: int = GENERAL) -> dict[int, object]
 
 
 def remove(server: FixtureSource, *ids: int, channel_id: int = GENERAL) -> None:
-    if ids:
-        server.delete(*[m for m in server.current(channel_id) if m.id in ids])
+    server.delete(*[m for m in server.current(channel_id) if m.id in ids])
 
 
 def owed(archive: Archive, channel_id: int = GENERAL) -> bool:
@@ -107,10 +106,10 @@ def test_a_deletion_at_the_edge_of_a_page(
     server = make_server(messages=7)
     start(server)
     server.short_pages = page
-    lowest = 8 - page  # of the newest page
-    remove(server, *(n for n in gone if n >= lowest))
-    below = [n for n in gone if n < lowest]
-    server.during(server.requests + FIRST_PAGE, lambda: remove(server, *below))
+    if max(gone) < 8 - page:  # the lowest of the newest page
+        server.during(server.requests + FIRST_PAGE, lambda: remove(server, *gone))
+    else:
+        remove(server, *gone)
     report = check(server)
     assert report.messages_deleted == {GENERAL: len(gone)}
     assert contents(archive, GENERAL) == truth(server)
@@ -451,12 +450,18 @@ def test_a_stop_at_every_request_and_every_write(archive: Archive, pg_conn: Conn
 
     def finished(server: FixtureSource, where: str) -> None:
         StoppingArchive.stop = None
+        in_the_middle = Checks(archive).state(GENERAL).running
         report = check(server)
         assert report.channels == {GENERAL: Outcome.FINISHED}, where
         assert contents(archive, GENERAL) == truth(server), where
         assert archive.read_attachment(5001) is None, where
         assert archive.read_attachment(5002) is not None, where
-        assert not owed(archive), where
+        # The stop was a gap of its own, so a check it interrupted is followed by one more.
+        assert owed(archive) == in_the_middle, where
+        if in_the_middle:
+            check(server)
+            assert not owed(archive), where
+            assert contents(archive, GENERAL) == truth(server), where
 
     server = _after_a_stop(pg_conn, archive, start)
     asked = server.requests

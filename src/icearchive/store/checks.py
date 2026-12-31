@@ -48,22 +48,24 @@ class Checks:
         """There was a gap: owe a check to these channels, or to every stored one. Call it before
         anything else is done about the gap. Returns how many channels that concerns.
 
-        Without IDs, channels with nothing stored are left out: they have nothing to compare, and
-        catching up reads them anyway. A named channel always counts: perhaps it was its first
-        message that couldn't be stored, and only the check brings that back.
+        Without IDs, channels with nothing stored or refused are left out: they have nothing to
+        compare, and catching up reads them anyway. A named channel always counts: perhaps it was
+        its first message that couldn't be stored, and only the check brings that back.
         """
         with self._archive._write():
             return self._archive._owe(channel_ids)
 
     def unclear(
         self, channel_id: int | None, message_ids: Sequence[int], deleted: bool = False
-    ) -> None:
+    ) -> bool:
         """An event nobody understands, or one the database refused: something changed. What it
         names isn't shown any more, and the channel owes a check, in one step.
 
         ``channel_id``: None if the event didn't say. The store knows where its own messages are;
         if that isn't enough, every channel owes a check. ``deleted``: a message that isn't stored
-        isn't missing then."""
+        isn't missing then.
+
+        Returns False if the store doesn't know the channel: then list the channels again."""
         a = self._archive
         ids = sorted(set(message_ids))
         with a._write():
@@ -75,16 +77,18 @@ class Checks:
             ):
                 placed.setdefault(int(where), []).append(int(mid))
             unplaced = sorted(set(ids) - {mid for found in placed.values() for mid in found})
-            known = a._execute(
-                "SELECT 1 FROM channels WHERE channel_id = %s", (channel_id,)
+            channel = a._execute(
+                "SELECT archived FROM channels WHERE channel_id = %s", (channel_id,)
             ).fetchone()
-            if channel_id is not None and known and not deleted:
+            # Off the admin's list, a new message isn't wanted, so it isn't missing.
+            if channel_id is not None and channel and channel[0] and not deleted:
                 placed.setdefault(channel_id, []).extend(unplaced)
             everywhere = channel_id is None and (bool(unplaced) or not ids)
             for where, found in sorted(placed.items()):
                 a._note_refused(where, found, (), None)
             named = set(placed) if channel_id is None else {*placed, channel_id}
             a._owe(None if everywhere else sorted(named))
+        return channel_id is None or channel is not None
 
     def begin(self, channel_id: int) -> CheckState:
         """Start a check, or go on with the one that is running."""
@@ -153,7 +157,9 @@ class Checks:
                 " WHERE c.deleted_at IS NULL"
                 " AND (k.owed_since IS NOT NULL OR k.started_at IS NOT NULL"
                 " OR (coalesce(k.covered_until, '-infinity') < now() - %s"
-                " AND EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id)))"
+                " AND (EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id)"
+                " OR EXISTS (SELECT 1 FROM refused_messages r"
+                " WHERE r.channel_id = c.channel_id))))"
                 " ORDER BY k.owed_since IS NULL, k.started_at IS NULL, k.owed_since,"
                 " k.covered_until NULLS FIRST, c.channel_id",
                 (routine,),

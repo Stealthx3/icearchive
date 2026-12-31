@@ -82,7 +82,7 @@ reader (catching up, checking, backfilling) works beside them on its own databas
 | Event for a message past the retention, or of an excluded member | the store refuses it (built) |
 | **New message while catching up isn't finished** | stored, but `newest` doesn't move: it means "everything up to here was read". Live events move it only once the channel has caught up since the last gap |
 | Unknown channel | drop the event, list the channels again (once a minute* at most), select again; a newly selected channel is backfilled |
-| **An event nobody understands**, or one the database refuses | `Checks.unclear`: the messages it names aren't shown, and their channel owes a check; every channel, if nothing says which. The same for the rest of a bulk deletion with an unusable ID; its other messages are deleted at once |
+| **An event nobody understands**, or one the database refuses | `Checks.unclear`: the messages it names aren't shown, and their channel owes a check; every channel, if nothing says which. If the store doesn't know the channel, it says so: list the channels again. The same for the rest of a bulk deletion with an unusable ID; its other messages are deleted at once |
 | Channel or thread deleted | confirmed (gone from its history **and** from a fresh channel list), then marked |
 | `Gap`, or more than 10,000* events waiting | every channel owes catching up and a check |
 

@@ -110,3 +110,6 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · A stored message whose newer version is malformed isn't shown, and its channel owes a check; the report names it apart from messages that were never stored (coordinating session's ruling, the owner's veto open)
 - **2026-12-31** · decision · Such a message stays hidden after the check, too, until it was read properly; a check that finds the same malformed version owes no further one (by claude)
 - **2026-12-31** · decision · An event nobody understands ends nothing: what it names is hidden and its channel owes a check, or every channel if none is named (by claude)
+- **2026-12-31** · decision · An event never takes a refusal back, because it may have waited in the queue; only a page asked for after the refusal does. A message stored meanwhile is hidden and owes its channel a check (coordinating session's ruling after the review of icearchive#15, the owner's veto open)
+- **2026-12-31** · decision · An edit whose edit time is missing, not null, counts as not understood (coordinating session's ruling)
+- **2026-12-31** · decision · An old thread name that shows again after a malformed edit during an opt-out is accepted as a limit (coordinating session)

@@ -157,6 +157,11 @@ too ([design](design/live-engine.md)).
 - [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
       by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
       with `read_at`).
+- [ ] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
+- [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
+      in `due()`, which would otherwise stay first.
+- [ ] After a format change a busy channel must not be checked without end: an event nobody understands owes a check
+      only if its refusal is new or it names something the store can't place.
 - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
       `Checks.unclear`.
 - [ ] Later: read the cursor again after claiming the reader's lock on a new

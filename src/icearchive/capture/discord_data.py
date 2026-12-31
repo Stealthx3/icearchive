@@ -405,8 +405,9 @@ def _created(d: Data) -> Event | None:
 
 
 def _edited(d: Data) -> Event | None:
-    """Without an edit time the member changed nothing: a link preview was loaded, say."""
-    if d.get("edited_timestamp") is None or _for_one_member(d):
+    """If the edit time is null the member changed nothing: a link preview was loaded, say. If the
+    field is missing, nobody knows whether they did."""
+    if _for_one_member(d) or d["edited_timestamp"] is None:
         return None
     return MessageEdited(message(d))
 

@@ -347,6 +347,14 @@ def test_a_newer_version_that_comes_too_late_to_be_stored(
     assert pictured.outdated_messages() == {}
 
 
+def test_the_same_version_past_the_retention_hides_nothing(
+    checks: Checks, pictured: Archive, pg_conn: Conn
+) -> None:
+    pg_conn.execute("UPDATE channels SET retention_days = 1 WHERE channel_id = %s", (GENERAL,))
+    assert not pictured.save_message(message(5, author=SAM, content=OLD), "backfill")
+    assert shown(pictured, 5) == OLD
+
+
 def test_a_channel_with_nothing_but_refused_messages(checks: Checks, archive: Archive) -> None:
     """Only a check reads them again: catching up is past them."""
     only = MEDIA + 1

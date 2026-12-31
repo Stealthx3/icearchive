@@ -58,6 +58,8 @@ def _check_secrets(settings: Settings) -> list[str]:
 def cmd_config_check(args: argparse.Namespace) -> int:
     settings = _settings(args)
     problems = _check_secrets(settings)
+    for warning in settings.warnings:
+        print(f"WARN {warning}", file=sys.stderr)
     for problem in problems:
         print(f"FAIL {problem}", file=sys.stderr)
     if problems:

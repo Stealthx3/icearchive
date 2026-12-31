@@ -66,17 +66,25 @@ class Message:
 @dataclass(frozen=True)
 class Guild:
     id: int
-    name: str
+    name: str = field(repr=False)
 
 
 @dataclass(frozen=True)
 class Channel:
+    """A channel or a thread.
+
+    Posts in forum and media channels, and threads in announcement channels, are threads: a source
+    must map them all to ``kind="thread"`` with their ``parent_id``. A thread's name is its author's
+    words, unlike a channel's name, which is the server's.
+    """
+
     id: int
     guild_id: int
-    name: str
+    name: str = field(repr=False)
     kind: str = "text"  # one of the kinds the store accepts (channels.kind)
     parent_id: int | None = None  # a thread's channel, or a channel's category
-    private: bool = False  # a private thread: only its invited members can read it
+    private: bool | None = None  # threads: only invited members can read it; None: not known
+    owner_id: int | None = None  # threads: the member who started it, whose words the name is
 
     @property
     def is_thread(self) -> bool:

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from collections.abc import AsyncIterator, Sequence
 
 import pytest
 
 from icearchive.capture.source import (
     AttachmentGoneError,
+    AttachmentLinkExpiredError,
     ChannelDeleted,
     ChannelGoneError,
+    ChannelUnreadableError,
     Event,
     Gap,
     MessageCreated,
@@ -18,6 +21,8 @@ from icearchive.capture.source import (
     MessagesDeleted,
     RateLimitedError,
     Source,
+    SourceError,
+    SourceUnavailableError,
 )
 from icearchive.model import Channel, Guild, Message
 from tests.fixture_source import Crash, FixtureSource
@@ -40,7 +45,10 @@ async def _page(server: Source, at: int | None, limit: int) -> Sequence[Message]
     return await server.history_before(GENERAL, at, limit)
 
 
-def drain(events: AsyncIterator[Event]) -> list[Event]:
+def drain(server: FixtureSource, events: AsyncIterator[Event]) -> list[Event]:
+    """Close the server and collect what its event stream delivered."""
+    server.close()
+
     async def run() -> list[Event]:
         return [e async for e in events]
 
@@ -62,7 +70,7 @@ def test_events_follow_changes(server: FixtureSource) -> None:
     a, b = server.post(message(1)), server.post(message(2))
     edited = server.edit(a, "new words")
     server.delete(a, b)
-    assert drain(events) == [
+    assert drain(server, events) == [
         MessageCreated(a),
         MessageCreated(b),
         MessageEdited(edited),
@@ -82,7 +90,11 @@ def test_delete_and_edit_before_their_messages_are_returned(server: FixtureSourc
     server.during(1, meanwhile)
     page = asyncio.run(server.history_before(GENERAL, None))
     assert list(page) == [b, a]  # as they were before the edits and the deletion
-    assert [type(e) for e in drain(events)] == [MessageEdited, MessageEdited, MessagesDeleted]
+    assert [type(e) for e in drain(server, events)] == [
+        MessageEdited,
+        MessageEdited,
+        MessagesDeleted,
+    ]
     assert before(server) == [2]
 
 
@@ -90,7 +102,7 @@ def test_repeated_event(server: FixtureSource) -> None:
     events = server.events()
     a = server.post(message(1))
     server.repeat_last()
-    assert drain(events) == [MessageCreated(a), MessageCreated(a)]
+    assert drain(server, events) == [MessageCreated(a), MessageCreated(a)]
 
 
 def test_events_out_of_order(server: FixtureSource) -> None:
@@ -102,7 +114,7 @@ def test_events_out_of_order(server: FixtureSource) -> None:
         b = server.post(message(2))
         first = server.edit(b, "first")
         second = server.edit(b, "second")
-    assert drain(events) == [
+    assert drain(server, events) == [
         MessagesDeleted(GENERAL, (1,)),
         MessageCreated(a),
         MessageEdited(first),
@@ -117,7 +129,7 @@ def test_gap_loses_events_and_says_so(server: FixtureSource) -> None:
     with server.disconnected():
         server.delete(a)
         server.post(message(2))
-    assert drain(events) == [Gap()]
+    assert drain(server, events) == [Gap()]
     assert before(server) == [2]
 
 
@@ -131,7 +143,7 @@ def test_channel_deleted_halfway(server: FixtureSource) -> None:
     assert before(server, None, 2) == [3, 2]  # the first page still arrives
     with pytest.raises(ChannelGoneError):
         before(server, 2, 2)
-    assert drain(events) == [ChannelDeleted(thread.id), ChannelDeleted(GENERAL)]
+    assert drain(server, events) == [ChannelDeleted(thread.id), ChannelDeleted(GENERAL)]
 
 
 def test_rate_limit_does_nothing_and_passes(server: FixtureSource) -> None:
@@ -184,4 +196,141 @@ def test_an_edit_event_needs_its_time() -> None:
 
 def test_source_errors_and_events_show_no_content(server: FixtureSource) -> None:
     assert "synthetic message" not in repr(MessageCreated(message(1)))
-    assert str(ChannelGoneError(GENERAL)) == f"channel {GENERAL} is gone"
+    assert str(ChannelGoneError(GENERAL)) == f"channel {GENERAL} was deleted"
+
+
+def test_event_handled_before_its_page_arrives(server: FixtureSource) -> None:
+    """With a listener running beside the backfill, as the engine will."""
+    a, b = server.post(message(1)), server.post(message(2))
+    order: list[str] = []
+
+    async def meanwhile() -> None:
+        server.delete(a)
+        await server.handled()
+
+    async def listen(events: AsyncIterator[Event]) -> None:
+        async for event in events:
+            await asyncio.sleep(0)  # handling takes a while
+            order.append(type(event).__name__)
+
+    async def run() -> None:
+        listener = asyncio.create_task(listen(server.events()))
+        server.during(1, meanwhile)
+        page = await server.history_before(GENERAL, None)
+        order.append("page")
+        assert list(page) == [b, a]
+        server.post(message(3))  # the stream is still open
+        await server.handled()
+        assert not listener.done()
+        server.close()
+        await listener
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+    assert order == ["MessagesDeleted", "page", "MessageCreated"]
+
+
+def test_a_short_page_is_not_the_last(server: FixtureSource) -> None:
+    for i in range(1, 6):
+        server.post(message(i))
+    server.short_pages = 2
+    assert before(server) == [5, 4]
+    assert before(server, 4) == [3, 2]
+    assert before(server, 2) == [1]
+    assert before(server, 1) == []
+
+
+def test_lost_access_is_not_a_deletion(server: FixtureSource) -> None:
+    server.post(message(1))
+    events = server.events()
+    server.lose_access(GENERAL)
+    with pytest.raises(ChannelUnreadableError):
+        before(server)
+    server.post(message(2))
+    assert GENERAL not in [c.id for c in asyncio.run(server.channels())]
+    server.regain_access(GENERAL)
+    assert before(server) == [2, 1]
+    assert drain(server, events) == []
+
+
+def test_expired_link_is_renewed_by_reading_again(server: FixtureSource) -> None:
+    a = image(5001)
+    server.post(message(1, attachments=(a,)))
+    server.expire_links()
+    with pytest.raises(AttachmentLinkExpiredError):
+        asyncio.run(server.fetch_attachment(a))
+    (again,) = asyncio.run(server.history_before(GENERAL, 2, 1))
+    assert len(asyncio.run(server.fetch_attachment(again.attachments[0]))) == 1024
+
+
+def test_deleted_channel_may_send_only_its_own_event(server: FixtureSource) -> None:
+    server.add_channel(Channel(GENERAL + 500, GUILD, "a thread", "thread", parent_id=GENERAL))
+    events = server.events()
+    server.delete_channel(GENERAL, thread_events=False)
+    assert drain(server, events) == [ChannelDeleted(GENERAL)]
+    with pytest.raises(ChannelGoneError):
+        asyncio.run(server.history_before(GENERAL + 500, None))
+
+
+def test_during_works_on_files_and_newer_history(server: FixtureSource) -> None:
+    a = image(5001)
+    msg = server.post(message(1, attachments=(a,)))
+    server.during(1, lambda: server.edit(msg, "edited"))
+    (page,) = asyncio.run(server.history_after(GENERAL, 0))
+    assert page == msg
+    server.during(2, lambda: server.delete(msg))
+    assert len(asyncio.run(server.fetch_attachment(a))) == 1024  # already on its way
+    assert before(server) == []
+
+
+def test_crash_with_the_answer_on_its_way(server: FixtureSource) -> None:
+    server.post(message(1))
+
+    def crash() -> None:
+        raise Crash
+
+    server.during(1, crash)
+    with pytest.raises(Crash):
+        before(server)
+    assert before(server) == [1]
+
+
+def test_unavailable_then_back(server: FixtureSource) -> None:
+    server.post(message(1))
+    server.fail(1, SourceUnavailableError(503))
+    with pytest.raises(SourceUnavailableError, match="503"):
+        before(server)
+    assert before(server) == [1]
+
+
+SECRET = "https://cdn.example.net/1/a.png?ex=1&hm=signature"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RateLimitedError,
+        SourceUnavailableError,
+        ChannelGoneError,
+        ChannelUnreadableError,
+        AttachmentGoneError,
+        AttachmentLinkExpiredError,
+    ],
+)
+def test_source_errors_refuse_text_and_hide_what_was_underneath(
+    error: type[SourceError],
+) -> None:
+    with pytest.raises(TypeError):
+        error(SECRET)
+
+    def fail(careful: bool) -> None:
+        try:
+            raise RuntimeError(SECRET)
+        except RuntimeError:
+            if careful:
+                raise error(7) from None  # type: ignore[arg-type]
+            raise error(7)  # type: ignore[arg-type]  # noqa: B904 (forgotten on purpose)
+
+    for careful in (True, False):
+        with pytest.raises(error) as caught:
+            fail(careful)
+        assert SECRET not in "".join(traceback.format_exception(caught.value))

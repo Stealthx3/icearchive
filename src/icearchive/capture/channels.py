@@ -1,8 +1,8 @@
 """Which channels capture may read: only the ones the admin listed.
 
 * A listed channel covers its public threads, including ones made later.
-* A **private** thread is captured only if its own ID is listed: listing its channel says nothing
-  about a conversation most of that channel can't see.
+* A **private** thread, or one not known to be public, is captured only if its own ID is listed:
+  listing its channel says nothing about a conversation most of that channel can't see.
 * Listing a category doesn't list the channels in it. The admin names each channel.
 """
 
@@ -23,7 +23,7 @@ class Selection:
 def is_listed(channel: Channel, listed: frozenset[int]) -> bool:
     if channel.id in listed:
         return True
-    return channel.is_thread and not channel.private and channel.parent_id in listed
+    return channel.is_thread and channel.private is False and channel.parent_id in listed
 
 
 def select(channels: Iterable[Channel], listed: Iterable[int]) -> Selection:

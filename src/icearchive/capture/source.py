@@ -7,12 +7,20 @@ What a source promises, and what it doesn't:
 
 * **History pages are snapshots.** By the time a page is stored, its messages may have been edited
   or deleted; the events saying so may already have been delivered.
+* **Only an empty page is the end of a channel.** A short page isn't. Discord also answers with an
+  empty page when the bot may not read the history, so a source must check that permission itself
+  and raise :class:`ChannelUnreadableError`, or a backfill would finish with nothing in it.
 * **Events may repeat, arrive out of order, or be lost.** After a loss the source delivers
   :class:`Gap`; whatever happened to earlier messages in the meantime has to be found by reading
   history again.
-* **Errors say what to do next**: wait (:class:`RateLimitedError`), try later
-  (:class:`SourceUnavailableError`), or give up on that channel or file (:class:`ChannelGoneError`,
-  :class:`AttachmentGoneError`). They carry IDs at most, never content.
+* **An event may name a channel nobody has seen**, for example a new thread. Drop the event, call
+  ``channels()`` and select again. If the channel is now selected, its backfill picks up what was
+  dropped; if not, remember that, so the next event from it costs nothing.
+* **Errors say what to do next**: wait, try later, ask for access, or treat it as deleted. *Gone*
+  always means certainly deleted. When a source can't tell, it says *unreadable*, because capture
+  removes what is gone and must never do that over a lost permission.
+* **Errors carry IDs and numbers only.** A source raises them ``from None``: the error underneath
+  can hold a signed file address or a response body.
 """
 
 from __future__ import annotations
@@ -27,34 +35,71 @@ MAX_PAGE = 100  # Discord's limit for one history request
 
 
 class SourceError(Exception):
-    """The source couldn't answer."""
+    """The source couldn't answer. Raise one of the subclasses.
+
+    An error it was raised in place of is never shown with it, even if ``from None`` is forgotten.
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.__suppress_context__ = True
+
+
+def _number(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError("source errors take numbers and IDs, never text")
+    return value
 
 
 class RateLimitedError(SourceError):
     """Nothing was done; ask again after ``retry_after`` seconds."""
 
     def __init__(self, retry_after: float) -> None:
-        super().__init__(f"rate limited for {retry_after:g} s")
+        super().__init__(f"rate limited for {_number(retry_after):g} s")
         self.retry_after = retry_after
 
 
 class SourceUnavailableError(SourceError):
     """A temporary failure (network, Discord outage); the same request may work later."""
 
+    def __init__(self, status: int | None = None) -> None:
+        super().__init__(
+            "source unavailable" + ("" if status is None else f" (status {_number(status)})")
+        )
+        self.status = status
+
 
 class ChannelGoneError(SourceError):
-    """The channel was deleted, or can't be read any more."""
+    """The channel was certainly deleted. Never raised for a missing permission."""
 
     def __init__(self, channel_id: int) -> None:
-        super().__init__(f"channel {channel_id} is gone")
+        super().__init__(f"channel {_number(channel_id)} was deleted")
+        self.channel_id = channel_id
+
+
+class ChannelUnreadableError(SourceError):
+    """The bot may not read the channel or its history, or the source can't tell why it failed.
+    What is stored stays."""
+
+    def __init__(self, channel_id: int) -> None:
+        super().__init__(f"channel {_number(channel_id)} can't be read")
         self.channel_id = channel_id
 
 
 class AttachmentGoneError(SourceError):
-    """The file was deleted with its message, or its link no longer works."""
+    """The file was deleted, or its message was."""
 
     def __init__(self, attachment_id: int) -> None:
-        super().__init__(f"attachment {attachment_id} is gone")
+        super().__init__(f"attachment {_number(attachment_id)} was deleted")
+        self.attachment_id = attachment_id
+
+
+class AttachmentLinkExpiredError(SourceError):
+    """The file's address is no longer valid. Reading the message again gives a new one:
+    ``history_before(channel_id, message_id + 1, 1)``."""
+
+    def __init__(self, attachment_id: int) -> None:
+        super().__init__(f"the link to attachment {_number(attachment_id)} has expired")
         self.attachment_id = attachment_id
 
 
@@ -65,7 +110,11 @@ class MessageCreated:
 
 @dataclass(frozen=True)
 class MessageEdited:
-    """The whole message as it is after the edit; ``message.edited_at`` is always set."""
+    """The whole message as it is after the edit; ``message.edited_at`` is always set.
+
+    A source drops message updates without an edit time (a link preview loading, for example): the
+    member changed nothing.
+    """
 
     message: Message
 
@@ -84,6 +133,8 @@ class MessagesDeleted:
 
 @dataclass(frozen=True)
 class ChannelDeleted:
+    """The channel was deleted, with its threads. Its threads may get no event of their own."""
+
     channel_id: int
 
 
@@ -99,7 +150,10 @@ class Source(Protocol):
     async def guild(self) -> Guild: ...
 
     async def channels(self) -> Sequence[Channel]:
-        """Every channel and thread the source can read."""
+        """Every channel and thread the source can read, **archived threads included**.
+
+        Discord lists active and archived threads separately; a source asks for both.
+        """
         ...
 
     async def history_before(
@@ -120,5 +174,5 @@ class Source(Protocol):
     async def fetch_attachment(self, attachment: Attachment) -> bytes: ...
 
     def events(self) -> AsyncIterator[Event]:
-        """Live events, from the moment of the call."""
+        """Live events, from the moment of the call until the source is closed."""
         ...

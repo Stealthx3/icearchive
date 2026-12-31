@@ -33,3 +33,12 @@ def test_config_check_bad_kek(settings_file: Path, capsys: pytest.CaptureFixture
 def test_config_missing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--config", str(tmp_path / "none.toml"), "config", "check"]) == 2
     assert "not found" in capsys.readouterr().err
+
+
+def test_config_check_prints_warnings(
+    settings_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = settings_file.read_text(encoding="utf-8").replace("channels =", "chanels =")
+    settings_file.write_text(text, encoding="utf-8")
+    assert main(["--config", str(settings_file), "config", "check"]) == 0
+    assert "WARN unknown setting discord.chanels" in capsys.readouterr().err

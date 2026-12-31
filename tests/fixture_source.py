@@ -4,11 +4,15 @@
 (``post``, ``edit``, ``delete`` …); each change emits the event Discord would. Awkward cases:
 
 * **something happens while a page or file is on its way**: ``during(n, fn)`` runs ``fn`` in the nth
-  request, after its answer was taken and before it is returned. Used for a deletion or edit before
-  its message is stored, both at once, a channel deleted halfway, and a member who opts out or is
-  erased in the middle of a backfill;
+  request, after its answer was taken and before it is returned. ``fn`` may be a coroutine function;
+  awaiting ``handled()`` in it makes a running engine finish with an event *before* it gets the
+  page that event is about. Used for a deletion or edit before its message is stored, both at once,
+  a channel deleted halfway, and a member who opts out or is erased in the middle of a backfill;
 * **repeated and reordered events**: ``repeat_last()``, and ``held()`` with an order;
 * **a gap after a disconnect**: ``disconnected()`` loses its events and ends with ``Gap``;
+* **short pages that aren't the last**: ``short_pages = n``;
+* **a lost permission** (``lose_access``) as opposed to a deletion, and **expired file links**
+  (``expire_links``) as opposed to deleted files;
 * **rate limits and failures**: ``fail(n, error)`` makes the nth request fail, doing nothing;
 * **a restart at every step**: raise :class:`Crash` with ``fail`` or from ``during``, for each n in
   ``range(1, source.requests + 1)``, taking ``requests`` from an undisturbed run.
@@ -17,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,8 +30,10 @@ from datetime import datetime, timedelta
 from icearchive.capture.source import (
     MAX_PAGE,
     AttachmentGoneError,
+    AttachmentLinkExpiredError,
     ChannelDeleted,
     ChannelGoneError,
+    ChannelUnreadableError,
     Event,
     Gap,
     MessageCreated,
@@ -46,7 +53,11 @@ class FixtureSource:
         self._channels = {c.id: c for c in channels}
         self._messages: dict[int, dict[int, Message]] = {c.id: {} for c in channels}
         self._files: dict[int, bytes] = {}
-        self._listeners: list[asyncio.Queue[Event]] = []
+        self._links: dict[int, str] = {}  # each attachment's address that works now
+        self._unreadable: set[int] = set()
+        self._listeners: list[asyncio.Queue[Event | None]] = []
+        self._closed = False
+        self.short_pages = MAX_PAGE  # no page holds more than this, whatever the limit
         self._held: list[Event] | None = None
         self._connected = True
         self._last: Event | None = None
@@ -66,6 +77,7 @@ class FixtureSource:
         self._messages[message.channel_id][message.id] = message
         for att in message.attachments:
             self._files[att.id] = (files or {}).get(att.id, b"F" * (att.size or 0))
+            self._links[att.id] = att.url
         self._emit(MessageCreated(message))
         return message
 
@@ -97,8 +109,24 @@ class FixtureSource:
                 self._files.pop(att.id, None)
         self._emit(MessagesDeleted(channel_id, tuple(m.id for m in messages)))
 
-    def delete_channel(self, channel_id: int) -> None:
-        """Delete a channel with its threads. Discord sends no event for each message."""
+    def lose_access(self, channel_id: int) -> None:
+        """The bot can't read the channel any more: no pages, no events. Nothing is deleted."""
+        self._unreadable.add(channel_id)
+
+    def regain_access(self, channel_id: int) -> None:
+        self._unreadable.discard(channel_id)
+
+    def expire_links(self) -> None:
+        """Every file address handed out so far stops working; reading history gives new ones."""
+        for messages in self._messages.values():
+            for m in messages.values():
+                fresh = tuple(replace(a, url=a.url + "?renewed") for a in m.attachments)
+                self._links.update({a.id: a.url for a in fresh})
+                messages[m.id] = replace(m, attachments=fresh)
+
+    def delete_channel(self, channel_id: int, thread_events: bool = True) -> None:
+        """Delete a channel with its threads. Discord sends no event for each message, and may
+        send none for each thread (``thread_events=False``)."""
         threads = [
             c.id for c in self._channels.values() if c.is_thread and c.parent_id == channel_id
         ]
@@ -107,7 +135,8 @@ class FixtureSource:
                 for att in m.attachments:
                     self._files.pop(att.id, None)
             del self._channels[cid]
-            self._emit(ChannelDeleted(cid))
+            if thread_events or cid == channel_id:
+                self._emit(ChannelDeleted(cid))
 
     def current(self, channel_id: int) -> list[Message]:
         """The truth a finished capture must match, oldest first."""
@@ -116,7 +145,7 @@ class FixtureSource:
     # ---------- awkward deliveries ----------
 
     def _emit(self, event: Event) -> None:
-        if not self._connected:
+        if not self._connected or self._channel_of(event) in self._unreadable:
             return  # lost
         if self._held is not None:
             self._held.append(event)
@@ -124,6 +153,23 @@ class FixtureSource:
         self._last = event
         for queue in self._listeners:
             queue.put_nowait(event)
+
+    @staticmethod
+    def _channel_of(event: Event) -> int | None:
+        if isinstance(event, MessageCreated | MessageEdited):
+            return event.message.channel_id
+        return None if isinstance(event, Gap) else event.channel_id
+
+    async def handled(self) -> None:
+        """Wait until every listener has finished with every event delivered so far."""
+        for queue in self._listeners:
+            await queue.join()
+
+    def close(self) -> None:
+        """End every event stream once its events are delivered."""
+        self._closed = True
+        for queue in self._listeners:
+            queue.put_nowait(None)
 
     def repeat_last(self) -> None:
         """Deliver the last event again."""
@@ -171,18 +217,21 @@ class FixtureSource:
             raise error
         return self.requests
 
-    def _on_the_way(self, request: int) -> None:
+    async def _on_the_way(self, request: int) -> None:
         if (fn := self._during.pop(request, None)) is not None:
-            fn()
+            result = fn()
+            if inspect.isawaitable(result):
+                await result
+        await asyncio.sleep(0)  # like a network call: other tasks get a turn
 
     async def guild(self) -> Guild:
-        self._on_the_way(self._ask("guild"))
+        await self._on_the_way(self._ask("guild"))
         return self._guild
 
     async def channels(self) -> Sequence[Channel]:
         request = self._ask("channels")
-        answer = list(self._channels.values())
-        self._on_the_way(request)
+        answer = [c for c in self._channels.values() if c.id not in self._unreadable]
+        await self._on_the_way(request)
         return answer
 
     async def history_before(
@@ -191,8 +240,8 @@ class FixtureSource:
         request = self._ask(f"before {channel_id} {before}")
         self._check(channel_id, limit)
         page = [m for m in self.current(channel_id)[::-1] if before is None or m.id < before]
-        self._on_the_way(request)
-        return page[:limit]
+        await self._on_the_way(request)
+        return page[: min(limit, self.short_pages)]
 
     async def history_after(
         self, channel_id: int, after: int, limit: int = MAX_PAGE
@@ -200,12 +249,14 @@ class FixtureSource:
         request = self._ask(f"after {channel_id} {after}")
         self._check(channel_id, limit)
         page = [m for m in self.current(channel_id) if m.id > after]
-        self._on_the_way(request)
-        return page[:limit]
+        await self._on_the_way(request)
+        return page[: min(limit, self.short_pages)]
 
     def _check(self, channel_id: int, limit: int) -> None:
         if channel_id not in self._channels:
             raise ChannelGoneError(channel_id)
+        if channel_id in self._unreadable:
+            raise ChannelUnreadableError(channel_id)
         if not 1 <= limit <= MAX_PAGE:
             raise ValueError(f"limit is 1 to {MAX_PAGE}")
 
@@ -214,15 +265,22 @@ class FixtureSource:
         data = self._files.get(attachment.id)
         if data is None:
             raise AttachmentGoneError(attachment.id)
-        self._on_the_way(request)
+        if attachment.url != self._links[attachment.id]:
+            raise AttachmentLinkExpiredError(attachment.id)
+        await self._on_the_way(request)
         return data
 
     def events(self) -> AsyncIterator[Event]:
-        queue: asyncio.Queue[Event] = asyncio.Queue()
+        queue: asyncio.Queue[Event | None] = asyncio.Queue()
         self._listeners.append(queue)  # now, not when the first event is awaited
-        return self._drain(queue)
+        if self._closed:
+            queue.put_nowait(None)
+        return self._stream(queue)
 
-    async def _drain(self, queue: asyncio.Queue[Event]) -> AsyncIterator[Event]:
-        """Deliver what has been emitted, then stop, so a test ends by itself."""
-        while not queue.empty():
-            yield queue.get_nowait()
+    async def _stream(self, queue: asyncio.Queue[Event | None]) -> AsyncIterator[Event]:
+        """Deliver events until the source is closed. An event counts as handled when the listener
+        asks for the next one."""
+        while (event := await queue.get()) is not None:
+            yield event
+            queue.task_done()
+        queue.task_done()

@@ -53,11 +53,14 @@ stays in one server, so no review is expected. Check the portal's current wordin
 - [ ] Scopes: `bot`, `applications.commands`.
 - [ ] Bot permissions [assumption: least for Phases 2–8]:
   - View Channels
-  - Read Message History
+  - Read Message History (required: without it Discord returns empty pages instead of an error)
   - Send Messages and Send Messages in Threads (the seven-day notice; command replies)
   - Embed Links (the notice and replies)
   - Attach Files (the download command, if a year is sent as a file)
 - [ ] **Not** Administrator, Manage Messages, Manage Channels or any moderation permission.
+- [ ] Private threads are archived only if you list one by its own ID. Finding *archived* private threads
+      the bot hasn't joined would also need Manage Threads, a moderation permission. Recommended: don't
+      grant it; invite the bot to that thread instead. (Discord's documentation, checked 31 Dec 2026.)
 - [ ] Use the link only on the **test server** for now ([test server checklist](test-server.md)). The real
       server waits for the seven-day notice (Phase 8).
 

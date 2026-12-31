@@ -148,3 +148,15 @@ def test_capture_settings_parsed_and_checked(settings_file: Path) -> None:
         data["capture"] = bad
         with pytest.raises(ConfigError):
             parse(data)
+
+
+def test_misspelt_and_empty_channel_list_warned(settings_file: Path) -> None:
+    data = _data(settings_file)
+    assert parse(data).warnings == ()
+    discord = data["discord"]
+    assert isinstance(discord, dict)
+    discord["chanels"] = discord.pop("channels")
+    assert parse(data).warnings == (
+        "unknown setting discord.chanels is ignored",
+        "discord.channels lists no channel: nothing will be archived",
+    )

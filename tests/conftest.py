@@ -61,6 +61,7 @@ def pg_conn() -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
 
     with psycopg.connect(TEST_DSN, autocommit=True) as admin:
         admin.execute("DROP SCHEMA IF EXISTS keystore CASCADE")
+        admin.execute("DROP SCHEMA IF EXISTS rights CASCADE")
         admin.execute("DROP SCHEMA public CASCADE")
         admin.execute("CREATE SCHEMA public")
     with psycopg.connect(TEST_DSN) as conn:

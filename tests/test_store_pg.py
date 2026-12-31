@@ -10,7 +10,7 @@ import psycopg
 import pytest
 
 from icearchive.crypto import author_hash, new_key, open_sealed, seal, unwrap_key, wrap_key
-from icearchive.store.migrate import migrate, status
+from icearchive.store.migrate import discover, migrate, status
 
 pytestmark = pytest.mark.pg
 Conn = psycopg.Connection[tuple[Any, ...]]
@@ -84,10 +84,11 @@ def _count(conn: Conn, sql: str, *params: object) -> int:
 
 def test_migrate_from_zero_then_idempotent(pg_conn: Conn) -> None:
     first = migrate(pg_conn)
-    assert [m.version for m in first] == [1]
+    every = [m.version for m in discover()]
+    assert [m.version for m in first] == every
     assert migrate(pg_conn) == []
     applied, todo = status(pg_conn)
-    assert applied == [1]
+    assert applied == every
     assert todo == []
 
 
@@ -171,7 +172,7 @@ def test_erase_author_destroys_key_and_keeps_others(pg_conn: Conn) -> None:
     assert (
         _count(
             pg_conn,
-            "SELECT count(*) FROM erasures WHERE author_hash = %s",
+            "SELECT count(*) FROM rights.erasures WHERE author_hash = %s",
             author_hash(PEPPER, ALICE),
         )
         == 1

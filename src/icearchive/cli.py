@@ -7,6 +7,8 @@ Phase 0 commands:
   (values are never printed)
 * ``icearchive db migrate``: apply pending raw store migrations
 * ``icearchive db status``: list applied and pending migrations
+* ``icearchive rights init``: record the pepper's and the KEK's check values in the rights schema,
+  once, after the first migration; capture refuses to start until they're there
 * ``icearchive check``: settings, database and migrations together; the container's Phase 0 command
 
 The bot (``icearchive bot``) arrives with Phase 2's capture core.
@@ -95,6 +97,21 @@ def cmd_db_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rights_init(args: argparse.Namespace) -> int:
+    from icearchive.store.archive import Archive, Keyring, StoreError
+
+    settings = _settings(args)
+    keyring = Keyring.from_settings(settings.crypto)
+    with _connect(settings) as conn:
+        try:
+            made = Archive.initialize_rights(conn, keyring)
+        except StoreError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+    print("OK check values recorded" if made else "OK check values already recorded and matching")
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     if cmd_config_check(args) != 0:
         return 1
@@ -129,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
     db.add_parser("migrate", help="apply pending migrations").set_defaults(func=cmd_db_migrate)
     db.add_parser("status", help="list applied and pending migrations").set_defaults(
         func=cmd_db_status
+    )
+    rights = sub.add_parser("rights", help="members' rights").add_subparsers(
+        dest="action", required=True
+    )
+    rights.add_parser("init", help="record the pepper and KEK check values").set_defaults(
+        func=cmd_rights_init
     )
     sub.add_parser("check", help="settings, database and migrations").set_defaults(func=cmd_check)
     return parser

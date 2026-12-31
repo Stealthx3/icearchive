@@ -16,12 +16,18 @@ ebooks for the server's members. Contact for anything in this policy: [role cont
 
 From the channels the server's admins choose to archive, and only those:
 
-- your messages: text, edits, replies, embeds, stickers and attachments (images and files);
+- your messages: text, replies, embeds, stickers and attachments (images and files). When you edit a
+  message, we keep only the latest version; an attachment you remove in an edit is removed here too;
 - the time of each message and its channel;
 - your Discord user ID, user name, display name and avatar, as they appear with your messages.
 
-We don't collect messages from other channels, direct messages, your server membership list, your
-presence or activity, or anything from other servers.
+We don't collect messages from other channels, direct messages, messages posted by bots or webhooks,
+your server membership list, your presence or activity, or anything from other servers.
+
+When someone mentions you, we store the mention as a code that only the archive can link to you, never
+your ID or name. If you erase your data, the archive no longer holds anything that links that code to
+you; only someone with both the archive's secret key and your Discord ID could work it out. Your words that
+another member quoted in their own message stay, as part of their message.
 
 ## Why
 
@@ -59,6 +65,14 @@ else: no advertising, no profiling, no training of AI models, no sale.
 
 As long as the server keeps the archive, unless a channel has a shorter retention period [list, if any].
 If the archive closes, every key is destroyed and the archive deleted.
+
+Backups are kept for [35] days. If the archive is ever restored from one:
+
+- the newest list of members who opted out or erased their data always applies: opted-out members aren't
+  archived again, and erased members' data is removed again before the archive starts;
+- a single message you deleted after that backup was made can come back, because the backup still holds
+  it. [Owner: how members are told about a restore, so they can delete such a message again.] Once the
+  backup is [35] days old it's gone, and so is that copy.
 
 ## Children
 

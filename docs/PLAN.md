@@ -82,12 +82,33 @@ session, 26 Dec).
 
 **Goal.** The IceArchive bot captures the admin-listed channels of one server into the raw store.
 
-- [ ] Bot connection with the least intents (Guilds, Guild Messages, Message Content) [assumption].
+Started ahead of the Phase 1 gate on the coordinating session's call (31 Dec): everything that needs neither
+the owner's IceTome answers nor the Discord application is built against synthetic fixtures first. None of
+the five IceTome answers affects Phase 2. The live parts need the Discord application and test server.
+
+- [x] Capture exclusions: an opt-out list beside the erasure list, both by keyed hash, checked before
+      anything is stored (migration 0002).
+- [x] Store layer: per-author keys made on first sight; sealed messages, edits as revisions, deletions as
+      content-free redactions, bulk deletes, sealed profile snapshots; removed messages never restored.
+- [x] Attachments sealed with the author's key onto the blob volume (content-addressed, atomic writes).
+- [ ] A Discord-neutral capture model and source interface, with a synthetic fixture source.
 - [ ] Admin channel list (settings file first, panel in Phase 6).
-- [ ] REST backfill with resumable cursors (`capture_cursors`).
-- [ ] Live capture: create, edit (new revision), delete (redaction record), bulk delete.
-- [ ] Attachments fetched, encrypted with the author's key, stored on the blob volume.
-- [ ] Rate-limit handling; restart without gaps.
+- [ ] REST backfill with resumable cursors (`capture_cursors`), rate-limit backoff, restart without gaps.
+- [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
+- [ ] Before any live data (second review of the capture store, 31 Dec), in the engine's PR:
+  - [ ] Early markers and early edits expire.
+  - [ ] A lock timeout, and a transaction timeout well below the orphan sweep's hour.
+  - [ ] `sweep_orphans` refuses when no attachments are recorded but files exist.
+  - [ ] After an error at commit, files are left to the sweep: the commit may have succeeded.
+  - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
+  - [ ] A backfilled message with a newer `edited_at` than the stored one replaces its text.
+  - [ ] A file is fetched later when only its metadata was kept.
+  - [ ] Cached keys are cleared in every `Archive` after an erasure.
+  - [ ] `redact_message` takes the message lock once retention is wired up.
+  - [ ] `log_error_verbosity=terse` on the database.
+  - [ ] The queue sweep and the orphan sweep run on a schedule.
+- [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)
+      [assumption]. Runs only once the Discord application and test server exist.
 
 **Exit test.** In the owner's test server: backfill of a seeded channel, then live edits and deletes, show
 up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner.
@@ -101,8 +122,12 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
 - [ ] Erasure: destroy the author's key (crypto-shredding), redact their messages, delete their profile
       and the author row, so `messages.author_id` no longer exists in the live database. Archive backups
       keep that plaintext ID (with times and channels, no content) until they age out (35 days).
-- [ ] Backups in two streams (`docs/RAW-STORE.md`, *Backups*): the archive without the `keystore`
-      schema (35-day retention), and the keystore alone (7-day retention); logical dumps only. Erasure
+- [ ] A restore procedure and command: always the newest `rights` backup; every member on the erasure
+      list is erased again from the restored data before capture starts (an archive backup still holds
+      their rows). Capture's exclusion check alone doesn't remove them.
+- [ ] Backups in three streams (`docs/RAW-STORE.md`, *Backups*): the archive without the `keystore` and
+      `rights` schemas (35-day retention), the keystore alone (7-day retention) and the rights schema
+      alone (newest always kept); logical dumps only. Erasure
       is complete for content after 7 days and for metadata after 35 [assumption: both numbers].
 - [ ] Erasure blocks re-capture (keyed hash of the author, no ID kept) [assumption].
 - [ ] Retention jobs per channel; a log of each run.

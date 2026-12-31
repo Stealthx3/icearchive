@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from icearchive.policy import CapturePolicy
+
 DEFAULT_PATH = Path("/etc/icearchive/icearchive.toml")
 
 # Keys that would hold a secret's value. Each must be given as ``<key>_file`` instead.
@@ -107,6 +109,7 @@ class Settings:
     database: DatabaseSettings
     crypto: CryptoSettings
     blob_dir: Path
+    capture: CapturePolicy = field(default_factory=CapturePolicy)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -173,7 +176,8 @@ def parse(data: dict[str, Any]) -> Settings:
         raise ConfigError("database.port must be a port number")
     storage = data.get("storage", {})
     blob_dir = Path(storage.get("blob_dir", "/var/lib/icearchive/blobs"))
-    known = {"discord", "database", "crypto", "storage"}
+    capture = _capture(data.get("capture", {}))
+    known = {"discord", "database", "crypto", "storage", "capture"}
     return Settings(
         discord=DiscordSettings(
             guild_id=guild_id,
@@ -193,8 +197,26 @@ def parse(data: dict[str, Any]) -> Settings:
             pepper_file=_secret(cr, "crypto", "pepper"),
         ),
         blob_dir=blob_dir,
+        capture=capture,
         extra={k: v for k, v in data.items() if k not in known},
     )
+
+
+def _capture(section: Any) -> CapturePolicy:
+    if not isinstance(section, dict):
+        raise ConfigError("[capture] must be a table")
+    unknown = set(section) - {"keep_edit_history", "capture_bots", "max_attachment_mb"}
+    if unknown:
+        raise ConfigError(f"unknown capture setting(s): {', '.join(sorted(unknown))}")
+    default = CapturePolicy()
+    keep = section.get("keep_edit_history", default.keep_edit_history)
+    bots = section.get("capture_bots", default.capture_bots)
+    mb = section.get("max_attachment_mb", default.max_attachment_bytes // (1024 * 1024))
+    if not isinstance(keep, bool) or not isinstance(bots, bool):
+        raise ConfigError("capture.keep_edit_history and capture.capture_bots are true or false")
+    if not isinstance(mb, int) or isinstance(mb, bool) or not 0 < mb <= 1024:
+        raise ConfigError("capture.max_attachment_mb must be 1 to 1024")
+    return CapturePolicy(keep, bots, mb * 1024 * 1024)
 
 
 def load(path: Path | None = None, environ: dict[str, str] | None = None) -> Settings:

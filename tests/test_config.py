@@ -128,3 +128,23 @@ def test_conninfo_reads_password(settings_file: Path) -> None:
     info = s.database.conninfo()
     assert "dbname=icearchive" in info
     assert "placeholder-password" in info
+
+
+def test_capture_defaults_are_the_protective_ones(settings_file: Path) -> None:
+    c = load(settings_file, environ={}).capture
+    assert (c.keep_edit_history, c.capture_bots, c.max_attachment_bytes) == (
+        False,
+        False,
+        100 * 1024 * 1024,
+    )
+
+
+def test_capture_settings_parsed_and_checked(settings_file: Path) -> None:
+    data = _data(settings_file)
+    data["capture"] = {"keep_edit_history": True, "capture_bots": True, "max_attachment_mb": 8}
+    c = parse(data).capture
+    assert (c.keep_edit_history, c.capture_bots, c.max_attachment_bytes) == (True, True, 8 << 20)
+    for bad in ({"keep_edit_history": "yes"}, {"max_attachment_mb": 0}, {"surprise": 1}):
+        data["capture"] = bad
+        with pytest.raises(ConfigError):
+            parse(data)

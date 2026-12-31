@@ -22,7 +22,7 @@ ALTER TABLE channels ADD COLUMN name_hidings integer NOT NULL DEFAULT 0;
 CREATE FUNCTION note_hidden_name() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.name_hidden AND (TG_OP = 'INSERT' OR NOT OLD.name_hidden) THEN
-        NEW.name_hidings := 1 + coalesce(NEW.name_hidings,
+        NEW.name_hidings := 1 + greatest(NEW.name_hidings,
             (SELECT h.hidings FROM rights.hidden_names h WHERE h.thread_id = NEW.channel_id));
     END IF;
     RETURN NEW;

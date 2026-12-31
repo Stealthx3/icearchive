@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - Discord's messages, channels, events and refusals turned into the archive's records
   (`icearchive.capture.discord_data`), without a connection.
+- Withheld words (migration 0006): a stored message that its member edits while opted out appears nowhere any
+  more.
 - Before any real data (migration 0005): nothing is read without the message content intent, a file counts as
   gone only by its message, taking a channel off counts even when Discord is out or an old backup is
   restored, and gaps can be read after all. If the intent is lost during a run, the run ends before it stores

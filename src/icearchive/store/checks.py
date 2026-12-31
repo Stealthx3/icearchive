@@ -106,7 +106,7 @@ class Checks:
             # Not if the row says when it was hidden: then the thread was renamed since.
             a._execute(
                 "UPDATE channels c SET name_hidden = true"
-                " WHERE c.kind = 'thread' AND c.name_hidden_at IS NULL"
+                " WHERE c.kind = 'thread'"
                 " AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
                 " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
             )

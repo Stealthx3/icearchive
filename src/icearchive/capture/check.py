@@ -253,8 +253,8 @@ class Check(Reader):
     ) -> tuple[Message | Malformed | None, datetime]:
         """The message as it is now; None if it was certainly deleted. A blank one is certainly
         blank, as in :meth:`_read_page`."""
-        read_at = await self._store(Archive.now)
         found = await self._ask_for(channel_id, message_id)
+        read_at = await self._store(Archive.now)
         if isinstance(found, Message) and found.is_blank:
             await self._need_content()
             found = await self._ask_for(channel_id, message_id)
@@ -279,6 +279,6 @@ class Check(Reader):
             if gone.message_id != message_id:
                 raise UnexpectedDataError("answer", message_id, "about another message") from None
             return None
-        if False:
+        if found.id != message_id:
             raise UnexpectedDataError("answer", message_id, "about another message")
         return found

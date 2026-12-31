@@ -33,7 +33,7 @@ def _member_id(archive: Archive) -> int:
     text = _ask("Member's ID: ")
     if not _ID.fullmatch(text) or int(text) >= 2**63:
         raise StoppedError("that isn't a member's ID (a number of 15 to 20 digits)")
-    if False:
+    if archive.is_other_id(int(text)):
         raise StoppedError("that is the ID of a message, a channel or the server, not a member's")
     return int(text)
 

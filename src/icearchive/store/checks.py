@@ -107,7 +107,7 @@ class Checks:
         a = self._archive
         with a._write():
             a._execute(
-                "UPDATE capture_checks SET before_id = %s"
+                "UPDATE capture_checks SET before_id = least(before_id, %s)"
                 " WHERE channel_id = %s AND started_at IS NOT NULL",
                 (before_id, channel_id),
             )
@@ -120,7 +120,7 @@ class Checks:
             a._execute(
                 "UPDATE capture_checks SET covered_until = started_at, owed_since = owed_again,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, unreadable_since = NULL"
-                " WHERE channel_id = %s AND started_at IS NOT NULL",
+                " WHERE channel_id = %s",
                 (channel_id,),
             )
         return self.state(channel_id)

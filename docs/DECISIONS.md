@@ -81,3 +81,5 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Words last edited during an opt-out aren't stored either, and a thread started during one gets no name (coordinating session's ruling, the owner's veto open)
 - **2026-12-31** · note · Discord's time is the `Date` header of the channel list's answer, read with discord.py's `http_trace` option; to be confirmed on the test server (by claude)
 - **2026-12-31** · decision · No real data is read before the four points "before any real data" in PLAN are merged (coordinating session)
+- **2026-12-31** · decision · An edit made while a channel was off the list still reaches a stored message (coordinating session, the owner's veto open)
+- **2026-12-31** · decision · An answer without Discord's time counts as no answer, and a time without a zone is refused (coordinating session's review)

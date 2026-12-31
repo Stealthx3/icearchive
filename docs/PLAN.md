@@ -118,14 +118,18 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
       bot can't see; one bad file or message doesn't hold up its channel; file sizes and refused files; a
       count of missing files; a channel put back on the list is captured from that moment; a second busy
       server stopped at every step of the second run.
-- [ ] **Before any real data** (the review of the robust backfill; its own PR, before the store part for checks):
-  - [ ] A channel is taken off the list by its stored ID before Discord is asked. The operator's guide says
+- [x] **Before any real data** (the review of the robust backfill; its own PR, before the store part for checks):
+  - [x] A channel is taken off the list by its stored ID before Discord is asked. The operator's guide says
         a run is needed between taking a channel off and putting it back.
-  - [ ] `read_passed_over`: covers the threads, keeps the gap until it is really read, and works beside a
+  - [x] `read_passed_over`: covers the threads, keeps the gap until it is really read, and works beside a
         running reader.
-  - [ ] An old archive restored beside the newest rights backup keeps the gaps and doesn't read them.
-  - [ ] Nothing is read without the message content intent. A file counts as gone only after its message, read
+  - [x] An old archive restored beside the newest rights backup keeps the gaps and doesn't read them.
+  - [x] Nothing is read without the message content intent. A file counts as gone only after its message, read
         again, no longer lists it.
+- [ ] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
+      opt-out appears nowhere from then on.
+- [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
+      an early edit of a message in a gap or an opt-out isn't kept.
 - [ ] Later: remember a refused message's ID; read the cursor again after claiming the reader's lock on a new
       connection; a test that a stopped migration leaves nothing behind.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.

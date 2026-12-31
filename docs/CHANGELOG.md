@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Before any real data (migration 0005): nothing is read without the message content intent, a file counts as
+  gone only by its message, taking a channel off counts even when Discord is out or an old backup is
+  restored, and gaps can be read after all. The operator's guide begins.
 - The backfill, more robust (migration 0004): one run at a time, a report in every case, one bad message or
   file holds nothing up, states for files that can't be fetched, and nothing read from an opt-out or from
   the time a channel was off the list.

@@ -41,6 +41,13 @@ goes near the real one. Claude prepared this checklist and has done none of it.
 Before capture runs on the test server for longer than a try, the IceArchive session finds out how Discord
 really answers. The live engine's [design](../design/live-engine.md) rests on these:
 
+**First of all, before anything is captured there:**
+
+- [ ] The list of channels comes with a `Date` header, and it agrees with the times in new message IDs. (The
+      public gateway address sends one; checked 31 Dec 2026.)
+
+Then:
+
 - [ ] A history page has no holes: every message between its first and last is in it.
 - [ ] Asking for one deleted message says "unknown message".
 - [ ] Asking for one message without the permission to see the channel, or to read its history, says
@@ -50,7 +57,5 @@ really answers. The live engine's [design](../design/live-engine.md) rests on th
 - [ ] Without the message content intent, messages come with empty text and no files, and the bot can tell
       beforehand that it lacks the intent. (You switch it off and on again in the Developer Portal.)
 - [ ] Whether updates arrive without an edit time, and whether deleting a channel sends events for its threads.
-- [ ] The list of channels comes with a `Date` header, and it agrees with the times in new message IDs. (The
-      public gateway address sends one; checked 31 Dec 2026.)
 - [ ] How many requests a second Discord allows for history and for single messages.
 - [ ] Whether events are ever lost without the library reporting a gap.

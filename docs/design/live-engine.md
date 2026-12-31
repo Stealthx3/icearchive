@@ -113,7 +113,9 @@ An opted-out member's files aren't asked for and don't count as tries; opting in
 **What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
 member decided not to be recorded then. An edit made then counts too. What was posted while a channel was off
 the admin's list (in Discord's time, from the last run that saw it listed to the first that sees it listed
-again) is read only when the operator asks for it. The operator's guide says
+again) is read only when the operator asks for it. An *edit* made in that time still reaches a message that is
+already stored: taking a channel off is the operator's choice about capturing, not a member's wish to be left
+out, and the newer text is the one members want shown. The operator's guide says
 what that means: members may have written there because it wasn't archived.
 
 ## 5. What the operator sees

@@ -161,6 +161,10 @@ class ChannelList:
     channels: tuple[Channel, ...]
     at: datetime  # Discord's own time of this answer (its ``Date`` header, exact to the second)
 
+    def __post_init__(self) -> None:
+        if self.at.tzinfo is None:
+            raise ValueError("a time without a zone could be off by hours")
+
 
 class Source(Protocol):
     async def guild(self) -> Guild: ...
@@ -170,8 +174,14 @@ class Source(Protocol):
 
         Discord lists active and archived threads separately; a source asks for both. ``at`` is
         the time of the **first** answer, and never this machine's clock: it decides what counts
-        as posted while a channel was off the list.
+        as posted while a channel was off the list. Raises :class:`SourceUnavailableError` if the
+        header is missing or can't be read.
         """
+        ...
+
+    async def has_message_content(self) -> bool:
+        """Whether the bot has the message content intent. Without it Discord sends every message
+        with empty text, no embeds and no files."""
         ...
 
     async def can_read_history(self, channel_id: int) -> bool:

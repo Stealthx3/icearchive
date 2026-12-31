@@ -110,6 +110,13 @@ the archive; Phase 3 writes the procedure.
   Discord's time and this machine's clock are more than an hour apart: a wrong time, once stored, would let in
   what was posted meanwhile. (An archive from before migration 0004 has no such time: a channel that was off the
   list then has no gap when it is put back.)
+  That a channel is off, and since when, is kept in `rights` (`rights.off_list`), so an old archive backup can't undo it.
+  `read_passed_over` marks a gap to be read after all; it goes once a run has read the channel and every
+  thread it covers. A message that is already stored still takes a newer text, gap or not. An answer without
+  Discord's time counts as no answer.
+- **A blank message proves nothing.** Without the message content intent Discord sends messages without text,
+  embeds or files. Nothing is read without the intent, and a blank version never replaces a stored one or
+  makes a file count as deleted.
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
   stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the

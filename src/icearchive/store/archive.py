@@ -13,7 +13,9 @@ Every write goes through :class:`Archive`:
   or the blob volume. The data key is kept only wrapped by the key-encryption key (KEK).
 * **Files follow their rows.** Files whose rows are dropped are queued for deletion in the same
   transaction and swept after the commit; files left by a failed write or a crash are swept as
-  orphans once they are older than a grace period.
+  orphans once they are older than a grace period. A write can't outlast that period
+  (``TRANSACTION_TIMEOUT``).
+* **Lock order is member, message, rows**, and rows of several messages in ascending ID order.
 * **No start without the rights schema.** The pepper and the KEK are checked against stored check
   values, so a changed pepper can't silently empty the exclusion lists.
 
@@ -32,7 +34,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, LiteralString
@@ -40,7 +42,7 @@ from typing import TYPE_CHECKING, Any, LiteralString
 import psycopg
 
 from icearchive import crypto
-from icearchive.model import Attachment, Author, Message
+from icearchive.model import Attachment, Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store.blobs import BlobStore
 
@@ -49,7 +51,12 @@ if TYPE_CHECKING:
 
 DISCORD_EPOCH_MS = 1_420_070_400_000
 _MEMBER_LOCK = 0x1CEA_0001
-_MESSAGE_LOCK = 0x1CEA_0002
+LOCK_TIMEOUT = "10s"  # waiting for another writer
+TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
+ORPHAN_GRACE = timedelta(hours=1)
+EARLY_KEPT = timedelta(hours=24)  # far longer than a history page can be on its way
+_BATCH = 500  # messages removed per transaction; each costs a lock
+_RETRYABLE = {"55P03", "40P01", "40001"}  # lock timeout, deadlock, conflict
 _PEPPER_CHECK = b"icearchive:pepper-check:v1"
 _RESTORE_RIGHTS = "restore the newest rights backup (the `rights` schema) before capture"
 _USER_MENTION = re.compile(r"<@!?(\d{15,21})>")
@@ -57,6 +64,28 @@ _USER_MENTION = re.compile(r"<@!?(\d{15,21})>")
 
 class StoreError(Exception):
     """A database error, reported by SQLSTATE only."""
+
+    def __init__(self, text: str, sqlstate: str | None = None, retryable: bool = False) -> None:
+        super().__init__(text)
+        self.sqlstate = sqlstate
+        self.retryable = retryable  # nothing was written; the same call may work now, as it is
+
+    @classmethod
+    def of(cls, exc: psycopg.Error) -> StoreError:
+        if exc.sqlstate is None:
+            return cls("database connection lost")
+        return cls(f"database error {exc.sqlstate}", exc.sqlstate, exc.sqlstate in _RETRYABLE)
+
+
+class CommitUnknownError(StoreError):
+    """The connection failed while committing: the write may or may not have happened.
+
+    Call the method again, on a new connection: none of them does harm when repeated.
+    """
+
+
+class SweepRefusedError(StoreError):
+    """Sweeping would delete every file there is; the database is probably the wrong one."""
 
 
 class RightsNotReadyError(StoreError):
@@ -101,6 +130,20 @@ def _json(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")
 
 
+@dataclass(frozen=True)
+class Cursor:
+    """How far a channel's capture has come. IDs of messages seen, not necessarily stored."""
+
+    oldest: int | None = None  # the backfill continues before this one
+    newest: int | None = None  # catching up after a gap starts after this one
+    backfill_done: bool = False
+
+
+def pseudonymize_text(keyring: Keyring, text: str) -> str:
+    """Replace each user mention in ``text`` with the member's keyed pseudonym."""
+    return _USER_MENTION.sub(lambda m: f"<@~{keyring.mention(int(m.group(1)))}>", text)
+
+
 def pseudonymize(keyring: Keyring, payload: dict[str, Any]) -> dict[str, Any]:
     """Replace user mentions with keyed pseudonyms: in the text, in every string of the embeds, and
     in the mention list.
@@ -111,7 +154,7 @@ def pseudonymize(keyring: Keyring, payload: dict[str, Any]) -> dict[str, Any]:
 
     def clean(value: Any) -> Any:
         if isinstance(value, str):
-            return _USER_MENTION.sub(lambda m: f"<@~{keyring.mention(int(m.group(1)))}>", value)
+            return pseudonymize_text(keyring, value)
         if isinstance(value, dict):
             return {clean(k): clean(v) for k, v in value.items()}
         if isinstance(value, list | tuple):
@@ -151,7 +194,14 @@ class Archive:
         self.policy = policy or CapturePolicy()
         self._keys: dict[int, tuple[str, bytes]] = {}  # author_id → (key_id, data key), committed
         self._txn_keys: dict[int, tuple[str, bytes]] = {}  # made in the open transaction
+        self._erasures_seen: int | None = None
+        self._commit_sent = False
         self.check_rights()
+        self._execute(
+            "SELECT set_config('lock_timeout', %s, false),"
+            " set_config('transaction_timeout', %s, false)",
+            (LOCK_TIMEOUT, TRANSACTION_TIMEOUT),
+        )
 
     # ---------- setup checks ----------
 
@@ -169,7 +219,7 @@ class Archive:
         except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
             raise RightsNotReadyError(f"the rights schema is missing; {_RESTORE_RIGHTS}") from None
         except psycopg.Error as exc:
-            raise StoreError(f"database error {exc.sqlstate}") from None
+            raise StoreError.of(exc) from None
 
     @staticmethod
     def _initialize_rights(conn: psycopg.Connection[tuple[Any, ...]], keyring: Keyring) -> bool:
@@ -228,7 +278,7 @@ class Archive:
                 for r in self._execute("SELECT name, value FROM rights.key_checks").fetchall()
             }
         except psycopg.Error as exc:
-            raise StoreError(f"database error {exc.sqlstate}") from None
+            raise StoreError.of(exc) from None
         if not rows:
             raise RightsNotReadyError(
                 "the rights schema isn't initialized: run `icearchive rights init`"
@@ -244,23 +294,47 @@ class Archive:
         try:
             return self.conn.execute(sql, params)
         except psycopg.Error as exc:
-            raise StoreError(f"database error {exc.sqlstate}") from None
+            raise StoreError.of(exc) from None
 
     @contextmanager
     def _write(self) -> Iterator[None]:
-        """One transaction; keys made inside are cached only if it commits; errors lose detail."""
+        """One transaction; keys made inside are cached only if it commits; errors lose detail.
+
+        An error before the commit was sent means nothing was written. After that, the outcome is
+        unknown (:class:`CommitUnknownError`), and ``_commit_sent`` says so to the caller.
+        """
         self._txn_keys = {}
+        self._commit_sent = False
         try:
             with self.conn.transaction():
                 yield
+                self._commit_sent = True
         except psycopg.Error as exc:
             self._txn_keys = {}
-            raise StoreError(f"database error {exc.sqlstate}") from None
+            if self._commit_sent:
+                raise CommitUnknownError("the commit's outcome is unknown", exc.sqlstate) from None
+            raise StoreError.of(exc) from None
         except BaseException:
             self._txn_keys = {}
             raise
         self._keys.update(self._txn_keys)
         self._txn_keys = {}
+
+    @contextmanager
+    def _write_files(self) -> Iterator[list[str]]:
+        """A write that also puts files on the volume. If it certainly failed, they are removed; if
+        its outcome is unknown they stay, because rows may point at them, and the orphan sweep
+        settles it."""
+        written: list[str] = []
+        try:
+            with self._write():
+                yield written
+        except BaseException:
+            if not self._commit_sent:
+                for path in written:
+                    with suppress(OSError):  # the orphan sweep gets it
+                        self.blobs.delete(path)
+            raise
 
     def _lock_member(self, author_id: int, exclusive: bool) -> None:
         key = _int32(int.from_bytes(self.keyring.author_hash(author_id)[:8], "big"))
@@ -270,7 +344,7 @@ class Archive:
             self._execute("SELECT pg_advisory_xact_lock_shared(%s, %s)", (_MEMBER_LOCK, key))
 
     def _lock_message(self, message_id: int) -> None:
-        self._execute("SELECT pg_advisory_xact_lock(%s, %s)", (_MESSAGE_LOCK, _int32(message_id)))
+        self._execute("SELECT lock_message(%s)", (message_id,))
 
     def _admit(self, author: Author) -> bool:
         """Inside a write: lock the member, then check they may be stored."""
@@ -286,10 +360,19 @@ class Archive:
         h = self.keyring.author_hash(author_id)
         row = self._execute(
             "SELECT EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s)"
-            " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s)",
+            " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s),"
+            " (SELECT count(*) FROM rights.erasures)",
             (h, h),
         ).fetchone()
-        return bool(row and row[0])
+        assert row is not None  # noqa: S101 (a SELECT without FROM always has a row)
+        self._notice_erasures(int(row[1]))
+        return bool(row[0])
+
+    def _notice_erasures(self, count: int) -> None:
+        """Forget every cached key once anyone was erased, here or by another process."""
+        if count != self._erasures_seen:
+            self._keys.clear()
+            self._erasures_seen = count
 
     def opt_out(self, author_id: int) -> None:
         """Stop archiving a member from now on. Waits for their writes already in flight."""
@@ -334,25 +417,297 @@ class Archive:
                 (guild_id, name),
             )
 
-    def ensure_channel(
+    def save_channel(self, channel: Channel, archived: bool | None = None) -> bool:
+        """Record a channel or thread; return whether it was. ``archived`` (on the admin's list)
+        changes only when given; a new one starts unlisted.
+
+        Nothing is stored for a deleted channel, nor for a thread whose channel is deleted or isn't
+        stored: save the channel first.
+
+        A thread's name is its starter's words: it is sealed with their key, and left out when
+
+        * they aren't known as a person yet: a bot's thread can be named after a member ("help-…"),
+          and nothing would remove that with the member's data. Save the thread again once
+          something of theirs is stored;
+        * they were erased or opted out;
+        * the thread is private, or not known to be public, and isn't listed;
+        * the thread is older than its channel's retention.
+        """
+        with self._write():
+            if not channel.is_thread:
+                return self._store_channel(channel, channel.name, archived)
+            author = self._thread_owner(channel.owner_id)  # locks the member before any row
+            parent = self._execute(
+                "SELECT deleted_at IS NOT NULL, retention_days FROM channels"
+                " WHERE channel_id = %s FOR KEY SHARE",
+                (channel.parent_id,),
+            ).fetchone()
+            if parent is None or parent[0]:
+                return False
+            stored = self._execute(
+                "SELECT archived, retention_days FROM channels WHERE channel_id = %s FOR UPDATE",
+                (channel.id,),
+            ).fetchone()
+            listed = archived if archived is not None else bool(stored and stored[0])
+            limits = [parent[1], stored[1] if stored else None]
+            days = [int(d) for d in limits if d is not None]
+            expired = bool(days) and snowflake_time(channel.id) < datetime.now(UTC) - timedelta(
+                days=min(days)
+            )
+            if expired or (channel.private is not False and not listed):
+                return self._store_channel(channel, None, archived, drop_name=True)
+            if author is None:
+                return self._store_channel(channel, None, archived)
+            key_id, data_key = self._author_key(author)
+            sealed = crypto.seal(
+                data_key,
+                pseudonymize_text(self.keyring, channel.name).encode(),
+                f"channel:{channel.id}:name".encode(),
+            )
+            return self._store_channel(channel, None, archived, (author.id, key_id, sealed))
+
+    def _store_channel(
+        self,
+        channel: Channel,
+        name: str | None,
+        archived: bool | None,
+        sealed_name: tuple[int, str, bytes] | None = None,
+        drop_name: bool = False,
+    ) -> bool:
+        """Write the row. A sealed name already stored stays unless ``drop_name``."""
+        owner, key_id, sealed = sealed_name or (None, None, None)
+        row = self._execute(
+            "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
+            " owner_id, name_key_id, sealed_name)"
+            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s)"
+            " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
+            " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
+            " owner_id = CASE WHEN %s THEN NULL ELSE coalesce(EXCLUDED.owner_id, c.owner_id) END,"
+            " name_key_id = CASE WHEN %s THEN NULL"
+            " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
+            " sealed_name = CASE WHEN %s THEN NULL"
+            " ELSE coalesce(EXCLUDED.sealed_name, c.sealed_name) END"
+            " WHERE c.deleted_at IS NULL RETURNING 1",
+            (
+                channel.id,
+                channel.guild_id,
+                channel.parent_id,
+                channel.kind,
+                name,
+                archived,
+                owner,
+                key_id,
+                sealed,
+                archived,
+                drop_name,
+                drop_name,
+                drop_name,
+            ),
+        ).fetchone()
+        return row is not None
+
+    def _thread_owner(self, owner_id: int | None) -> Author | None:
+        """The thread's starter, locked, if they are known as a person whose words may be stored."""
+        if owner_id is None or not self._admit(Author(owner_id)):
+            return None
+        row = self._execute(
+            "SELECT is_bot FROM authors WHERE author_id = %s", (owner_id,)
+        ).fetchone()
+        return Author(owner_id) if row is not None and not row[0] else None
+
+    def channel_name(self, channel_id: int) -> str | None:
+        """A channel's name, or a thread's opened with its owner's key; None if there is none."""
+        row = self._execute(
+            "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
+            " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id WHERE c.channel_id = %s",
+            (channel_id,),
+        ).fetchone()
+        if row is None or row[1] is None:
+            return None if row is None else row[0]
+        return crypto.open_sealed(
+            self._open(str(row[2]), row[3]), bytes(row[1]), f"channel:{channel_id}:name".encode()
+        ).decode()
+
+    def _channel_deleted(self, channel_id: int) -> bool:
+        """Inside a write: hold off a deletion of the channel, or of a thread's parent, and see if
+        one already happened."""
+        row = self._execute(
+            "SELECT deleted_at IS NOT NULL, CASE WHEN kind = 'thread' THEN parent_id END"
+            " FROM channels WHERE channel_id = %s FOR KEY SHARE",
+            (channel_id,),
+        ).fetchone()
+        if row is None or row[0] or row[1] is None:
+            return bool(row and row[0])
+        parent = self._execute(
+            "SELECT deleted_at IS NOT NULL FROM channels WHERE channel_id = %s FOR KEY SHARE",
+            (row[1],),
+        ).fetchone()
+        return bool(parent and parent[0])
+
+    def redact_channel(self, channel_id: int) -> int | None:
+        """A channel was **certainly** deleted on Discord: replace its messages, and those of its
+        threads, with redaction records. Never call this for a channel that is only unreadable.
+
+        Returns how many messages were removed, or **None for a channel that isn't stored**: there
+        is nothing to remove, and the caller must not store it afterwards.
+
+        Works in batches, each its own transaction. If it is interrupted, nothing new can be stored
+        in the channel or its threads, and :meth:`finish_deleted_channels` does the rest.
+        """
+        if not self._mark_channel_deleted(channel_id):
+            return None
+        # Marking waited for threads in flight, and none can be added now, so this list is complete.
+        threads = [
+            int(r[0])
+            for r in self._execute(
+                "SELECT channel_id FROM channels WHERE parent_id = %s AND kind = 'thread'"
+                " ORDER BY channel_id",
+                (channel_id,),
+            )
+        ]
+        for thread_id in threads:
+            self._mark_channel_deleted(thread_id)
+        return self._redact_batches(
+            "SELECT message_id FROM messages WHERE channel_id = ANY(%s)"
+            " ORDER BY message_id LIMIT %s",
+            ([channel_id, *threads],),
+            "deleted_on_discord",
+        )
+
+    def finish_deleted_channels(self) -> int:
+        """Finish channel deletions that were interrupted; return how many messages were removed.
+
+        For start-up and the periodic run.
+        """
+        unfinished = self._execute(
+            "SELECT c.channel_id FROM channels c WHERE c.deleted_at IS NOT NULL AND ("
+            " EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id)"
+            " OR EXISTS (SELECT 1 FROM channels t WHERE t.parent_id = c.channel_id"
+            " AND t.kind = 'thread' AND t.deleted_at IS NULL)) ORDER BY c.channel_id"
+        ).fetchall()
+        return sum(self.redact_channel(int(r[0])) or 0 for r in unfinished)
+
+    def _mark_channel_deleted(self, channel_id: int) -> bool:
+        """Mark it, and return whether it is stored. One channel per transaction, so this never
+        holds one while waiting for another. FOR UPDATE waits for writes in flight to it and to its
+        threads; later ones see the mark."""
+        with self._write():
+            row = self._execute(
+                "SELECT 1 FROM channels WHERE channel_id = %s FOR UPDATE", (channel_id,)
+            ).fetchone()
+            self._execute(
+                "UPDATE channels SET deleted_at = coalesce(deleted_at, now()), sealed_name = NULL,"
+                " name_key_id = NULL, owner_id = NULL WHERE channel_id = %s",
+                (channel_id,),
+            )
+        return row is not None
+
+    def _redact_batches(self, select: LiteralString, params: tuple[Any, ...], reason: str) -> int:
+        """Remove the messages ``select`` finds, a batch per transaction; its last parameter is the
+        batch size, and it must return ascending IDs."""
+        total = 0
+        while True:
+            with self._write():
+                ids = [int(r[0]) for r in self._execute(select, (*params, _BATCH))]
+                paths = [
+                    str(r[0])
+                    for mid in ids
+                    for r in self._execute("SELECT * FROM redact_message(%s, %s)", (mid, reason))
+                ]
+            self.sweep(paths)
+            if not ids:
+                return total
+            total += len(ids)
+
+    def apply_retention(self, now: datetime | None = None) -> int:
+        """Remove messages older than their channel's ``retention_days``, in batches, and log each
+        channel's run. Returns how many were removed.
+
+        A channel's retention covers its threads: their messages, and the names of threads started
+        before the cutoff. A thread with its own value gets both runs, so the shorter one counts.
+        """
+        when = now or datetime.now(UTC)
+        channels = self._execute(
+            "SELECT channel_id, retention_days FROM channels WHERE retention_days IS NOT NULL"
+            " ORDER BY channel_id"
+        ).fetchall()
+        total = 0
+        for channel_id, days in channels:
+            cutoff = when - timedelta(days=int(days))
+            covered = [
+                int(r[0])
+                for r in self._execute(
+                    "SELECT channel_id FROM channels WHERE channel_id = %s"
+                    " OR (parent_id = %s AND kind = 'thread') ORDER BY channel_id",
+                    (channel_id, channel_id),
+                )
+            ]
+            removed = self._redact_batches(
+                "SELECT message_id FROM messages WHERE channel_id = ANY(%s) AND created_at < %s"
+                " ORDER BY message_id LIMIT %s",
+                (covered, cutoff),
+                "retention",
+            )
+            for old in (c for c in covered if snowflake_time(c) < cutoff):
+                with self._write():
+                    self._execute(
+                        "UPDATE channels SET sealed_name = NULL, name_key_id = NULL,"
+                        " owner_id = NULL WHERE channel_id = %s AND kind = 'thread'",
+                        (old,),
+                    )
+            with self._write():
+                self._execute(
+                    "INSERT INTO retention_runs (ran_at, channel_id, cutoff, redacted)"
+                    " VALUES (%s, %s, %s, %s)",
+                    (when, channel_id, cutoff, removed),
+                )
+            total += removed
+        return total
+
+    # ---------- capture progress ----------
+
+    def cursor(self, channel_id: int) -> Cursor:
+        row = self._execute(
+            "SELECT oldest_message_id, newest_message_id, backfill_done FROM capture_cursors"
+            " WHERE channel_id = %s",
+            (channel_id,),
+        ).fetchone()
+        return Cursor() if row is None else Cursor(row[0], row[1], bool(row[2]))
+
+    def advance_cursor(
         self,
         channel_id: int,
-        guild_id: int,
-        name: str,
-        kind: str = "text",
-        parent_id: int | None = None,
-        archived: bool | None = None,
-    ) -> None:
-        """Record a channel. ``archived`` changes only when given; a new channel starts unlisted."""
+        oldest: int | None = None,
+        newest: int | None = None,
+        backfill_done: bool = False,
+    ) -> Cursor:
+        """Widen what was seen. It never narrows, and a finished backfill stays finished, so
+        repeating or reordering calls does no harm. Call it after the messages are stored."""
         with self._write():
             self._execute(
-                "INSERT INTO channels (channel_id, guild_id, parent_id, kind, name, archived)"
-                " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false))"
-                " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
-                " parent_id = EXCLUDED.parent_id,"
-                " archived = coalesce(%s, channels.archived)",
-                (channel_id, guild_id, parent_id, kind, name, archived, archived),
+                "INSERT INTO capture_cursors AS c"
+                " (channel_id, oldest_message_id, newest_message_id, backfill_done)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (channel_id) DO UPDATE SET"
+                " oldest_message_id = least(c.oldest_message_id, EXCLUDED.oldest_message_id),"
+                " newest_message_id = greatest(c.newest_message_id, EXCLUDED.newest_message_id),"
+                " backfill_done = c.backfill_done OR EXCLUDED.backfill_done, updated_at = now()",
+                (channel_id, oldest, newest, backfill_done),
             )
+        return self.cursor(channel_id)
+
+    def stored_ids(
+        self, channel_id: int, after: int = 0, before: int | None = None, limit: int = 1000
+    ) -> list[int]:
+        """IDs of stored messages strictly between ``after`` and ``before``, ascending. Compared
+        with the source's history, they show deletions that were missed."""
+        return [
+            int(r[0])
+            for r in self._execute(
+                "SELECT message_id FROM messages WHERE channel_id = %s AND message_id > %s"
+                " AND (%s::bigint IS NULL OR message_id < %s::bigint) ORDER BY message_id LIMIT %s",
+                (channel_id, after, before, before, limit),
+            )
+        ]
 
     # ---------- keys ----------
 
@@ -465,57 +820,85 @@ class Archive:
     def save_message(
         self, msg: Message, source: str, attachment_data: dict[int, bytes] | None = None
     ) -> bool:
-        """Store a new message with its attachments; return whether it was stored.
+        """Store a message with its attachments; return whether anything was stored.
 
         Not stored: bots and webhooks (by default), excluded members, removed messages (including
-        a deletion seen early), and messages already in the store. An edit seen early is applied.
+        a deletion seen early), messages of a deleted channel, and versions no newer than the one
+        in the store. A newer version replaces the text. An edit seen early is applied.
         """
         if source not in ("backfill", "live"):
             raise ValueError("source is 'backfill' or 'live'")
         if self.is_excluded(msg.author.id):  # cheap early exit; the check that counts is below
             return False
         payload = pseudonymize(self.keyring, msg.payload())  # once, before anything is sealed
-        written: list[str] = []
-        stored = False
-        try:
-            with self._write():
-                if not self._admit(msg.author):
-                    return False
-                self._lock_message(msg.id)
-                if self._removed(msg.id):
-                    self._settle_early_deletion(msg)
-                    return False
-                key = self._author_key(msg.author)
-                row = self._execute(
-                    "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
-                    " reply_to_id, pinned, capture_source, edited_at)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-                    " ON CONFLICT (message_id) DO NOTHING RETURNING message_id",
-                    (
-                        msg.id,
-                        msg.channel_id,
-                        msg.author.id,
-                        msg.created_at,
-                        msg.kind,
-                        msg.reply_to_id,
-                        msg.pinned,
-                        source,
-                        msg.edited_at,
-                    ),
-                ).fetchone()
-                if row is None:
-                    return False
-                self._seal_revision(msg.id, 0, None, key, payload)
-                for att in msg.attachments:
-                    data = (attachment_data or {}).get(att.id)
-                    self._insert_attachment(msg.id, att, key, data, written)
-                self._apply_early_edit(msg, key)
-                stored = True
-        except BaseException:
-            for path in written:  # rolled back: these files have no rows
-                self.blobs.delete(path)
-            raise
-        return stored
+        with self._write_files() as written:
+            if not self._admit(msg.author):
+                return False
+            self._lock_message(msg.id)
+            if self._removed(msg.id):
+                self._settle_early_deletion(msg)
+                return False
+            if self._channel_deleted(msg.channel_id):
+                return False
+            key = self._author_key(msg.author)
+            row = self._execute(
+                "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
+                " reply_to_id, pinned, capture_source, edited_at)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (message_id) DO NOTHING RETURNING message_id",
+                (
+                    msg.id,
+                    msg.channel_id,
+                    msg.author.id,
+                    msg.created_at,
+                    msg.kind,
+                    msg.reply_to_id,
+                    msg.pinned,
+                    source,
+                    msg.edited_at,
+                ),
+            ).fetchone()
+            if row is None:
+                return self._store_newer_version(msg, key, payload, attachment_data, written)
+            self._seal_revision(msg.id, 0, None, key, payload)
+            for att in msg.attachments:
+                data = (attachment_data or {}).get(att.id)
+                self._insert_attachment(msg.id, att, key, data, written)
+            self._apply_early_edit(msg, key)
+        return True
+
+    def _store_newer_version(
+        self,
+        msg: Message,
+        key: tuple[str, bytes],
+        payload: dict[str, Any],
+        attachment_data: dict[int, bytes] | None,
+        written: list[str],
+    ) -> bool:
+        """The message is stored already; replace its text if this version was edited later."""
+        row = self._execute(
+            "SELECT author_id, edited_at FROM messages WHERE message_id = %s FOR UPDATE", (msg.id,)
+        ).fetchone()
+        if (
+            row is None
+            or int(row[0]) != msg.author.id
+            or msg.edited_at is None
+            or (row[1] is not None and msg.edited_at <= row[1])
+        ):
+            return False
+        self._record_edit(msg.id, msg.edited_at, key, payload, {a.id for a in msg.attachments})
+        have = {
+            int(r[0])
+            for r in self._execute(
+                "SELECT attachment_id FROM attachments WHERE message_id = %s", (msg.id,)
+            )
+        }
+        for att in msg.attachments:
+            if att.id not in have:
+                self._insert_attachment(
+                    msg.id, att, key, (attachment_data or {}).get(att.id), written
+                )
+        return True
 
     def _settle_early_deletion(self, msg: Message) -> None:
         """A message deleted before it was stored: its early marker becomes a redaction record."""
@@ -545,6 +928,62 @@ class Archive:
         keep = set(early["attachments"]) if early.get("attachments") is not None else None
         self._record_edit(msg.id, row[1], key, early["payload"], keep)
 
+    def _file_fits(self, data: bytes, size: int | None) -> bool:
+        return len(data) <= self.policy.max_attachment_bytes and size in (None, len(data))
+
+    def files_missing(
+        self, channel_id: int, after: int = 0, limit: int = 100
+    ) -> list[tuple[int, int]]:
+        """(message ID, attachment ID) of files whose bytes aren't stored and may still be, in
+        attachment order from ``after``. Files over the size cap aren't listed."""
+        return [
+            (int(r[0]), int(r[1]))
+            for r in self._execute(
+                "SELECT a.message_id, a.attachment_id FROM attachments a"
+                " JOIN messages m USING (message_id)"
+                " WHERE m.channel_id = %s AND a.blob_path IS NULL AND a.attachment_id > %s"
+                " AND coalesce(a.size_bytes, 0) <= %s ORDER BY a.attachment_id LIMIT %s",
+                (channel_id, after, self.policy.max_attachment_bytes, limit),
+            )
+        ]
+
+    def attach_file(self, message_id: int, attachment_id: int, data: bytes) -> bool:
+        """Store the bytes of a file whose metadata is stored already; return whether they were.
+
+        Refused for excluded members, removed messages or files, a file that is stored already, and
+        bytes that are too large or not the size Discord reported.
+        """
+        found = self._execute(
+            "SELECT m.author_id, w.is_bot FROM messages m JOIN authors w USING (author_id)"
+            " WHERE m.message_id = %s",
+            (message_id,),
+        ).fetchone()
+        if found is None:
+            return False
+        author = Author(int(found[0]), is_bot=bool(found[1]))
+        with self._write_files() as written:
+            if not self._admit(author):
+                return False
+            self._lock_message(message_id)
+            row = self._execute(
+                "SELECT size_bytes FROM attachments WHERE attachment_id = %s AND message_id = %s"
+                " AND blob_path IS NULL FOR UPDATE",
+                (attachment_id, message_id),
+            ).fetchone()
+            if row is None or not self._file_fits(data, row[0]):
+                return False
+            key_id, data_key = self._author_key(author)
+            path, digest = self.blobs.put(
+                crypto.seal(data_key, data, f"attachment:{attachment_id}:blob".encode())
+            )
+            written.append(path)
+            self._execute(
+                "UPDATE attachments SET key_id = %s, blob_path = %s, blob_sha256 = %s,"
+                " fetched_at = now() WHERE attachment_id = %s",
+                (key_id, path, digest, attachment_id),
+            )
+        return True
+
     def _insert_attachment(
         self,
         message_id: int,
@@ -553,14 +992,18 @@ class Archive:
         data: bytes | None,
         written: list[str],
     ) -> None:
-        if data is not None and (
-            len(data) > self.policy.max_attachment_bytes
-            or (att.size is not None and len(data) != att.size)
-        ):
+        if data is not None and not self._file_fits(data, att.size):
             data = None  # too large, or not the size Discord reported (a cut-off download)
         meta = crypto.seal(
             key[1],
-            _json({"filename": att.filename, "description": att.description}),
+            _json(
+                {
+                    "filename": att.filename,
+                    "description": None
+                    if att.description is None
+                    else pseudonymize_text(self.keyring, att.description),
+                }
+            ),
             f"attachment:{att.id}:meta".encode(),
         )
         path: str | None = None
@@ -725,6 +1168,9 @@ class Archive:
         """
         if paths is not None and not paths:
             return 0
+        if paths is None:  # the periodic run: an idle writer notices erasures made elsewhere
+            seen = self._execute("SELECT count(*) FROM rights.erasures").fetchone()
+            self._notice_erasures(int(seen[0]) if seen else 0)
         rows = self._execute(
             "SELECT g.blob_path FROM blob_garbage g"
             " WHERE (%s::text[] IS NULL OR g.blob_path = ANY(%s::text[]))"
@@ -740,14 +1186,36 @@ class Archive:
             self._execute("DELETE FROM blob_garbage WHERE blob_path = %s", (path,))
         return removed
 
-    def sweep_orphans(self, grace: timedelta = timedelta(hours=1)) -> int:
+    def sweep_orphans(self, grace: timedelta = ORPHAN_GRACE, allow_all: bool = False) -> int:
         """Delete files no row references that are older than ``grace`` (left by a failed write
-        or a crash before commit); return how many."""
+        or a crash around a commit); return how many.
+
+        Refuses when not one file is referenced but there are files to delete: that looks like an
+        empty or wrong database beside a full volume. ``allow_all`` overrides it.
+        """
         referenced = {
             str(r[0])
             for r in self._execute("SELECT blob_path FROM attachments WHERE blob_path IS NOT NULL")
         }
-        return self.blobs.sweep_unreferenced(referenced, grace)
+        queued = {str(r[0]) for r in self._execute("SELECT blob_path FROM blob_garbage")}
+        if not referenced and not allow_all and self.blobs.unreferenced(queued, grace):
+            raise SweepRefusedError("no file is recorded, but the volume holds files; not swept")
+        return self.blobs.sweep_unreferenced(referenced | queued, grace)
+
+    def expire_early(self, kept: timedelta = EARLY_KEPT) -> int:
+        """Forget early markers and early edits whose message never came; return how many."""
+        with self._write():
+            gone = self._execute(
+                "WITH d AS (DELETE FROM early_deletions WHERE message_id IN (SELECT message_id"
+                " FROM early_deletions WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)"
+                " RETURNING 1),"
+                " e AS (DELETE FROM early_edits WHERE message_id IN (SELECT message_id"
+                " FROM early_edits WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)"
+                " RETURNING 1)"
+                " SELECT (SELECT count(*) FROM d) + (SELECT count(*) FROM e)",
+                (kept, kept),
+            ).fetchone()
+        return int(gone[0]) if gone else 0
 
     # ---------- reading back (renderer, tests) ----------
 

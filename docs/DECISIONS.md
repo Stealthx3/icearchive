@@ -62,3 +62,10 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Thread names are members' words: sealed like message content and erased with their owner's data, and left out when the owner isn't known. Plain channel names stay readable (coordinating session's ruling; built in the store's next PR, before any thread is stored)
 - **2026-12-31** · decision · "Gone" always means certainly deleted. A lost permission, or a failure the source can't explain, is "unreadable" and removes nothing (coordinating session's review)
 - **2026-12-31** · change · Phase 3's exit test includes the restore command on a real dump and restore, and capture refusing to start on a restored archive until it has run (coordinating session)
+- **2026-12-31** · decision · The store's limits: 10 s for a lock, 5 min for a write, 24 h for early markers and edits, an hour before an unreferenced file is swept (by claude; all assumptions)
+- **2026-12-31** · decision · When a commit's outcome is unknown, files are kept and the orphan sweep settles them; losing a file for good is worse than keeping one an hour longer (coordinating session's review)
+- **2026-12-31** · decision · Retention moved from one SQL function to batches in the application, and an erasure works on whole sets: one lock per message in a single transaction could exhaust PostgreSQL's lock table (by claude)
+- **2026-12-31** · decision · No Manage Threads permission; the owner invites the bot to a private thread they want archived (coordinating session)
+- **2026-12-31** · decision · Retention on a channel covers its threads, names included; an erasure's redactions keep only the day (coordinating session's rulings, the owner may overrule)
+- **2026-12-31** · decision · No thread name is stored until its starter is known as a person, never for a bot's thread, and neither name nor owner for an unlisted private thread (coordinating session's review)
+- **2026-12-31** · note · A thread name changed by a moderator is sealed under the starter's key and stays when the moderator is erased; with the owner in row 87

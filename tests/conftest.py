@@ -10,6 +10,12 @@ from typing import Any
 import psycopg
 import pytest
 
+from icearchive.model import Channel
+from icearchive.store.archive import Archive
+from icearchive.store.migrate import migrate
+from tests.pg import KEYRING, Conn, make_archive
+from tests.synthetic import GENERAL, GUILD
+
 TEST_DSN = os.environ.get("ICEARCHIVE_TEST_DSN", "")
 
 
@@ -66,3 +72,23 @@ def pg_conn() -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
         admin.execute("CREATE SCHEMA public")
     with psycopg.connect(TEST_DSN) as conn:
         yield conn
+
+
+@pytest.fixture
+def archive(pg_conn: Conn, tmp_path: Path) -> Archive:
+    migrate(pg_conn)
+    Archive.initialize_rights(pg_conn, KEYRING)
+    a = make_archive(pg_conn, tmp_path / "blobs")
+    a.ensure_guild(GUILD, "Example Server")
+    a.save_channel(Channel(GENERAL, GUILD, "general"), archived=True)
+    return a
+
+
+@pytest.fixture
+def second(archive: Archive) -> Iterator[Archive]:
+    """A second writer on its own connection, like a second capture task."""
+    other = psycopg.connect(TEST_DSN)
+    try:
+        yield Archive(other, KEYRING, archive.blobs)
+    finally:
+        other.close()

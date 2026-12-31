@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The store, ready for the engine (migration 0003): sealed thread names, safe handling of a commit whose
+  outcome is unknown, newer versions of stored messages, time limits, expiry of early markers, batch
+  retention, channel deletion, files attached later, cursors and stored-ID ranges.
 - Capture's source interface (`icearchive.capture.source`), channel selection from the settings file
   (`icearchive.capture.channels`), and a synthetic fixture source for the engine's tests.
 - Capture store (`icearchive.store.archive`): opt-out and erasure checks under a per-member lock,

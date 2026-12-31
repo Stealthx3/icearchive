@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -195,19 +195,6 @@ def test_destroyed_key_must_have_no_material(pg_conn: Conn) -> None:
     _author(pg_conn, ALICE)
     with pytest.raises(psycopg.errors.CheckViolation):
         pg_conn.execute("UPDATE keystore.author_keys SET destroyed_at = now()")
-
-
-def test_retention_redacts_only_old_messages(pg_conn: Conn) -> None:
-    _ready(pg_conn)
-    key = _author(pg_conn, ALICE)
-    now = datetime(2027, 1, 31, tzinfo=UTC)
-    _message(pg_conn, 1, ALICE, key, "old", when=now - timedelta(days=40))
-    _message(pg_conn, 2, ALICE, key, "new", when=now - timedelta(days=5))
-    pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (CHANNEL,))
-    list(pg_conn.execute("SELECT * FROM apply_retention(%s)", (now,)))
-    assert [r[0] for r in pg_conn.execute("SELECT message_id FROM messages")] == [2]
-    assert pg_conn.execute("SELECT reason FROM redactions").fetchall() == [("retention",)]
-    assert pg_conn.execute("SELECT redacted FROM retention_runs").fetchall() == [(1,)]
 
 
 def test_bad_values_refused(pg_conn: Conn) -> None:

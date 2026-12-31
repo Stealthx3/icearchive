@@ -3,76 +3,25 @@
 from __future__ import annotations
 
 import os
-import threading
 import time
-from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 import psycopg
 import pytest
 from psycopg import sql
 
 from icearchive.crypto import new_key, open_sealed
+from icearchive.model import Channel
 from icearchive.policy import CapturePolicy
 from icearchive.store.archive import Archive, Keyring, RightsNotReadyError, StoreError
 from icearchive.store.blobs import BlobStore
 from icearchive.store.migrate import migrate
-from tests.conftest import TEST_DSN
+from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, blocked, count, in_thread, make_archive
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, image, message
 
 pytestmark = pytest.mark.pg
-Conn = psycopg.Connection[tuple[Any, ...]]
-KEYRING = Keyring("kek-test", new_key(), b"pepper-for-tests-only-0123456789")
-PAYLOAD = {"content": "edited", "embeds": [], "mentions": []}
-
-
-def make_archive(conn: Conn, root: Path, policy: CapturePolicy | None = None) -> Archive:
-    return Archive(conn, KEYRING, BlobStore(root), policy)
-
-
-@pytest.fixture
-def archive(pg_conn: Conn, tmp_path: Path) -> Archive:
-    migrate(pg_conn)
-    Archive.initialize_rights(pg_conn, KEYRING)
-    a = make_archive(pg_conn, tmp_path / "blobs")
-    a.ensure_guild(GUILD, "Example Server")
-    a.ensure_channel(GENERAL, GUILD, "general", archived=True)
-    return a
-
-
-@pytest.fixture
-def second(archive: Archive) -> Iterator[Archive]:
-    """A second writer on its own connection, like a second capture task."""
-    other = psycopg.connect(TEST_DSN)
-    try:
-        yield Archive(other, KEYRING, archive.blobs)
-    finally:
-        other.close()
-
-
-def count(conn: Conn, sql: str, *params: object) -> int:
-    row = conn.execute(sql, params).fetchone()
-    assert row is not None
-    return int(row[0])
-
-
-def in_thread(fn: Callable[[], Any]) -> tuple[threading.Thread, list[Any]]:
-    out: list[Any] = []
-    t = threading.Thread(target=lambda: out.append(fn()))
-    t.start()
-    return t, out
-
-
-def blocked(t: threading.Thread) -> bool:
-    t.join(0.7)
-    return t.is_alive()
-
-
-def blob_files(root: Path) -> list[Path]:
-    return [p for p in root.glob("*/*/*") if p.is_file()] if root.exists() else []
 
 
 # ---------- sealing and keys ----------
@@ -533,9 +482,9 @@ def test_profile_sealed_and_opens_in_any_session_zone(archive: Archive, pg_conn:
     assert archive.read_profile(ALEX.id) == ALEX.profile()
 
 
-def test_ensure_channel_keeps_an_admins_choice(archive: Archive, pg_conn: Conn) -> None:
+def test_save_channel_keeps_an_admins_choice(archive: Archive, pg_conn: Conn) -> None:
     pg_conn.execute("UPDATE channels SET archived = false WHERE channel_id = %s", (GENERAL,))
-    archive.ensure_channel(GENERAL, GUILD, "general-renamed")
+    archive.save_channel(Channel(GENERAL, GUILD, "general-renamed"))
     row = pg_conn.execute(
         "SELECT name, archived FROM channels WHERE channel_id = %s", (GENERAL,)
     ).fetchone()

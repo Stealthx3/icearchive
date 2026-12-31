@@ -11,6 +11,8 @@ import hashlib
 import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 
@@ -59,22 +61,30 @@ class BlobStore:
             return False
         return True
 
-    def sweep_unreferenced(self, referenced: set[str], grace: timedelta) -> int:
-        """Remove blob and temporary files no row references, once older than ``grace``."""
+    def _old(self, grace: timedelta) -> Iterator[tuple[Path, str | None]]:
+        """Files older than ``grace``, with their blob path, or None for a temporary file."""
         cutoff = time.time() - grace.total_seconds()
-        removed = 0
         if not self.root.exists():
-            return 0
+            return
         for path in self.root.glob("*/*/*"):
             rel = path.relative_to(self.root).as_posix()
-            is_blob = _BLOB.fullmatch(rel) is not None
-            is_tmp = ".tmp" in path.name
-            if not (is_blob or is_tmp) or (is_blob and rel in referenced):
+            blob = _BLOB.fullmatch(rel) is not None
+            if not blob and ".tmp" not in path.name:
                 continue
-            try:
+            with suppress(FileNotFoundError):
                 if path.stat().st_mtime < cutoff:
+                    yield path, rel if blob else None
+
+    def unreferenced(self, referenced: set[str], grace: timedelta) -> bool:
+        """Whether any blob file older than ``grace`` isn't in ``referenced``."""
+        return any(rel is not None and rel not in referenced for _, rel in self._old(grace))
+
+    def sweep_unreferenced(self, referenced: set[str], grace: timedelta) -> int:
+        """Remove blob and temporary files no row references, once older than ``grace``."""
+        removed = 0
+        for path, rel in list(self._old(grace)):
+            if rel is None or rel not in referenced:
+                with suppress(FileNotFoundError):
                     path.unlink()
                     removed += 1
-            except FileNotFoundError:
-                continue
         return removed

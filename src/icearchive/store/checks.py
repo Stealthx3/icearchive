@@ -150,11 +150,23 @@ class Checks:
                 (before_id, channel_id),
             )
 
-    def finish(self, channel_id: int) -> CheckState:
+    def finish(self, channel_id: int, name_seen: bool = True) -> CheckState:
         """The running check reached the channel's first message. If there was another gap
-        meanwhile, a check stays owed, since that gap. What a restore hid is shown again."""
+        meanwhile, a check stays owed, since that gap. What a restore hid is shown again.
+
+        ``name_seen``: False if the channel's current name couldn't be compared. After a restore the
+        stored name of a thread may be an old one, and then it stays hidden until the thread is
+        renamed."""
         a = self._archive
         with a._write():
+            if not name_seen:
+                a._execute(
+                    "UPDATE channels c SET name_hidden = true FROM capture_checks k"
+                    " WHERE c.channel_id = %s AND k.channel_id = c.channel_id"
+                    " AND c.kind = 'thread' AND NOT c.name_hidden"
+                    " AND k.started_at IS NOT NULL AND k.restored_at IS NOT NULL",
+                    (channel_id,),
+                )
             a._execute(
                 "UPDATE capture_checks SET covered_until = started_at, owed_since = owed_again,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, unreadable_since = NULL,"

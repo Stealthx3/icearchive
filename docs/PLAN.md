@@ -171,12 +171,12 @@ is open, no real message is read. Whatever a later review adds goes here too.
 - [x] What the reviews of 31 Dec asked for: every point ticked above.
 - [x] The IDs of threads whose name was hidden are kept in `rights` (its own PR),
       so that a restore of an older backup can't bring such a name back after its mark is gone.
-- [ ] **The check after a stop**, on the fixture source ([design](design/live-engine.md)):
-  - [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
+- [x] **The check after a stop**, on the fixture source ([design](design/live-engine.md)):
+  - [x] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
         by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
         with `read_at`).
-  - [ ] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
-  - [ ] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
+  - [x] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
+  - [x] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
         stays hidden. After a restore the stored name may be an old one.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.

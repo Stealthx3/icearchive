@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from contextlib import suppress
 from datetime import datetime, timedelta
 
 from icearchive.capture.channels import is_listed, select
@@ -50,9 +49,7 @@ from icearchive.capture.reader import (
     NoContentError,
     Outcome,
     Reader,
-    Report,
     TooManyMalformedError,
-    _said,
 )
 from icearchive.capture.source import (
     ChannelGoneError,
@@ -79,29 +76,11 @@ log = logging.getLogger(__name__)
 class Backfill(Reader):
     """Reads what the archive doesn't have yet. See the module's description."""
 
-    async def run(self) -> Report:
-        """Always returns the report, which says how far it came and why it ended early."""
-        try:
-            await self._run()
-        except Exception as exc:
-            self.report.ended_early = _said(exc)
-            log.error("the backfill ended early: %s", self.report.ended_early)
-        finally:
-            self.report.deletions_not_written = tuple(self._not_written)
-            if self._archive is not None:
-                self._archive.forget_cached_keys()
-                with suppress(StoreError):  # so the next run needn't wait for the server to notice
-                    self._archive.release_reading()
-                self._archive.conn.close()
-        return self.report
-
     async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
         # Before Discord is asked, so it counts even if Discord is out.
-        for channel in await self._try_to_store("unlisting", Archive.stored_channels) or ():
-            if channel.listed and not is_listed(channel, frozenset(self.listed)):
-                await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
+        await self._take_off_the_list()
         failed: Exception | None = None
         try:
             await self._read()
@@ -183,25 +162,6 @@ class Backfill(Reader):
                     f"name of thread {thread.id}", Archive.save_channel, thread, True
                 )
         report.files_missing = await self._try_to_store("file counts", Archive.file_counts) or {}
-
-    async def _settle_outcomes(self) -> None:
-        """Say of a deleted channel what is true now, at the end of the run."""
-        found = {
-            c: o
-            for c, o in self.report.channels.items()
-            if o in (Outcome.DELETED, Outcome.DELETION_BEGUN, Outcome.DELETION_NOT_WRITTEN)
-        }
-        if not found:
-            return
-        unknown = await self._try_to_store("deletion states", Archive.open_channels)
-        begun = await self._try_to_store("deletion states", Archive.unfinished_deletions)
-        for channel_id in found:
-            if unknown is None or begun is None or channel_id in unknown:
-                self.report.channels[channel_id] = Outcome.DELETION_NOT_WRITTEN
-            elif channel_id in begun:
-                self.report.channels[channel_id] = Outcome.DELETION_BEGUN
-            else:
-                self.report.channels[channel_id] = Outcome.DELETED
 
     # ---------- one channel ----------
 

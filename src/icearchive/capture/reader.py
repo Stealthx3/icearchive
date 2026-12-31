@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -17,6 +18,7 @@ from typing import Concatenate, ParamSpec, TypeVar
 
 import psycopg
 
+from icearchive.capture.channels import is_listed
 from icearchive.capture.source import (
     AttachmentGoneError,
     AttachmentLinkExpiredError,
@@ -82,6 +84,10 @@ class Report:
     channels_malformed: tuple[int, ...] = ()  # listed by Discord in a shape nobody understands
     unknown_fields: set[str] = field(default_factory=set)  # new in Discord's messages: names only
     files_missing: dict[str, int] = field(default_factory=dict)  # state → how many, in the store
+    # Channel → how many messages a check found deleted on Discord, and removed.
+    messages_deleted: dict[int, int] = field(default_factory=dict)
+    # Messages a page left out although they are there. Each was asked for on its own.
+    holes: int = 0
     # Pages that were read again because a message in them was blank; three more requests each.
     pages_read_twice: int = 0
     # Not read, because the channel was off the list then (Discord's time). The operator can ask for
@@ -116,6 +122,50 @@ class Reader:
         self._nameless = False  # a list of channels had an entry without an ID
         self._not_saved: set[int] = set()  # channels whose row couldn't be written in this run
 
+    async def run(self) -> Report:
+        """Always returns the report, which says how far it came and why it ended early."""
+        try:
+            await self._run()
+        except Exception as exc:
+            self.report.ended_early = _said(exc)
+            log.error("the run ended early: %s", self.report.ended_early)
+        finally:
+            self.report.deletions_not_written = tuple(self._not_written)
+            if self._archive is not None:
+                self._archive.forget_cached_keys()
+                with suppress(StoreError):  # so the next run needn't wait for the server to notice
+                    self._archive.release_reading()
+                self._archive.conn.close()
+        return self.report
+
+    async def _run(self) -> None:
+        raise NotImplementedError
+
+    async def _take_off_the_list(self) -> None:
+        """Channels that the admin took off."""
+        for channel in await self._try_to_store("unlisting", Archive.stored_channels) or ():
+            if channel.listed and not is_listed(channel, frozenset(self.listed)):
+                await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
+
+    async def _settle_outcomes(self) -> None:
+        """Say of a deleted channel what is true now, at the end of the run."""
+        found = {
+            c: o
+            for c, o in self.report.channels.items()
+            if o in (Outcome.DELETED, Outcome.DELETION_BEGUN, Outcome.DELETION_NOT_WRITTEN)
+        }
+        if not found:
+            return
+        unknown = await self._try_to_store("deletion states", Archive.open_channels)
+        begun = await self._try_to_store("deletion states", Archive.unfinished_deletions)
+        for channel_id in found:
+            if unknown is None or begun is None or channel_id in unknown:
+                self.report.channels[channel_id] = Outcome.DELETION_NOT_WRITTEN
+            elif channel_id in begun:
+                self.report.channels[channel_id] = Outcome.DELETION_BEGUN
+            else:
+                self.report.channels[channel_id] = Outcome.DELETED
+
     def _note_nameless(self, listing: ChannelList) -> None:
         if listing.nameless and not self._nameless:
             self._nameless = True
@@ -127,11 +177,16 @@ class Reader:
     # ---------- reading ----------
 
     async def _read_page(
-        self, history: Callable[[int, T], Awaitable[Page]], channel_id: int, at: T
+        self,
+        history: Callable[[int, T], Awaitable[Page]],
+        channel_id: int,
+        at: T,
+        stop_at_malformed: bool = True,
     ) -> tuple[Page, datetime]:
         """Every page that is stored comes from here. Empty: certainly the end. A blank message in
         it: certainly blank, because the intent was there before and after this page was read. With
         too many malformed messages it isn't given out, so the cursor never passes it.
+        ``stop_at_malformed``: False for a check, which moves no cursor and wants the IDs.
 
         Also returns the store's time from before Discord was asked."""
         read_at = await self._store(Archive.now)
@@ -142,6 +197,8 @@ class Reader:
             page = await self._readable_page(history, channel_id, at)
             if _any_blank(page):
                 await self._need_content()
+        if not stop_at_malformed:
+            return page, read_at
         malformed = [m for m in page if isinstance(m, Malformed)]
         longest = 0
         for one in page:

@@ -14,6 +14,14 @@ only when that check exists and is tested. Made-up text on the test server may c
 stop, and Discord keeps no list of deletions we could ask for. So the length of the stop doesn't matter;
 only comparing the whole stored history finds them all.
 
+**Off the admin's list** a channel is checked, too: it loses what was deleted and gets newer versions of what is
+stored, but no message the archive lacks.
+
+**Where the backfill hasn't been yet** a check ends below the last stored message: what was never read isn't missing.
+
+**A thread's name** is taken from the current list before the check is finished. After a restore, one that isn't in the
+list stays hidden.
+
 **When.** A check is *owed*, per channel, after every start, after every `Gap`, and when an event for it
 couldn't be stored. "Owed since" is written to the store first, so a crash can't lose it. Beside that, a
 *routine* check runs every 7 days (a setting) in case an event was lost unnoticed; it follows no known gap,
@@ -36,9 +44,10 @@ read without it: Discord would send every message with empty text, no embeds and
    there before and after it was read. Then the member really emptied it, and the old words go. For one that
    comes as an event, ask for the intent and read the message again;
    **A message in a shape nobody understands is there**: its ID counts as present, and it is never taken for
-   deleted. If it is stored, its text isn't shown until it was read properly (`note_refused`), also after this
-   check is done;
-5. write the position. Consecutive pages overlap by one message.
+   deleted. Many of them don't stop a check, as they stop the backfill. If it is stored, its text isn't shown until
+   it was read properly (`note_refused`), also after this check is done;
+5. write the position. The next page begins right below it, and every stored ID in between is accounted for, so
+   pages needn't overlap (with pages of one message an overlap would never get further).
 
 If many messages turn out to be deleted, nothing pauses: each was confirmed on its own. The log warns loudly,
 with the counts.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import psycopg
@@ -203,10 +203,6 @@ def pictured(checks: Checks, archive: Archive) -> Archive:
     return archive
 
 
-def now_as(archive: Archive) -> datetime:
-    return archive.now()
-
-
 def test_it_is_not_shown_and_its_channel_owes_a_check(checks: Checks, pictured: Archive) -> None:
     """There is a newer version, and nobody knows what it says."""
     pictured.note_refused(GENERAL, [5], [])
@@ -238,7 +234,7 @@ def test_a_check_that_changes_nothing_isnt_owed_again(checks: Checks, pictured: 
 def test_read_properly_it_is_shown_again(checks: Checks, pictured: Archive) -> None:
     """It was the same version after all."""
     pictured.note_refused(GENERAL, [5], [])
-    asked = now_as(pictured)
+    asked = pictured.now()
     assert not pictured.save_message(message(5, author=SAM, content=OLD), "backfill", read_at=asked)
     pictured.note_refused(GENERAL, [], [5], asked)
     assert shown(pictured, 5) == OLD
@@ -248,7 +244,7 @@ def test_read_properly_it_is_shown_again(checks: Checks, pictured: Archive) -> N
 @pytest.mark.parametrize("newer", [True, False])
 def test_a_page_from_before_shows_nothing(checks: Checks, pictured: Archive, newer: bool) -> None:
     """The page was on its way when the event with the odd version came."""
-    asked = now_as(pictured)
+    asked = pictured.now()
     pictured.note_refused(GENERAL, [5], [])
     old = edited("in between", minutes(6), mid=5) if newer else message(5, author=SAM, content=OLD)
     pictured.save_message(old, "backfill", read_at=asked)
@@ -257,23 +253,116 @@ def test_a_page_from_before_shows_nothing(checks: Checks, pictured: Archive, new
 
 
 def test_first_stored_from_a_page_from_before(checks: Checks, archive: Archive) -> None:
-    asked = now_as(archive)
+    asked = archive.now()
     archive.note_refused(GENERAL, [6], [])
     assert archive.save_message(message(6), "backfill", read_at=asked)
     assert archive.read_message(6) == HIDDEN
     assert checks.state(GENERAL).owed_since is not None
 
 
-def test_live_capture_stores_a_refused_message(archive: Archive) -> None:
-    archive.save_message(message(1), "live")
+def test_an_event_takes_no_refusal_back(checks: Checks, archive: Archive) -> None:
+    """It may have waited in the queue, and be older than what was refused. A page asked for later
+    can't be."""
     archive.note_refused(GENERAL, [1, 6], [])
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
     assert archive.save_message(message(6), "live")
+    assert archive.read_message(6) == HIDDEN
+    assert archive.outdated_messages() == {GENERAL: (1, 6)}
+    assert checks.state(GENERAL).owed_since is not None
+    asked = archive.now()
+    archive.note_refused(GENERAL, [], [1, 6], asked)
+    assert shown(archive, 6) is not None
+
+
+@pytest.mark.parametrize("by_page", [True, False])
+def test_a_newer_version_as_an_event_owes_a_check(
+    checks: Checks, archive: Archive, by_page: bool
+) -> None:
+    """The last check found the malformed version still. Now there is something to find."""
+    archive.note_refused(GENERAL, [1], [])
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
     new = edited(NEW, minutes(6), author=ALEX)
     assert new.edited_at is not None
-    assert archive.save_edit(1, ALEX, new.edited_at, new.payload(), set())
-    assert archive.refused_messages() == archive.outdated_messages() == {}
-    assert shown(archive) == NEW
-    assert shown(archive, 6) is not None
+    if by_page:
+        assert archive.save_message(new, "live")
+    else:
+        assert archive.save_edit(1, ALEX, new.edited_at, new.payload(), set())
+    assert archive.read_message(1) == HIDDEN
+    assert checks.state(GENERAL).owed_since is not None
+
+
+def test_a_second_refusal_counts_from_its_own_time(checks: Checks, pictured: Archive) -> None:
+    pictured.note_refused(GENERAL, [5], [])
+    asked = pictured.now()
+    pictured.note_refused(GENERAL, [5], [])
+    pictured.note_refused(GENERAL, [], [5], asked)
+    assert pictured.read_message(5) == HIDDEN
+
+
+def test_files_of_an_outdated_message(checks: Checks, archive: Archive) -> None:
+    archive.save_message(message(5, author=SAM, attachments=(image(5001),)), "live")
+    assert archive.files_missing(GENERAL) == [(5, 5001)]
+    archive.note_refused(GENERAL, [5], [])
+    assert archive.files_missing(GENERAL) == []
+    assert archive.file_counts() == {}
+    assert not archive.attach_file(5, 5001, b"P" * 1024)
+
+
+def test_hidden_until_its_channel_is_deleted_completely(checks: Checks, pictured: Archive) -> None:
+    """The channel is marked first, then its messages go in batches, and a stop can come between."""
+    pictured.note_refused(GENERAL, [5, 6], [])
+    pictured._mark_channel_deleted(GENERAL)
+    assert pictured.read_message(5) == HIDDEN
+    assert pictured.read_attachment(5001) is None
+    assert pictured.refused_messages() == {}  # 6 can't come any more
+    pictured.redact_channel(GENERAL)
+    assert pictured.outdated_messages() == {}
+
+
+def test_past_its_retention_but_not_removed_yet(
+    checks: Checks, pictured: Archive, pg_conn: Conn
+) -> None:
+    pg_conn.execute("UPDATE channels SET retention_days = 1 WHERE channel_id = %s", (GENERAL,))
+    pictured.note_refused(GENERAL, [5, 6], [])
+    assert pictured.read_message(5) == HIDDEN
+    assert pictured.refused_messages() == {}  # 6 isn't wanted any more
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_a_newer_version_that_comes_too_late_to_be_stored(
+    checks: Checks, pictured: Archive, pg_conn: Conn, refused: bool
+) -> None:
+    """Understood, but past the retention: the old words are out of date all the same."""
+    pg_conn.execute("UPDATE channels SET retention_days = 1 WHERE channel_id = %s", (GENERAL,))
+    if refused:
+        pictured.note_refused(GENERAL, [5], [])
+    asked = pictured.now()
+    assert not pictured.save_message(edited(NEW, minutes(6), mid=5), "backfill", read_at=asked)
+    pictured.note_refused(GENERAL, [], [5], asked)
+    assert pictured.read_message(5) == HIDDEN
+    pictured.apply_retention()
+    assert pictured.read_message(5) is None
+    assert pictured.outdated_messages() == {}
+
+
+def test_a_channel_with_nothing_but_refused_messages(checks: Checks, archive: Archive) -> None:
+    """Only a check reads them again: catching up is past them."""
+    only = MEDIA + 1
+    archive.save_channel(Channel(only, GUILD, "odd"), True)
+    archive.note_refused(only, [6], [])
+    assert only in [c.channel_id for c in checks.due()]
+    assert checks.owe() == 3
+    assert checks.state(only).owed_since is not None
+
+
+def test_running_checks_come_first_then_the_oldest(checks: Checks) -> None:
+    checks.owe([MEDIA])
+    checks.owe([GENERAL])
+    assert [c.channel_id for c in checks.due()] == [MEDIA, GENERAL]
+    checks.begin(GENERAL)
+    assert [c.channel_id for c in checks.due()] == [GENERAL, MEDIA]
 
 
 def test_an_old_version_repeated_live_shows_nothing(checks: Checks, pictured: Archive) -> None:
@@ -289,7 +378,7 @@ def test_an_odd_edit_while_out_is_marked_once_it_is_understood(
     pictured.opt_out(SAM.id)
     pictured.note_refused(GENERAL, [5], [])
     assert pictured.read_message(5) == HIDDEN
-    asked = now_as(pictured)
+    asked = pictured.now()
     assert not pictured.save_message(edited(NEW, minutes(60), mid=5), "backfill", read_at=asked)
     pictured.note_refused(GENERAL, [], [5], asked)
     assert pictured.read_message(5) == {"withheld": True}
@@ -298,10 +387,10 @@ def test_an_odd_edit_while_out_is_marked_once_it_is_understood(
 def test_a_thread_from_such_a_message_has_no_name(checks: Checks, archive: Archive) -> None:
     thread = Channel(1, GUILD, "quotes it", "thread", GENERAL, private=False, owner_id=ALEX.id)
     archive.save_channel(thread, True)
-    asked = now_as(archive)
+    asked = archive.now()
     archive.note_refused(GENERAL, [1], [])
     assert archive.channel_name(1) is None
-    asked = now_as(archive)
+    asked = archive.now()
     archive.note_refused(GENERAL, [], [1], asked)
     assert archive.channel_name(1) == "quotes it"
 
@@ -344,8 +433,21 @@ def test_an_event_without_anything(checks: Checks) -> None:
     assert owed(checks) == {GENERAL, MEDIA}
 
 
+def test_an_odd_message_from_a_channel_off_the_list(checks: Checks, archive: Archive) -> None:
+    """Nobody wanted it, so it isn't missing. What is stored from there still counts."""
+    archive.unlist(GENERAL)
+    assert checks.unclear(GENERAL, [1, 6])
+    assert archive.refused_messages() == {}
+    assert archive.read_message(1) == HIDDEN
+    assert owed(checks) == {GENERAL}
+
+
 def test_an_odd_event_from_a_channel_nobody_stored(checks: Checks, archive: Archive) -> None:
-    checks.unclear(MEDIA + 9, [6])
+    """The caller is told, so that it lists the channels again."""
+    assert checks.unclear(GENERAL, [])
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert not checks.unclear(MEDIA + 9, [6])
     assert owed(checks) == set()
     assert archive.refused_messages() == {}
 

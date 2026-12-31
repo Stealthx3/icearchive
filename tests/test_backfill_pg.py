@@ -1983,3 +1983,16 @@ def test_a_message_read_again_for_its_file(archive: Archive, start: Runner, pg_c
         " SELECT 5001, message_id, 1024, key_id, sealed FROM message_revisions"
     )
     assert start(server).messages_outdated == {GENERAL: (mid,)}
+
+
+def test_a_refusal_that_arrives_while_a_page_is_read(
+    archive: Archive, second: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    """The page may have been put together before the edit nobody understands."""
+    server = raw_server(GENERAL_CH)
+    start(server)
+    pg_conn.execute("DELETE FROM capture_cursors")
+    mid = odd_id(GENERAL, 1)
+    server.during(FIRST_PAGE, lambda: second.note_refused(GENERAL, [mid], []))
+    assert start(server).messages_outdated == {GENERAL: (mid,)}
+    assert contents(archive, GENERAL)[mid] is None

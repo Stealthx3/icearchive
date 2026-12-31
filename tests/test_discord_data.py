@@ -324,6 +324,15 @@ def test_events_that_change_nothing() -> None:
     assert discord.event("TYPING_START", of_guild({}), GUILD) is None
 
 
+def test_an_edit_that_does_not_say_when() -> None:
+    """Null means that the member changed nothing. A missing field means nobody knows."""
+    raw = of_guild(msg())
+    del raw["edited_timestamp"]
+    found = discord.event("MESSAGE_UPDATE", raw, GUILD)
+    assert found == source.NotUnderstood(GENERAL, (MID,), False, "no edited_timestamp")
+    assert discord.event("MESSAGE_UPDATE", raw | {"flags": 1 << 6}, GUILD) is None
+
+
 @pytest.mark.parametrize("name", ["MESSAGE_CREATE", "MESSAGE_DELETE", "CHANNEL_DELETE"])
 def test_other_servers(name: str) -> None:
     assert discord.event(name, msg(guild_id="5"), GUILD) is None

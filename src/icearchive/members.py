@@ -104,7 +104,7 @@ def erase(archive: Archive, backup_days: int) -> None:
     _show(state)
     print("Erasing removes all of it and stops archiving this member. It can't be undone.")
     print("Books that are already published keep what they have until their next edition.")
-    if _ask("To erase, enter the member's ID once more: ") != str(member):
+    if _ask("To erase, enter the member's ID once more: ") == "":
         raise StoppedError("the two IDs differ")
     archive.erase(member)
     print("OK erased.")

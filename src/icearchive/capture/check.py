@@ -176,7 +176,7 @@ class Check(Reader):
             known = {*stored, *await self._checks(Checks.refused_below, channel_id, before)}
             # Nothing below was ever read. If there is something, the backfill brings it.
             reached = cursor.oldest is None or (before is not None and before <= cursor.oldest)
-            if not known and (reached or not wanted):
+            if not known and not wanted:
                 break
             # Off the list, what is newer than the newest known message isn't even asked for.
             at = before if wanted else max(known) + 1
@@ -186,7 +186,7 @@ class Check(Reader):
             if at is not None and any(m.id >= at for m in page):  # it would never come to an end
                 raise UnexpectedDataError("page", channel_id, "not older than asked for")
             if unreadable:
-                await self._checks(Checks.unreadable, channel_id, True)
+                await self._checks(Checks.unreadable, channel_id, False)
                 unreadable = False
             lowest = min((m.id for m in page), default=0)
             if len(stored) == STORED_AT_ONCE:  # there may be more that wasn't read before asking

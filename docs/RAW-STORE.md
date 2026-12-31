@@ -29,6 +29,8 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
 | `capture_cursors` | Per channel: oldest and newest message seen, and whether the backfill is finished | No |
 | `capture_checks` | Per channel: since when a comparison with Discord is owed, how far it has come, and what the last one covered | No |
+| `refused_messages` | IDs of messages that were read but couldn't be stored, their channel, and when | No |
+| `restores` | When the archive was restored from a backup: times only | No |
 | `icearchive_migrations` | Applied migrations with checksums | No |
 
 ## How it keeps members' rights
@@ -261,6 +263,12 @@ Rules:
 
 - `icearchive rights init` refuses a store that already holds data but has no exclusion lists, and says to
   restore the newest rights backup.
+- **After a restore, `Checks.restored()` hides every channel** until it was compared with Discord
+  ([design](design/marks-and-restores.md)). The restore command will call it (Phase 3); until that exists, nothing
+  does, and capture doesn't notice by itself that the archive was restored.
+- **A mark ends with the backups** (`Archive.expire_marks`, daily once the engine has a schedule): when the message
+  was removed, and the archive last restored, longer ago than `[backups] archive_days` plus three days. That setting
+  is the age of the oldest backup that could still be restored.
 - A restored archive still holds the rows of members erased since that backup, and single messages
   deleted since. The erasures must be applied again before capture starts (Phase 3's restore command,
   not built yet). Single deletions can't be: the backup's lifetime bounds how long that lasts.

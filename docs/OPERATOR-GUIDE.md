@@ -41,6 +41,21 @@ old ones. After they come back, editing the message once more brings it back.
 member deletes a single message there, in any channel, on the list or not. That comes with the live engine, and
 members' real messages aren't read before the check that finds such deletions exists and is tested.
 
+## Backups
+
+**Don't restore a backup by hand** until the restore command exists. Without it the archive doesn't notice, and shows
+what was deleted or replaced since that backup.
+
+Set `[backups] archive_days` **before the first real message**. It is the age, in days, of the oldest backup of the
+archive that could still be restored. If your backup service counts backups instead of days, or cleans up less than
+once a day, take the oldest one there can ever be. `icearchive config check` says so if nothing is set.
+
+- The archive uses it to decide when it may forget that a message must not come back. It adds three days: one because
+  some records hold only the day, one for a service that cleans up once a day, one for the time a backup takes.
+- If the number is too small, a restore can show words that a member has replaced.
+- Raising it later doesn't bring back marks that already ended. Raise it here before the service keeps more, and lower
+  it only once the older backups are gone.
+
 ## What a run needs
 
 - The bot's **message content intent**. Without it a run reads nothing. If you switch it off

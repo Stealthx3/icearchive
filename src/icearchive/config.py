@@ -20,6 +20,7 @@ from typing import Any
 from icearchive.policy import CapturePolicy
 
 DEFAULT_PATH = Path("/etc/icearchive/icearchive.toml")
+DEFAULT_BACKUP_DAYS = 35
 
 # Keys that would hold a secret's value. Each must be given as ``<key>_file`` instead.
 SECRET_KEYS = frozenset({"token", "password", "kek", "pepper", "secret", "key", "api_key"})
@@ -110,7 +111,8 @@ class Settings:
     crypto: CryptoSettings
     blob_dir: Path
     capture: CapturePolicy = field(default_factory=CapturePolicy)
-    extra: dict[str, Any] = field(default_factory=dict)
+    # The age of the oldest archive backup that could still be restored.
+    archive_backup_days: int = DEFAULT_BACKUP_DAYS
     warnings: tuple[str, ...] = ()  # settings that are probably a mistake; key names only
 
 
@@ -163,6 +165,9 @@ def refuse_secret_env(environ: dict[str, str] | None = None) -> None:
 def parse(data: dict[str, Any]) -> Settings:
     """Build :class:`Settings` from parsed TOML."""
     _refuse_inline_secrets(data)
+    unknown = set(data) - {"discord", "database", "crypto", "storage", "capture", "backups"}
+    if unknown:  # what it was meant to set would silently stay at its default
+        raise ConfigError(f"unknown section(s): {', '.join(sorted(unknown))}")
     d, db, cr = _section(data, "discord"), _section(data, "database"), _section(data, "crypto")
     guild_id = _require(d, "discord", "guild_id", int)
     channels = d.get("channels", [])
@@ -178,7 +183,6 @@ def parse(data: dict[str, Any]) -> Settings:
     storage = data.get("storage", {})
     blob_dir = Path(storage.get("blob_dir", "/var/lib/icearchive/blobs"))
     capture = _capture(data.get("capture", {}))
-    known = {"discord", "database", "crypto", "storage", "capture"}
     return Settings(
         discord=DiscordSettings(
             guild_id=guild_id,
@@ -199,7 +203,7 @@ def parse(data: dict[str, Any]) -> Settings:
         ),
         blob_dir=blob_dir,
         capture=capture,
-        extra={k: v for k, v in data.items() if k not in known},
+        archive_backup_days=_backup_days(data.get("backups", {})),
         warnings=_warnings(data, bool(channels)),
     )
 
@@ -220,6 +224,8 @@ def _warnings(data: dict[str, Any], any_channels: bool) -> tuple[str, ...]:
     ]
     if not any_channels:
         found.append("discord.channels lists no channel: nothing will be archived")
+    if "archive_days" not in data.get("backups", {}):
+        found.append(f"backups.archive_days isn't set: {DEFAULT_BACKUP_DAYS} days are assumed")
     return tuple(found)
 
 
@@ -238,6 +244,18 @@ def _capture(section: Any) -> CapturePolicy:
     if not isinstance(mb, int) or isinstance(mb, bool) or not 0 < mb <= 1024:
         raise ConfigError("capture.max_attachment_mb must be 1 to 1024")
     return CapturePolicy(keep, bots, mb * 1024 * 1024)
+
+
+def _backup_days(section: Any) -> int:
+    if not isinstance(section, dict):
+        raise ConfigError("[backups] must be a table")
+    unknown = set(section) - {"archive_days"}
+    if unknown:  # not only a warning: the default would apply, and may be too short
+        raise ConfigError(f"unknown backups setting(s): {', '.join(sorted(unknown))}")
+    days = section.get("archive_days", DEFAULT_BACKUP_DAYS)
+    if not isinstance(days, int) or isinstance(days, bool) or not 0 < days <= 3650:
+        raise ConfigError("backups.archive_days must be 1 to 3650")
+    return days
 
 
 def load(path: Path | None = None, environ: dict[str, str] | None = None) -> Settings:

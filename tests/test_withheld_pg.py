@@ -14,6 +14,7 @@ from icearchive.model import Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive
+from icearchive.store.checks import Checks
 from tests.pg import KEYRING, Conn, blocked, count, in_thread
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, image, message
 from tests.test_backfill_pg import Runner, make_server
@@ -530,3 +531,138 @@ def test_words_of_a_member_who_is_out_are_not_touched(
     assert not edit_event(stored, edited(NEW, minutes(60)))
     assert not stored.save_message(edited(NEW, minutes(61)), "backfill")
     assert shown(stored) is None
+
+
+# ---------- when a mark ends ----------
+
+
+def marks(conn: Conn) -> list[int]:
+    rows = conn.execute("SELECT message_id FROM rights.withheld ORDER BY 1").fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def removed_days_ago(conn: Conn, days: float) -> None:
+    conn.execute("UPDATE redactions SET redacted_at = now() - %s", (timedelta(days=days),))
+
+
+@pytest.mark.parametrize(("days", "left"), [(0, [1]), (37.9, [1]), (38.1, [])])
+def test_a_mark_ends_after_the_last_backup_with_its_message(
+    stored: Archive, pg_conn: Conn, days: float, left: list[int]
+) -> None:
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, days)
+    assert stored.expire_marks(35) == 1 - len(left)
+    assert marks(pg_conn) == left
+
+
+def test_backups_that_are_kept_longer(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 50)
+    assert stored.expire_marks(60) == 0
+    assert stored.expire_marks(35) == 1
+
+
+def test_the_mark_of_a_stored_message_never_ends(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    pg_conn.execute("INSERT INTO restores VALUES (now() - interval '400 days')")
+    assert stored.expire_marks(35) == 0
+    assert stored.read_message(1) == {"withheld": True}
+
+
+def test_a_mark_that_outlived_an_erasure_ends(stored: Archive, pg_conn: Conn) -> None:
+    """Deleted first, erased then: nobody knows any more whose mark it is, so only time ends it."""
+    stored.opt_out(SAM.id)
+    edit_event(stored, edited(NEW, minutes(60)))
+    stored.delete_message(1, GENERAL)
+    stored.erase(SAM.id)
+    assert marks(pg_conn) == [1]
+    removed_days_ago(pg_conn, 38.1)
+    assert stored.expire_marks(35) == 1
+
+
+@pytest.mark.parametrize(("restored", "gone"), [(None, 0), (37.9, 0), (38.1, 1)])
+def test_a_mark_without_message_or_record(
+    stored: Archive, pg_conn: Conn, restored: float | None, gone: int
+) -> None:
+    """What a backup from before the message was stored leaves, beside the newest rights."""
+    marked(stored, pg_conn)
+    pg_conn.execute("DELETE FROM messages WHERE message_id = 1")
+    if restored is not None:
+        pg_conn.execute("INSERT INTO restores VALUES (now() - interval '400 days')")
+        pg_conn.execute(
+            "INSERT INTO restores VALUES (now() - %s::interval)", (timedelta(days=restored),)
+        )  # the last one counts
+    assert stored.expire_marks(35) == gone
+
+
+@pytest.mark.parametrize("brought_back", ["an older table", "none"])
+def test_a_second_restore_only_makes_it_later(
+    stored: Archive, pg_conn: Conn, brought_back: str
+) -> None:
+    """The backup holds the notes from back then, or none at all. The restore itself counts."""
+    marked(stored, pg_conn)
+    pg_conn.execute("DELETE FROM messages WHERE message_id = 1")
+    if brought_back == "an older table":
+        pg_conn.execute("INSERT INTO restores VALUES (now() - interval '40 days')")
+    Checks(stored).restored()
+    assert stored.expire_marks(35) == 0
+    assert marks(pg_conn) == [1]
+    pg_conn.execute("UPDATE restores SET restored_at = restored_at - interval '39 days'")
+    assert stored.expire_marks(35) == 1
+
+
+def test_a_threads_name_stays_hidden_after_the_mark(stored: Archive, pg_conn: Conn) -> None:
+    thread = Channel(1, GUILD, "the old words", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    stored.save_channel(thread, True)
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 40)
+    assert stored.expire_marks(35) == 1
+    assert stored.channel_name(1) is None
+
+
+def test_a_restore_can_bring_the_message_back_after_its_record(
+    stored: Archive, pg_conn: Conn
+) -> None:
+    """Restored from before its removal, backed up like that, and restored again from in between:
+    the record is the old one, but a newer backup holds the message."""
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 50)
+    pg_conn.execute("INSERT INTO restores VALUES (now() - interval '30 days')")
+    assert stored.expire_marks(35) == 0
+    pg_conn.execute("UPDATE restores SET restored_at = now() - interval '39 days'")
+    assert stored.expire_marks(35) == 1
+
+
+@pytest.mark.parametrize("days", [0, -3])
+def test_no_backups_at_all_is_a_mistake(stored: Archive, pg_conn: Conn, days: int) -> None:
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 400)
+    with pytest.raises(ValueError, match="at least 1"):
+        stored.expire_marks(days)
+    assert marks(pg_conn) == [1]
+
+
+@pytest.mark.parametrize("kind", ["text", "forum"])
+def test_a_restore_remembers_that_a_threads_name_is_hidden(
+    stored: Archive, pg_conn: Conn, kind: str
+) -> None:
+    """The backup is from before the mark, so it says that the name isn't hidden."""
+    pg_conn.execute("UPDATE channels SET kind = %s WHERE channel_id = %s", (kind, GENERAL))
+    thread = Channel(1, GUILD, "the old words", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    stored.save_channel(thread, True)
+    marked(stored, pg_conn)
+    pg_conn.execute("UPDATE channels SET name_hidden = false")
+    checks = Checks(stored)
+    checks.restored()
+    for channel in (GENERAL, 1):
+        checks.begin(channel)
+        checks.finish(channel)
+    assert edit_event(stored, edited(LATER, minutes(91)))  # the mark goes
+    assert marks(pg_conn) == []
+    # A post's title is a text of its own.
+    assert stored.channel_name(1) == ("the old words" if kind == "forum" else None)

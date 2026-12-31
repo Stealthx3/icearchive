@@ -14,7 +14,7 @@ from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive, CommitUnknownError
 from icearchive.store.checks import Checks, CheckState
 from tests.breaking_proxy import BreakingProxy
-from tests.pg import KEYRING, Conn
+from tests.pg import KEYRING, Conn, count
 from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, SAM, T0, image, message
 from tests.test_withheld_pg import LATER, NEW, OLD, edited, marked, minutes, shown
 
@@ -167,6 +167,10 @@ REPEATED: dict[str, tuple[Callable[[Checks], object], Callable[[CheckState], boo
     "begin": (lambda c: c.begin(GENERAL), lambda s: s.running),
     "advance": (lambda c: c.advance(GENERAL, 5), lambda s: s.before_id == 5),
     "finish": (lambda c: c.finish(GENERAL), lambda s: not s.running and s.owed_since is not None),
+    "restored": (
+        lambda c: c.restored(),
+        lambda s: s.owed_since is not None and not s.running,
+    ),
     "unreadable": (lambda c: c.unreadable(GENERAL), lambda s: s.unreadable_since is not None),
 }
 
@@ -471,3 +475,142 @@ def test_the_migration_owes_a_check_for_what_was_refused_before(
     (path,) = Path(archive_module.__file__).parent.glob("migrations/0009_*.sql")
     pg_conn.execute(path.read_text(encoding="utf-8").encode())
     assert owed(checks) == {GENERAL}
+
+
+# ---------- after a restore ----------
+
+UNCHECKED = {"withheld": True, "until_checked": True}
+
+
+def test_after_a_restore_a_channel_is_hidden_until_it_was_checked(
+    checks: Checks, pictured: Archive
+) -> None:
+    checks.restored()
+    assert owed(checks) == {GENERAL, MEDIA}
+    assert pictured.read_message(5) == pictured.read_message(2) == UNCHECKED
+    assert pictured.read_attachment(5001) is None
+    checks.begin(GENERAL)
+    checks.advance(GENERAL, 5)
+    assert pictured.read_message(5) == UNCHECKED  # not page by page
+    checks.finish(GENERAL)
+    assert shown(pictured, 5) == OLD
+    assert pictured.read_attachment(5001) == b"P" * 1024
+    assert pictured.read_message(2) == UNCHECKED  # each channel for itself
+
+
+def test_a_check_from_the_backup_starts_again(checks: Checks, archive: Archive) -> None:
+    """Going on from its old position would skip the newest messages."""
+    checks.owe([GENERAL])
+    checks.begin(GENERAL)
+    checks.advance(GENERAL, 1)
+    checks.owe([GENERAL])
+    checks.restored()
+    state = checks.state(GENERAL)
+    assert (state.running, state.before_id, state.covered_until) == (False, None, None)
+    assert state.owed_since is not None
+    assert checks.begin(GENERAL).before_id is None
+    assert checks.finish(GENERAL).owed_since is None
+    assert shown(archive) is not None
+
+
+def test_another_gap_does_not_hide_a_checked_channel(checks: Checks, archive: Archive) -> None:
+    """Hidden because of the restore, not because a check is owed."""
+    checks.restored()
+    checks.begin(GENERAL)
+    checks.owe([GENERAL])
+    assert checks.finish(GENERAL).owed_since is not None
+    assert shown(archive) is not None
+
+
+def test_an_unreadable_channel_stays_hidden(checks: Checks, archive: Archive) -> None:
+    checks.restored()
+    checks.unreadable(GENERAL)
+    assert archive.read_message(1) == UNCHECKED
+
+
+def test_a_thread_has_no_name_until_it_was_checked(checks: Checks, archive: Archive) -> None:
+    """Also one without a stored message: its name may have been changed since the backup."""
+    thread = Channel(77, GUILD, "a name", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    archive.save_channel(thread, True)
+    checks.restored()
+    assert archive.channel_name(77) is None
+    assert archive.channel_name(GENERAL) == "general"  # the admin's words, and no member's
+    checks.begin(77)
+    checks.finish(77)
+    assert archive.channel_name(77) == "a name"
+
+
+def test_what_is_stored_meanwhile_is_hidden_too(checks: Checks, archive: Archive) -> None:
+    """Its file is fetched at once all the same, or it would be asked for twice."""
+    checks.restored()
+    assert archive.save_message(message(6, attachments=(image(5006),)), "live")
+    assert archive.read_message(6) == UNCHECKED
+    assert archive.files_missing(GENERAL) == [(6, 5006)]
+    assert archive.attach_file(6, 5006, b"P" * 1024)
+    assert archive.read_attachment(5006) is None
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert shown(archive, 6) is not None
+
+
+def test_a_check_after_a_restore_lifts_no_mark(
+    checks: Checks, pictured: Archive, pg_conn: Conn
+) -> None:
+    marked(pictured, pg_conn, mid=5)
+    pictured.note_refused(GENERAL, [1], [])
+    checks.restored()
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert pictured.read_message(5) == {"withheld": True}
+    assert pictured.read_message(1) == HIDDEN
+
+
+def test_a_restore_is_noted_with_its_time_only(checks: Checks, pg_conn: Conn) -> None:
+    checks.restored()
+    assert count(pg_conn, "SELECT count(*) FROM restores") == 1
+    columns = pg_conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'restores'"
+    ).fetchall()
+    assert columns == [("restored_at",)]
+
+
+def test_a_channel_that_was_checked_before_is_hidden_too(checks: Checks, archive: Archive) -> None:
+    """Nearly every channel has a finished check when a restore comes."""
+    checks.unreadable(GENERAL)
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    checks.unreadable(GENERAL)
+    checks.restored()
+    assert archive.read_message(1) == UNCHECKED
+    state = checks.state(GENERAL)
+    assert state.owed_since is not None
+    assert state.unreadable_since is None  # that was back then
+
+
+def test_a_threads_name_waits_for_the_message_it_was_started_from(
+    checks: Checks, archive: Archive
+) -> None:
+    thread = Channel(1, GUILD, "quotes it", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    archive.save_channel(thread, True)
+    checks.restored()
+    checks.begin(1)
+    checks.finish(1)
+    assert archive.channel_name(1) is None
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert archive.channel_name(1) == "quotes it"
+
+
+def test_files_are_counted_while_a_channel_is_unchecked(checks: Checks, archive: Archive) -> None:
+    archive.save_message(message(5, author=SAM, attachments=(image(5001),)), "live")
+    checks.restored()
+    assert archive.file_counts() == {"waiting": 1}
+
+
+def test_a_channel_that_was_being_deleted_in_the_backup(checks: Checks, archive: Archive) -> None:
+    archive._mark_channel_deleted(GENERAL)
+    checks.restored()
+    assert archive.read_message(1) == UNCHECKED
+    assert owed(checks) == {MEDIA}  # there is nothing to ask Discord about
+    archive.finish_deleted_channels()
+    assert archive.read_message(1) is None

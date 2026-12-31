@@ -160,3 +160,41 @@ def test_misspelt_and_empty_channel_list_warned(settings_file: Path) -> None:
         "unknown setting discord.chanels is ignored",
         "discord.channels lists no channel: nothing will be archived",
     )
+
+
+def test_how_long_archive_backups_are_kept(settings_file: Path) -> None:
+    data = _data(settings_file)
+    unsets: tuple[dict[str, object], ...] = ({}, {"backups": {}})
+    for unset in unsets:
+        settings = parse({k: v for k, v in data.items() if k != "backups"} | unset)
+        assert settings.archive_backup_days == 35
+        assert settings.warnings == ("backups.archive_days isn't set: 35 days are assumed",)
+    data["backups"] = {"archive_days": 60}
+    settings = parse(data)
+    assert settings.archive_backup_days == 60
+    assert settings.warnings == ()
+
+
+@pytest.mark.parametrize("name", ["backup", "Backups", "retention"])
+def test_an_unknown_section_is_refused(settings_file: Path, name: str) -> None:
+    """What it was meant to set would silently stay at its default."""
+    with pytest.raises(ConfigError, match=name):
+        parse(_data(settings_file) | {name: {"archive_days": 60}})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"archive_days": 0},
+        {"archive_days": True},
+        {"archive_days": "35"},
+        {"archive_days": 3651},
+        {"archiv_days": 60},  # misspelt: it would silently mean 35, and marks would go too early
+        35,
+    ],
+)
+def test_a_wrong_backup_lifetime_is_refused(settings_file: Path, bad: object) -> None:
+    data = _data(settings_file)
+    data["backups"] = bad
+    with pytest.raises(ConfigError, match="backups"):
+        parse(data)

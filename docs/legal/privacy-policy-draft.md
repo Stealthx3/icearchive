@@ -79,6 +79,10 @@ Backups are kept for [35] days. If the archive is ever restored from one:
   it. [Owner: how members are told about a restore, so they can delete such a message again.] Once the
   backup is [35] days old it's gone, and so is that copy.
 
+If you edit an archived message while you're opted out, we hide its old text and note the message's number, so that
+no backup brings the text back. Once the message is removed, by you or with an erasure, that note is deleted within
+[39] days. If the archive is restored from a backup in the meantime, it can take that long again.
+
 ## Children
 
 Discord requires its users to be at least 13 (or older where local law says so). [Owner: state the

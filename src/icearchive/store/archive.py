@@ -57,6 +57,10 @@ LOCK_TIMEOUT = "10s"  # waiting for another writer
 TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
 ORPHAN_GRACE = timedelta(hours=1)
 EARLY_KEPT = timedelta(hours=24)  # far longer than a history page can be on its way
+# How much longer than the backups a mark stays. A day each for: a redaction record that holds only
+# the day (after an erasure); a backup service that cleans up once a day; the time a dump and its
+# upload take, because a backup shows the data as it was when the dump began.
+BACKUP_MARGIN = timedelta(days=3)
 _BATCH = 500  # messages removed per transaction; each costs a lock
 _RETRYABLE = {"55P03", "40P01", "40001"}  # lock timeout, deadlock, conflict
 _PEPPER_CHECK = b"icearchive:pepper-check:v1"
@@ -825,12 +829,14 @@ class Archive:
         A thread started from a message has the message's ID, and often its words as a name. None
         while that message is withheld, and after that until the thread is renamed: the name stays
         as it is when the message is edited (``name_hidden``, migration 0007). None, too, while the
-        message has a newer version nobody understands, but no longer.
+        message has a newer version nobody understands, but no longer; and after a restore, until
+        the thread was checked.
         """
         row = self._execute(
             "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
             " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
-            " AND NOT c.name_hidden AND NOT is_hidden(c.channel_id) WHERE c.channel_id = %s",
+            " AND NOT c.name_hidden AND NOT is_hidden(c.channel_id)"
+            " AND NOT is_unchecked(c.channel_id) WHERE c.channel_id = %s",
             (channel_id,),
         ).fetchone()
         if row is None or row[2] is None:
@@ -1342,8 +1348,9 @@ class Archive:
     # outlives its message, so an old archive backup doesn't show them again.
     #
     # Whether a message is withheld is decided in one place, the SQL function `is_withheld`
-    # (migration 0006). Whatever reads content asks `is_hidden` (migration 0009), which adds the
-    # messages with a newer version nobody understands, **in the same query** as the content:
+    # (migration 0006). Whatever shows content asks `is_hidden`, which adds the messages with a
+    # newer version nobody understands (0009), and after a restore every channel that wasn't checked
+    # yet (0010). It asks **in the same query** as the content:
     # between two queries the mark could go, and the old words would slip through. For the same
     # reason the function must stay STABLE (migration 0007 says why).
 
@@ -1582,7 +1589,7 @@ class Archive:
                 " JOIN messages m USING (message_id)"
                 " WHERE m.channel_id = %s AND a.attachment_id > %s"
                 " AND coalesce(a.size_bytes, 0) <= %s"
-                " AND NOT is_hidden(m.message_id)"
+                " AND NOT is_outdated(m.message_id)"
                 " AND ((a.fetch_state = 'waiting' AND coalesce(a.fetch_next_at, now()) <= now())"
                 " OR (a.fetch_state = 'too_large' AND a.fetch_cap < %s))"
                 " ORDER BY a.attachment_id LIMIT %s",
@@ -1638,7 +1645,7 @@ class Archive:
             str(r[0]): int(r[1])
             for r in self._execute(
                 "SELECT fetch_state, count(*) FROM attachments WHERE fetch_state <> 'stored'"
-                " AND NOT is_hidden(message_id)"
+                " AND NOT is_outdated(message_id)"
                 " GROUP BY fetch_state ORDER BY fetch_state"
             )
         }
@@ -1663,7 +1670,7 @@ class Archive:
             self._lock_message(message_id)
             row = self._execute(
                 "SELECT size_bytes FROM attachments WHERE attachment_id = %s AND message_id = %s"
-                " AND blob_path IS NULL AND NOT is_hidden(message_id) FOR UPDATE",
+                " AND blob_path IS NULL AND NOT is_outdated(message_id) FOR UPDATE",
                 (attachment_id, message_id),
             ).fetchone()
             if row is None or not self._file_fits(data, row[0]):
@@ -1933,6 +1940,26 @@ class Archive:
             ).fetchone()
         return int(gone[0]) if gone else 0
 
+    def expire_marks(self, backup_days: int) -> int:
+        """Forget the marks of withheld messages that no archive backup can bring back any more;
+        return how many. ``backup_days``: the age of the oldest backup that could still be restored.
+
+        Never the mark of a stored message. For a removed one, a backup that holds it is older than
+        its redaction record, or than the last restore: that may have brought the message back, and
+        a second one the old record. So the later of the two counts, plus :data:`BACKUP_MARGIN`.
+        With neither, the mark stays."""
+        if backup_days < 1:
+            raise ValueError("backups are kept for at least 1 day")
+        with self._write():
+            return self._execute(
+                "DELETE FROM rights.withheld w"
+                " WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = w.message_id)"
+                " AND greatest("  # it ignores a missing one
+                "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
+                " (SELECT max(restored_at) FROM restores)) < now() - %s",
+                (timedelta(days=backup_days) + BACKUP_MARGIN,),
+            ).rowcount
+
     # ---------- reading back (renderer, tests) ----------
 
     def read_message(self, message_id: int) -> dict[str, Any] | None:
@@ -1940,11 +1967,12 @@ class Archive:
 
         Of a withheld message it returns only ``{"withheld": True}``: a book treats it like a
         removed one, and the member's own export tells them that it is withheld, and why.
-        ``until_understood`` is added if only a newer version nobody understands hides it.
+        ``until_understood`` is added if only a newer version nobody understands hides it, and
+        ``until_checked`` if only a restore does (:meth:`icearchive.store.checks.Checks.restored`).
         """
         row = self._execute(
             "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key,"
-            " is_withheld(r.message_id), is_hidden(r.message_id)"
+            " is_withheld(r.message_id), is_outdated(r.message_id), is_hidden(r.message_id)"
             " FROM message_revisions r JOIN keystore.author_keys k USING (key_id)"
             " WHERE r.message_id = %s ORDER BY r.revision DESC LIMIT 1",
             (message_id,),
@@ -1955,6 +1983,8 @@ class Archive:
             return {"withheld": True}
         if row[5]:
             return {"withheld": True, "until_understood": True}
+        if row[6]:
+            return {"withheld": True, "until_checked": True}
         opened = crypto.open_sealed(
             self._open(str(row[2]), row[3]),
             bytes(row[1]),

@@ -19,6 +19,9 @@ IceArchive reads one TOML settings file; every secret in it is a **reference to 
 | `crypto.kek_file` | File holding the key-encryption key: 64 hex characters (256 bits) |
 | `crypto.pepper_file` | File holding the pepper for keyed hashes of member IDs |
 | `storage.blob_dir` | Where sealed attachment files are kept |
+| `backups.archive_days` | The age, in days, of the oldest archive backup that could still be restored (default 35). Set it before the first real message ([why](OPERATOR-GUIDE.md#backups)) |
+
+An unknown section, or an unknown key in `[capture]` or `[backups]`, stops the program.
 
 ## Rules for secrets
 

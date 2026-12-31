@@ -1950,7 +1950,7 @@ class Archive:
                 " WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = w.message_id)"
                 " AND coalesce("
                 "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
-                " (SELECT min(restored_at) FROM restores)) < now() - %s",
+                " (SELECT max(restored_at) FROM restores)) < now() - %s",
                 (timedelta(days=backup_days + 1),),
             ).rowcount
 

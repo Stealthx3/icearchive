@@ -61,6 +61,9 @@ class Post:
     taken: int = -1  # the newest version that no wish kept out when it was written
     marked: datetime | None = None  # told of an edit that its member's wish keeps out
     names: list[tuple[datetime, str]] = field(default_factory=list)  # of a thread started from it
+    # When a wish began to hide the stored words, and how many versions were old then.
+    hidings: list[tuple[datetime, int]] = field(default_factory=list)
+    hiding: bool = False
 
     @property
     def now(self) -> int:
@@ -234,8 +237,16 @@ class World:
         post.told = max(post.told, version)
         if not (post.member.out or v.while_out):
             post.taken = max(post.taken, version)
-        elif version > max(post.taken, 0) and (newer or post.marked is None):
+            post.hiding = post.hiding and version < post.told
+        elif not post.member.erased and version > max(post.taken, 0):
+            if not newer and post.marked is not None:
+                self.look()
+                return
             post.marked = self.archive.now()
+            # Of a message that isn't stored nothing is remembered yet (step 1 of the design).
+            if post.taken >= 0 and not post.hiding:
+                post.hidings.append((post.marked, version))
+                post.hiding = True
             self.seen["an edit against a wish"] += 1
         self.look()
 
@@ -379,13 +390,16 @@ class World:
         """A name that quotes words which its message's member replaced while they were out. If
         somebody gives the thread that name after the mark, that is their doing."""
         shown = self.archive.channel_name(post.id)
-        if shown is None or post.marked is None:
+        if shown is None:
+            self.seen["a thread without its name"] += 1
             return
-        old = {v.words for v in post.versions[: post.told]}
+        self.seen["a thread with its name"] += 1
         given = max((at for at, name in post.names if name == shown), default=None)
-        assert shown not in old or (given is not None and given > post.marked), self._why(
-            post, "its thread's name still says the old words"
-        )
+        for since, version in post.hidings:
+            old = {v.words for v in post.versions[:version]}
+            assert shown not in old or (given is not None and given > since), self._why(
+                post, "its thread's name still says the old words"
+            )
 
     def settle(self) -> None:
         """Everything on its way arrives, and what was noted is asked for. Without a check, unless
@@ -440,6 +454,9 @@ class World:
                 (7, lambda: self._edit_any(chance, alive)),
                 (2, lambda: self.delete(chance.choice(alive))),
             ]
+            named = [p for p in alive if p.names or (p.taken >= 0 and not p.hidings)]
+            if named:
+                steps.append((4, lambda: self._name_any(chance, named)))
         if self.events:
             steps.append((14, self.deliver))
         if self.page is not None:
@@ -478,6 +495,21 @@ class World:
         self.restore()
         for channel in self.channels:
             self.check(channel)
+        checks = Checks(self.archive)
+        for post in self.posts:
+            if post.names and not post.deleted:
+                self.read_name(post)
+                checks.begin(post.id)
+                checks.finish(post.id, name_seen=True)
+                self.look()
+
+    def _name_any(self, chance: random.Random, posts: list[Post]) -> None:
+        """Rename and read at once: a rename that isn't noticed is a case of its own, in
+        ``test_a_rename_the_archive_had_not_noticed``."""
+        post = chance.choice(posts)
+        words = post.versions[max(post.taken, 0)].words
+        self.rename(post, chance.choice([words, words, f"plan {len(post.names)}"]))
+        self.read_name(post)
 
     def _edit_any(self, chance: random.Random, alive: list[Post]) -> None:
         self.edit(chance.choice(alive), chance.random() > 0.2, chance.random() > 0.3)

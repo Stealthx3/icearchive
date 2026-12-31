@@ -77,6 +77,8 @@ def test_the_seeds_reach_every_case() -> None:
         "an edit against a wish",
         "hidden",
         "restored",
+        "a thread with its name",
+        "a thread without its name",
         "shown in the end",
     ):
         assert _reached[case] >= 20, (case, _reached)

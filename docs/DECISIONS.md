@@ -55,3 +55,10 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · Bot and webhook messages aren't captured (owner)
 - **2026-12-31** · decision · The newest opt-out and erasure lists always win over a restored backup; capture never starts without them (owner)
 - **2026-12-31** · decision · After the second review of icearchive#4: mentions become pseudonyms once, on entry, so an early edit never holds a member's ID; `rights init` refuses a store that holds data without its exclusion lists; a restore must erase listed members again before capture starts (Phase 3) (by claude)
+- **2026-12-31** · decision · Capture reads from a `Source` interface (history pages, files, events, and errors that say whether to wait, retry or give up); only the future discord.py adapter knows Discord's library (by claude)
+- **2026-12-31** · decision · A listed channel covers its public threads, later ones included; a private thread is captured only if its own ID is listed, because most of the channel can't see it; listing a category lists nothing in it (by claude)
+- **2026-12-31** · change · Phase 3's gate now requires the restore command, built and tested: the draft privacy policy promises it (coordinating session)
+- **2026-12-31** · approval · A private thread is captured only when its own ID is listed (coordinating session); a thread not known to be public counts as private
+- **2026-12-31** · decision · Thread names are members' words: sealed like message content and erased with their owner's data, and left out when the owner isn't known. Plain channel names stay readable (coordinating session's ruling; built in the store's next PR, before any thread is stored)
+- **2026-12-31** · decision · "Gone" always means certainly deleted. A lost permission, or a failure the source can't explain, is "unreadable" and removes nothing (coordinating session's review)
+- **2026-12-31** · change · Phase 3's exit test includes the restore command on a real dump and restore, and capture refusing to start on a restored archive until it has run (coordinating session)

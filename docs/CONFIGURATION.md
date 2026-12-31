@@ -4,14 +4,14 @@ IceArchive reads one TOML settings file; every secret in it is a **reference to 
 
 - File: `--config <path>`, else `$ICEARCHIVE_CONFIG`, else `/etc/icearchive/icearchive.toml`.
 - Example: [`config/icearchive.example.toml`](../config/icearchive.example.toml).
-- Check it: `icearchive config check` (prints `OK` or each problem; never prints a secret).
+- Check it: `icearchive config check` (prints `OK` or each problem, and `WARN` for a key it doesn't know or an empty channel list; never prints a secret).
 
 ## Settings
 
 | Key | Meaning |
 | --- | --- |
 | `discord.guild_id` | The one server IceArchive archives |
-| `discord.channels` | Channel IDs to archive (the admin's list; the web panel takes over in Phase 6) |
+| `discord.channels` | Channel IDs to archive (the admin's list; the web panel takes over in Phase 6). A listed channel covers its public threads and forum posts. A private thread is archived only if its own ID is listed. Listing a category lists nothing in it |
 | `discord.token_file` | File holding the bot token |
 | `database.host`, `port`, `name`, `user` | PostgreSQL connection |
 | `database.password_file` | File holding the database password |

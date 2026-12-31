@@ -111,6 +111,7 @@ class Settings:
     blob_dir: Path
     capture: CapturePolicy = field(default_factory=CapturePolicy)
     extra: dict[str, Any] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()  # settings that are probably a mistake; key names only
 
 
 def _section(data: dict[str, Any], name: str) -> dict[str, Any]:
@@ -199,7 +200,27 @@ def parse(data: dict[str, Any]) -> Settings:
         blob_dir=blob_dir,
         capture=capture,
         extra={k: v for k, v in data.items() if k not in known},
+        warnings=_warnings(data, bool(channels)),
     )
+
+
+_KNOWN_KEYS = {
+    "discord": {"guild_id", "channels", "token_file"},
+    "database": {"host", "port", "name", "user", "password_file"},
+    "crypto": {"kek_id", "kek_file", "pepper_file"},
+    "storage": {"blob_dir"},
+}
+
+
+def _warnings(data: dict[str, Any], any_channels: bool) -> tuple[str, ...]:
+    found = [
+        f"unknown setting {section}.{key} is ignored"
+        for section, known in _KNOWN_KEYS.items()
+        for key in sorted(set(data.get(section, {})) - known)
+    ]
+    if not any_channels:
+        found.append("discord.channels lists no channel: nothing will be archived")
+    return tuple(found)
 
 
 def _capture(section: Any) -> CapturePolicy:

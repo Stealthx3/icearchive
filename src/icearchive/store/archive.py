@@ -31,11 +31,11 @@ import hmac
 import json
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString
 
 import psycopg
 
@@ -201,7 +201,7 @@ class Archive:
         try:
             rows = {
                 str(r[0]): bytes(r[1])
-                for r in self.conn.execute("SELECT name, value FROM rights.key_checks").fetchall()
+                for r in self._execute("SELECT name, value FROM rights.key_checks").fetchall()
             }
         except psycopg.Error as exc:
             raise StoreError(f"database error {exc.sqlstate}") from None
@@ -212,6 +212,15 @@ class Archive:
         self._verify(rows, self.keyring)
 
     # ---------- transactions and locks ----------
+
+    def _execute(
+        self, sql: LiteralString, params: Sequence[Any] = ()
+    ) -> psycopg.Cursor[tuple[Any, ...]]:
+        """Every query goes through here, so no error carries IDs or values out of the store."""
+        try:
+            return self.conn.execute(sql, params)
+        except psycopg.Error as exc:
+            raise StoreError(f"database error {exc.sqlstate}") from None
 
     @contextmanager
     def _write(self) -> Iterator[None]:
@@ -232,14 +241,12 @@ class Archive:
     def _lock_member(self, author_id: int, exclusive: bool) -> None:
         key = _int32(int.from_bytes(self.keyring.author_hash(author_id)[:8], "big"))
         if exclusive:
-            self.conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_MEMBER_LOCK, key))
+            self._execute("SELECT pg_advisory_xact_lock(%s, %s)", (_MEMBER_LOCK, key))
         else:
-            self.conn.execute("SELECT pg_advisory_xact_lock_shared(%s, %s)", (_MEMBER_LOCK, key))
+            self._execute("SELECT pg_advisory_xact_lock_shared(%s, %s)", (_MEMBER_LOCK, key))
 
     def _lock_message(self, message_id: int) -> None:
-        self.conn.execute(
-            "SELECT pg_advisory_xact_lock(%s, %s)", (_MESSAGE_LOCK, _int32(message_id))
-        )
+        self._execute("SELECT pg_advisory_xact_lock(%s, %s)", (_MESSAGE_LOCK, _int32(message_id)))
 
     def _admit(self, author: Author) -> bool:
         """Inside a write: lock the member, then check they may be stored."""
@@ -253,7 +260,7 @@ class Archive:
     def is_excluded(self, author_id: int) -> bool:
         """True if the member was erased or opted out."""
         h = self.keyring.author_hash(author_id)
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s)"
             " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s)",
             (h, h),
@@ -264,7 +271,7 @@ class Archive:
         """Stop archiving a member from now on. Waits for their writes already in flight."""
         with self._write():
             self._lock_member(author_id, exclusive=True)
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO rights.opt_outs (author_hash) VALUES (%s) ON CONFLICT DO NOTHING",
                 (self.keyring.author_hash(author_id),),
             )
@@ -274,7 +281,7 @@ class Archive:
         """Archive a member again (an opt-out can be undone; an erasure can't)."""
         with self._write():
             self._lock_member(author_id, exclusive=True)
-            self.conn.execute(
+            self._execute(
                 "DELETE FROM rights.opt_outs WHERE author_hash = %s",
                 (self.keyring.author_hash(author_id),),
             )
@@ -285,7 +292,7 @@ class Archive:
             self._lock_member(author_id, exclusive=True)
             paths = [
                 str(r[0])
-                for r in self.conn.execute(
+                for r in self._execute(
                     "SELECT * FROM erase_author(%s, %s)",
                     (author_id, self.keyring.author_hash(author_id)),
                 )
@@ -297,7 +304,7 @@ class Archive:
 
     def ensure_guild(self, guild_id: int, name: str) -> None:
         with self._write():
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO guilds (guild_id, name) VALUES (%s, %s)"
                 " ON CONFLICT (guild_id) DO UPDATE SET name = EXCLUDED.name",
                 (guild_id, name),
@@ -314,7 +321,7 @@ class Archive:
     ) -> None:
         """Record a channel. ``archived`` changes only when given; a new channel starts unlisted."""
         with self._write():
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO channels (channel_id, guild_id, parent_id, kind, name, archived)"
                 " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false))"
                 " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
@@ -330,13 +337,13 @@ class Archive:
         cached = self._keys.get(author.id) or self._txn_keys.get(author.id)
         if cached:
             return cached
-        self.conn.execute(
+        self._execute(
             "INSERT INTO authors (author_id, is_bot) VALUES (%s, %s) ON CONFLICT DO NOTHING",
             (author.id, author.is_bot or author.webhook),
         )
         new_id, new_key = str(uuid.uuid4()), crypto.new_key()
         # Two writers may meet a new member at once: the partial unique index lets one key win.
-        self.conn.execute(
+        self._execute(
             "INSERT INTO keystore.author_keys (key_id, author_id, kek_id, wrapped_key)"
             " VALUES (%s, %s, %s, %s)"
             " ON CONFLICT (author_id) WHERE destroyed_at IS NULL DO NOTHING",
@@ -347,7 +354,7 @@ class Archive:
                 crypto.wrap_key(self.keyring.kek, new_key, new_id),
             ),
         )
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT key_id::text, wrapped_key FROM keystore.author_keys"
             " WHERE author_id = %s AND destroyed_at IS NULL",
             (author.id,),
@@ -383,7 +390,7 @@ class Archive:
             _json(pseudonymize(self.keyring, payload)),
             f"message:{message_id}:{revision}".encode(),
         )
-        self.conn.execute(
+        self._execute(
             "INSERT INTO message_revisions (message_id, revision, edited_at, key_id, sealed)"
             " VALUES (%s, %s, %s, %s, %s)",
             (message_id, revision, edited_at, key[0], sealed),
@@ -398,25 +405,25 @@ class Archive:
         keep_attachments: set[int] | None,
     ) -> None:
         """Apply an edit under the edit policy: the new text becomes the latest revision."""
-        top = self.conn.execute(
+        top = self._execute(
             "SELECT max(revision) FROM message_revisions WHERE message_id = %s", (message_id,)
         ).fetchone()
         revision = int(top[0]) + 1 if top and top[0] is not None else 1
         if not self.policy.keep_edit_history:
-            self.conn.execute("DELETE FROM message_revisions WHERE message_id = %s", (message_id,))
+            self._execute("DELETE FROM message_revisions WHERE message_id = %s", (message_id,))
         self._seal_revision(message_id, revision, edited_at, key, payload)
-        self.conn.execute(
+        self._execute(
             "UPDATE messages SET edited_at = %s WHERE message_id = %s", (edited_at, message_id)
         )
         if keep_attachments is not None:  # an attachment removed by the edit is removed here too
             keep = list(keep_attachments)
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO blob_garbage (blob_path) SELECT blob_path FROM attachments"
                 " WHERE message_id = %s AND blob_path IS NOT NULL AND NOT attachment_id = ANY(%s)"
                 " ON CONFLICT DO NOTHING",
                 (message_id, keep),
             )
-            self.conn.execute(
+            self._execute(
                 "DELETE FROM attachments WHERE message_id = %s AND NOT attachment_id = ANY(%s)",
                 (message_id, keep),
             )
@@ -424,7 +431,7 @@ class Archive:
     # ---------- messages ----------
 
     def _removed(self, message_id: int) -> bool:
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT EXISTS (SELECT 1 FROM redactions WHERE message_id = %s)"
             " OR EXISTS (SELECT 1 FROM early_deletions WHERE message_id = %s)",
             (message_id, message_id),
@@ -454,7 +461,7 @@ class Archive:
                     self._settle_early_deletion(msg)
                     return False
                 key = self._author_key(msg.author)
-                row = self.conn.execute(
+                row = self._execute(
                     "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
                     " reply_to_id, pinned, capture_source, edited_at)"
                     " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
@@ -487,19 +494,19 @@ class Archive:
 
     def _settle_early_deletion(self, msg: Message) -> None:
         """A message deleted before it was stored: its early marker becomes a redaction record."""
-        row = self.conn.execute(
+        row = self._execute(
             "DELETE FROM early_deletions WHERE message_id = %s RETURNING reason", (msg.id,)
         ).fetchone()
         if row is not None:
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO redactions (message_id, channel_id, created_at, reason)"
                 " VALUES (%s, %s, %s, %s) ON CONFLICT (message_id) DO NOTHING",
                 (msg.id, msg.channel_id, msg.created_at, row[0]),
             )
-            self.conn.execute("DELETE FROM early_edits WHERE message_id = %s", (msg.id,))
+            self._execute("DELETE FROM early_edits WHERE message_id = %s", (msg.id,))
 
     def _apply_early_edit(self, msg: Message, key: tuple[str, bytes]) -> None:
-        row = self.conn.execute(
+        row = self._execute(
             "DELETE FROM early_edits WHERE message_id = %s RETURNING author_id, edited_at, sealed",
             (msg.id,),
         ).fetchone()
@@ -538,7 +545,7 @@ class Archive:
                 crypto.seal(key[1], data, f"attachment:{att.id}:blob".encode())
             )
             written.append(path)
-        row = self.conn.execute(
+        row = self._execute(
             "INSERT INTO attachments (attachment_id, message_id, key_id, sealed_meta, content_type,"
             " size_bytes, width, height, blob_path, blob_sha256, fetched_at)"
             " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
@@ -558,7 +565,7 @@ class Archive:
             ),
         ).fetchone()
         if row is None and path is not None:  # already stored: the new file isn't needed
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO blob_garbage (blob_path) VALUES (%s) ON CONFLICT DO NOTHING", (path,)
             )
 
@@ -584,7 +591,7 @@ class Archive:
             self._lock_message(message_id)
             if self._removed(message_id):
                 return False
-            row = self.conn.execute(
+            row = self._execute(
                 "SELECT author_id, edited_at FROM messages WHERE message_id = %s FOR UPDATE",
                 (message_id,),
             ).fetchone()
@@ -615,7 +622,7 @@ class Archive:
             _json({"payload": payload, "attachments": kept}),
             f"early-edit:{message_id}".encode(),
         )
-        row = self.conn.execute(
+        row = self._execute(
             "INSERT INTO early_edits (message_id, author_id, edited_at, key_id, sealed)"
             " VALUES (%s, %s, %s, %s, %s)"
             " ON CONFLICT (message_id) DO UPDATE SET edited_at = EXCLUDED.edited_at,"
@@ -637,25 +644,23 @@ class Archive:
         """
         with self._write():
             self._lock_message(message_id)
-            existed = self.conn.execute(
+            existed = self._execute(
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = %s)", (message_id,)
             ).fetchone()
             paths = [
                 str(r[0])
-                for r in self.conn.execute(
-                    "SELECT * FROM redact_message(%s, %s)", (message_id, reason)
-                )
+                for r in self._execute("SELECT * FROM redact_message(%s, %s)", (message_id, reason))
             ]
             was_stored = bool(existed and existed[0])
             if not was_stored:
-                self.conn.execute(
+                self._execute(
                     "INSERT INTO early_deletions (message_id, channel_id, reason)"
                     " SELECT %s, %s, %s WHERE NOT EXISTS"
                     " (SELECT 1 FROM redactions WHERE message_id = %s)"
                     " ON CONFLICT DO NOTHING",
                     (message_id, channel_id, reason, message_id),
                 )
-                self.conn.execute("DELETE FROM early_edits WHERE message_id = %s", (message_id,))
+                self._execute("DELETE FROM early_edits WHERE message_id = %s", (message_id,))
         self.sweep(paths)
         return was_stored
 
@@ -677,7 +682,7 @@ class Archive:
             sealed = crypto.seal(
                 key[1], _json(author.profile()), f"profile:{author.id}:{_ad_time(when)}".encode()
             )
-            self.conn.execute(
+            self._execute(
                 "INSERT INTO author_profiles (author_id, captured_at, key_id, sealed)"
                 " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                 (author.id, when, key[0], sealed),
@@ -694,7 +699,7 @@ class Archive:
         """
         if paths is not None and not paths:
             return 0
-        rows = self.conn.execute(
+        rows = self._execute(
             "SELECT g.blob_path FROM blob_garbage g"
             " WHERE (%s::text[] IS NULL OR g.blob_path = ANY(%s::text[]))"
             " AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.blob_path = g.blob_path)",
@@ -706,7 +711,7 @@ class Archive:
                 removed += self.blobs.delete(str(path))
             except OSError:
                 continue
-            self.conn.execute("DELETE FROM blob_garbage WHERE blob_path = %s", (path,))
+            self._execute("DELETE FROM blob_garbage WHERE blob_path = %s", (path,))
         return removed
 
     def sweep_orphans(self, grace: timedelta = timedelta(hours=1)) -> int:
@@ -714,9 +719,7 @@ class Archive:
         or a crash before commit); return how many."""
         referenced = {
             str(r[0])
-            for r in self.conn.execute(
-                "SELECT blob_path FROM attachments WHERE blob_path IS NOT NULL"
-            )
+            for r in self._execute("SELECT blob_path FROM attachments WHERE blob_path IS NOT NULL")
         }
         return self.blobs.sweep_unreferenced(referenced, grace)
 
@@ -724,7 +727,7 @@ class Archive:
 
     def read_message(self, message_id: int) -> dict[str, Any] | None:
         """The latest revision's content, opened with the author's key; None if gone."""
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key"
             " FROM message_revisions r JOIN keystore.author_keys k USING (key_id)"
             " WHERE r.message_id = %s ORDER BY r.revision DESC LIMIT 1",
@@ -740,13 +743,13 @@ class Archive:
         return dict(json.loads(opened), revision=row[0])
 
     def revisions(self, message_id: int) -> int:
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT count(*) FROM message_revisions WHERE message_id = %s", (message_id,)
         ).fetchone()
         return int(row[0]) if row else 0
 
     def read_attachment(self, attachment_id: int) -> bytes | None:
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT a.blob_path, k.key_id::text, k.wrapped_key FROM attachments a"
             " JOIN keystore.author_keys k USING (key_id) WHERE a.attachment_id = %s",
             (attachment_id,),
@@ -760,7 +763,7 @@ class Archive:
         )
 
     def read_profile(self, author_id: int) -> dict[str, Any] | None:
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT p.captured_at, p.sealed, k.key_id::text, k.wrapped_key FROM author_profiles p"
             " JOIN keystore.author_keys k USING (key_id) WHERE p.author_id = %s"
             " ORDER BY p.captured_at DESC LIMIT 1",

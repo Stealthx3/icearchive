@@ -127,6 +127,13 @@ def test_store_errors_carry_no_detail(archive: Archive) -> None:
     assert caught.value.__cause__ is None
 
 
+def test_read_errors_carry_no_detail(archive: Archive, pg_conn: Conn) -> None:
+    pg_conn.execute("DROP TABLE message_revisions")
+    with pytest.raises(StoreError, match=r"^database error 42P01$") as caught:
+        archive.read_message(1)
+    assert caught.value.__cause__ is None
+
+
 def test_duplicate_is_ignored(archive: Archive) -> None:
     assert archive.save_message(message(1), "backfill")
     assert not archive.save_message(message(1), "live")

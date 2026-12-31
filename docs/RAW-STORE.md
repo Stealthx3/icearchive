@@ -138,10 +138,11 @@ the archive; Phase 3 writes the procedure.
   content (`left_out`). A forward's words belong to someone Discord doesn't name. A poll's result quotes the poll,
   so it leaves "poll" too. The message Discord posts when a thread is started or renamed is stored without its text:
   that is the thread's name, which can quote anybody, and it is kept with the thread only (`channel_name`).
+  Nothing is kept of what an automatic moderation note says either: it can quote what was blocked.
 - **A message in a shape nobody understands** is counted (`messages_refused`) and passed. With three on one page
   Discord's format has rather changed: the channel stops in front of that page and is reported as failed, and the
   next channel goes on. A malformed entry in the list of channels is named (`channels_malformed`), and never taken
-  for a deleted channel. Fields Discord added are named in the report (`unknown_fields`): their names, no values.
+  for a deleted channel; its listed threads are reported as failed, not as missing. Fields Discord added are named in the report (`unknown_fields`): their names, no values.
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
   stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the

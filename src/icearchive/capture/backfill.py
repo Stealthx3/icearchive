@@ -198,7 +198,15 @@ class Backfill:
             log.warning("channel %s can't be understood: %s", odd.id, odd.problem)
             if odd.id in self.listed:
                 report.channels[odd.id] = Outcome.FAILED
-        report.missing = tuple(i for i in picked.missing if i not in malformed)
+        # Their threads can't be judged or stored without them, but Discord shows those too.
+        for thread in visible.values():
+            if (
+                thread.is_thread
+                and thread.parent_id in malformed
+                and is_listed(thread, frozenset(self.listed))
+            ):
+                report.channels[thread.id] = Outcome.FAILED
+        report.missing = tuple(i for i in picked.missing if i not in report.channels)
 
         chosen = {c.id for c in picked.chosen}
         stored = await self._try_to_store("deleted channels", Archive.stored_channels)
@@ -347,15 +355,20 @@ class Backfill:
             page = await self._readable_page(history, channel_id, at)
             if _any_blank(page):
                 await self._need_content()
-        malformed = sum(isinstance(m, Malformed) for m in page)
-        if malformed > MAX_MALFORMED:
-            self._refused(channel_id, malformed)
-            raise TooManyMalformedError(channel_id, malformed)
+        malformed = [m for m in page if isinstance(m, Malformed)]
+        if len(malformed) > MAX_MALFORMED:
+            for message in malformed:
+                self._not_understood(channel_id, message)
+            raise TooManyMalformedError(channel_id, len(malformed))
         return page
 
-    def _refused(self, channel_id: int, how_many: int = 1) -> None:
+    def _refused(self, channel_id: int) -> None:
         refused = self.report.messages_refused
-        refused[channel_id] = refused.get(channel_id, 0) + how_many
+        refused[channel_id] = refused.get(channel_id, 0) + 1
+
+    def _not_understood(self, channel_id: int, message: Malformed) -> None:
+        log.warning("message %s can't be understood: %s", message.id, message.problem)
+        self._refused(channel_id)
 
     async def _need_content(self) -> None:
         if not await self._ask(self.source.has_message_content):
@@ -380,8 +393,7 @@ class Backfill:
         new = []
         for message in page:
             if isinstance(message, Malformed):
-                log.warning("message %s can't be understood: %s", message.id, message.problem)
-                self._refused(channel_id)
+                self._not_understood(channel_id, message)
                 continue
             self.report.unknown_fields.update(message.unknown_fields)
             try:
@@ -558,7 +570,7 @@ class Backfill:
             return False
         try:
             now = await self._ask(self.source.channels)
-            listed = channel_id in {c.id for c in now.channels}
+            listed = channel_id in {c.id for c in now.channels} | {c.id for c in now.malformed}
         except SourceError as exc:
             log.warning("can't confirm that channel %s was deleted: %s", channel_id, exc)
             return False

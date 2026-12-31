@@ -101,3 +101,5 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · decision · One malformed message is counted as refused and passed; the third on one page stops that channel in front of the page, and the run goes on (coordinating session's ruling, the owner's veto open)
 - **2026-12-31** · decision · A malformed entry in the list of channels is named and skipped, however many there are: no cursor moves over it, and it never counts as deleted (by claude)
 - **2026-12-31** · decision · A deletion that doesn't name its server counts as ours; a message that doesn't is an error (coordinating session's ruling)
+- **2026-12-31** · change · Nothing at all is kept of an automatic moderation note or a poll's result, their text and files included; for the second the word "poll" stays (coordinating session's ruling)
+- **2026-12-31** · decision · If a stored message's newer version is malformed, its stored text isn't shown until its channel was checked: there is a newer version, and nobody knows what it says (coordinating session's ruling, the owner's veto open)

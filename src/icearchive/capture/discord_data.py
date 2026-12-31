@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -63,8 +64,10 @@ EPHEMERAL = 1 << 6  # only the one who used a command sees it
 _CONTENT_FLAGS = 1 << 18 | 1 << 19  # an application's flags: the intent, for large and small bots
 _WAIT = 5.0  # seconds, when a rate limit doesn't say how long
 _WAIT_LEAST, _WAIT_MOST = 0.5, 3600.0  # asking too early only brings the next limit
-_NAMES_A_THREAD = frozenset({4, 18})  # the text of these messages is a thread's name
-_AUTO_MODERATION = 24
+_POLL_ENDED = 46
+# Discord posts these, and they can quote anybody. Nothing they say is kept: 4 and 18 hold a
+# thread's name, 24 what automatic moderation blocked, 46 a poll's question and answer.
+_QUOTES_ANYBODY = frozenset({4, 18, 24, _POLL_ENDED})
 _POLL_RESULT = "poll_result"  # the type of an embed
 
 # Posts in forum and media channels are threads of type 11.
@@ -191,6 +194,14 @@ def _id(value: Any) -> int:
     return number
 
 
+def _type(d: Data) -> int:
+    """A type sent as text is an error: it would get past every rule for that kind."""
+    value = d["type"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError
+    return value
+
+
 def _maybe_id(value: Any) -> int | None:
     return None if value is None else _id(value)
 
@@ -230,7 +241,7 @@ def channel(data: Data, guild_id: int) -> Channel | None:
     yet) or isn't part of a server."""
 
     def read(d: Data) -> Channel | None:
-        kind = _CHANNEL_KINDS.get(d["type"])
+        kind = _CHANNEL_KINDS.get(_type(d))
         if kind is None:
             return None
         thread = kind == "thread"
@@ -252,38 +263,30 @@ def message(data: Data) -> Message:
     """A message as Discord shows it now."""
 
     def read(d: Data) -> Message:
-        mid, number = _id(d["id"]), d["type"]
-        content, mentions = _text(d, "content"), tuple(_id(u["id"]) for u in d["mentions"])
-        if number in _NAMES_A_THREAD:
-            content, mentions = "", ()
-        return Message(
+        mid, number = _id(d["id"]), _type(d)
+        found = Message(
             id=mid,
             channel_id=_id(d["channel_id"]),
             author=_author(d["author"], webhook=d.get("webhook_id") is not None),
             created_at=snowflake_time(mid),  # as gaps count it, to the millisecond
-            content=content,
-            kind=_MESSAGE_KINDS.get(number, f"type_{int(number)}"),
+            content=_text(d, "content"),
+            kind=_MESSAGE_KINDS.get(number, f"type_{number}"),
             reply_to_id=_maybe_id((d.get("message_reference") or {}).get("message_id"))
             if number == REPLY
             else None,
             pinned=bool(d.get("pinned", False)),
             edited_at=_time(d["edited_timestamp"]),
-            embeds=_embeds(d),
-            mentions=mentions,
+            embeds=tuple(dict(e) for e in d["embeds"] if e.get("type") != _POLL_RESULT),
+            mentions=tuple(_id(u["id"]) for u in d["mentions"]),
             attachments=tuple(_attachment(a) for a in d["attachments"]),
             left_out=_left_out(d),
             unknown_fields=_unknown_fields(d),
         )
+        if number in _QUOTES_ANYBODY:
+            return replace(found, content="", embeds=(), mentions=(), attachments=())
+        return found
 
     return _checked("message", data, read)
-
-
-def _embeds(d: Data) -> tuple[dict[str, Any], ...]:
-    """Without a poll's result, which quotes the poll. An automatic moderation note may quote what
-    it blocked: none of it until the test server shows what is in there."""
-    if d["type"] == _AUTO_MODERATION:
-        return ()
-    return tuple(dict(e) for e in d["embeds"] if e.get("type") != _POLL_RESULT)
 
 
 def _unknown_fields(d: Data) -> tuple[str, ...]:
@@ -292,11 +295,15 @@ def _unknown_fields(d: Data) -> tuple[str, ...]:
     return tuple(sorted({n if _FIELD_NAME.fullmatch(n) else "(not a field name)" for n in new}))
 
 
+def _has_poll_result(d: Data) -> bool:
+    return any(e.get("type") == _POLL_RESULT for e in d["embeds"])
+
+
 def _left_out(d: Data) -> tuple[str, ...]:
     forwarded = (d.get("message_reference") or {}).get("type") == FORWARDED
     there = (
         (FORWARD, forwarded or d.get("message_snapshots")),
-        (POLL, d.get("poll") or any(e.get("type") == _POLL_RESULT for e in d["embeds"])),
+        (POLL, d.get("poll") or d["type"] == _POLL_ENDED or _has_poll_result(d)),
         (STICKER, d.get("sticker_items") or d.get("stickers")),
         (BUTTONS, d.get("components")),
     )

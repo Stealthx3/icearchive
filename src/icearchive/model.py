@@ -40,9 +40,11 @@ class Attachment:
     height: int | None = None
 
 
-# Kinds that Discord writes itself. They hold no member's words: a blank one is missing nothing.
+# Kinds that Discord writes itself. Nothing a member wrote is kept of them: a blank one is missing
+# nothing.
 BLANK_BY_NATURE = frozenset(
     {
+        "auto_moderation_action",
         "channel_name_change",
         "channel_pinned_message",
         "guild_boost",

@@ -142,7 +142,14 @@ too ([design](design/live-engine.md)).
       report). Those that Discord writes itself, such as "joined the server", no longer count.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
-- [ ] Later: remember a refused message's ID; read the cursor again after claiming the reader's lock on a new
+- [ ] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
+- [ ] Before any member's real message, too: **a refused message is remembered.** Its ID is stored in the step that
+      moves the cursor, and every report names it until the message is stored. Malformed messages in a row count
+      across pages and channels. An entry without an ID in the list of channels doesn't end the run; no channel
+      counts as deleted in that run.
+- [ ] With the check: a stored message whose newer version is malformed leaves its channel owed a check, and its
+      text isn't shown until that is done. IDs of malformed messages count as present.
+- [ ] Later: read the cursor again after claiming the reader's lock on a new
       connection; a test that a stopped migration leaves nothing behind.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.

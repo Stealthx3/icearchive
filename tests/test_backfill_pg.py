@@ -417,24 +417,25 @@ def test_a_deletion_never_written_is_reported_and_found_again(
     assert archive.open_channels() == []
 
 
-class RefusingArchive(Archive):
-    """The database refuses to remove GENERAL, for good."""
-
-    def redact_channel(self, channel_id: int) -> int | None:
-        if channel_id == GENERAL:
-            raise StoreError("database error 42501", "42501")
-        return super().redact_channel(channel_id)
-
-
-def test_a_permanent_error_is_not_waited_for(archive: Archive, start: Runner) -> None:
+def test_a_permanent_error_is_not_waited_for(
+    archive: Archive, start: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Interrupted deletions too: the first one failing doesn't stop the second."""
     server = make_server(GENERAL_CH, MEDIA_CH)
     server.post(message(30, channel=MEDIA))
     start(server, [GENERAL, MEDIA])
     for channel in (GENERAL, MEDIA):
         archive._mark_channel_deleted(channel)
+    redact = Archive.redact_channel
+
+    def refuse_general(self: Archive, channel_id: int) -> int | None:
+        if channel_id == GENERAL:
+            raise StoreError("database error 42501", "42501")
+        return redact(self, channel_id)
+
+    monkeypatch.setattr(Archive, "redact_channel", refuse_general)
     clock = Clock(_patient)
-    report = Runner(archive.blobs, RefusingArchive)(server, [], clock=clock)
+    report = start(server, [], clock=clock)
     assert archive.stored_ids(MEDIA) == []
     assert archive.stored_ids(GENERAL) != []
     assert report.deletions_not_written == (GENERAL,)

@@ -187,7 +187,7 @@ class Check(Reader):
             if isinstance(m, Message) and m.id in stored and m.edited_at == stored[m.id]
         ]
         refused, understood = await self._page(
-            channel.id, [m for m in page if m.id not in stored], read_at
+            channel.id, [m for m in page if m.id not in same], read_at
         )
         if refused or understood or same:
             await self._store(

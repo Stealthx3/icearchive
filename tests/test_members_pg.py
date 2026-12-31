@@ -53,7 +53,14 @@ def run(
                 raise EOFError
             return waiting.pop(0)
 
-        monkeypatch.setattr("builtins.input", answer)
+        def seen(prompt: str = "") -> str:
+            """What is typed here ends up in the output, and so in a container's log."""
+            given = answer(prompt)
+            print(given)
+            return given
+
+        monkeypatch.setattr("builtins.input", seen)
+        monkeypatch.setattr("getpass.getpass", answer)
         status = cli.main(["--config", str(settings_file), "member", action])
         said = capsys.readouterr()
         assert not waiting, "not every answer was asked for"
@@ -67,27 +74,27 @@ def messages_of(conn: Conn, author_id: int) -> int:
 
 
 def test_stop_and_start(stored: Archive, run: Command, pg_conn: Conn) -> None:
-    status, said = run("stop", SAM.id)
+    status, said = run("stop", SAM.id, SAM.id)
     assert status == 0
     assert "2 messages" in said
     assert stored.is_excluded(SAM.id)
     assert not stored.save_message(message(5, SAM), "live")
     assert messages_of(pg_conn, SAM.id) == 2  # what is stored stays
-    status, said = run("start", SAM.id)
+    status, said = run("start", SAM.id, SAM.id)
     assert status == 0
     assert "never read" in said
     assert not stored.is_excluded(SAM.id)
 
 
 def test_twice(stored: Archive, run: Command) -> None:
-    run("stop", SAM.id)
+    run("stop", SAM.id, SAM.id)
     since = stored.member(SAM.id).out_since
-    status, said = run("stop", SAM.id)
+    status, said = run("stop", SAM.id, SAM.id)
     assert status == 0
     assert "already" in said
     assert stored.member(SAM.id).out_since == since
-    run("start", SAM.id)
-    status, said = run("start", SAM.id)
+    run("start", SAM.id, SAM.id)
+    status, said = run("start", SAM.id, SAM.id)
     assert status == 0
     assert "isn't out" in said
 
@@ -122,7 +129,7 @@ def test_erase_needs_the_same_id_twice(
 def test_an_erased_member(stored: Archive, run: Command) -> None:
     run("erase", SAM.id, SAM.id)
     for action in ("stop", "start"):
-        status, said = run(action, SAM.id)
+        status, said = run(action, SAM.id, SAM.id)
         assert status == 1
         assert "erased" in said
         assert stored.member(SAM.id).out_since is None
@@ -145,12 +152,12 @@ def test_an_erased_member_whose_data_came_back(
 
 def test_an_id_nothing_is_stored_from(stored: Archive, run: Command) -> None:
     """Perhaps a typing error. But a member may ask before they ever wrote."""
-    for action in ("stop", "erase"):
-        status, said = run(action, NOBODY, "no")
+    for action, *ids in (("stop", NOBODY, NOBODY), ("erase", NOBODY)):
+        status, said = run(str(action), *ids, "no")
         assert status == 1
         assert "nothing is stored" in said
         assert not stored.is_excluded(NOBODY)
-    assert run("stop", NOBODY, "yes")[0] == 0
+    assert run("stop", NOBODY, NOBODY, "yes")[0] == 0
     assert stored.member(NOBODY).out_since is not None
     assert run("erase", NOBODY, "yes", NOBODY)[0] == 0
     assert stored.member(NOBODY).erased
@@ -170,12 +177,21 @@ def test_not_a_members_id(stored: Archive, run: Command, wrong: object) -> None:
 
 def test_nothing_printed_names_anybody(stored: Archive, run: Command) -> None:
     said = "".join(
-        run(action, SAM.id, *more)[1]
-        for action, *more in (("stop",), ("start",), ("erase", SAM.id), ("erase",))
+        run(action, *[SAM.id] * times)[1]
+        for action, times in (("stop", 2), ("start", 2), ("erase", 2), ("erase", 1))
     )
-    assert str(SAM.id) not in said
+    assert str(SAM.id)[-4:] not in said  # in a small server four digits are enough
     for word in (SAM.username, SAM.display_name, "synthetic"):
         assert word not in said
+
+
+@pytest.mark.parametrize("action", ["stop", "start"])
+def test_a_typing_error_that_nobody_sees(stored: Archive, run: Command, action: str) -> None:
+    status, said = run(action, SAM.id, ALEX.id)
+    assert status == 1
+    assert "nothing was changed" in said
+    assert not stored.is_excluded(SAM.id)
+    assert not stored.is_excluded(ALEX.id)
 
 
 def test_not_from_a_script(stored: Archive, run: Command, monkeypatch: pytest.MonkeyPatch) -> None:

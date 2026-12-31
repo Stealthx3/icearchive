@@ -19,9 +19,9 @@ check that. Copy the ID there: right-click the member → **Copy User ID** (need
 
 - With Docker: `docker compose run --rm bot member erase`, for example. Always the `bot` service, because only it has
   the file volume; elsewhere `erase` refuses.
-- They run beside the bot and ask for the ID. Don't put it in the command line: it would stay in your shell's history,
-  also after an erasure.
-- They show how much is stored before anything happens, never names or words. `erase` asks for the ID twice.
+- They run beside the bot and ask for the ID, twice. You don't see it while you type or paste: a container's terminal ends
+  up in Docker's log, and a command line in your shell's history. Both would keep the ID after an erasure.
+- They show how much is stored before anything happens, never an ID, a name or words. That much can be in Docker's log.
 - If nothing is stored from an ID, they ask whether it is the right one. A member may ask before they ever wrote.
 - **Back up the `rights` schema right after each of them.** A restore with an older one wouldn't know of it.
 - Backups made before an erasure still hold the data until they age out.

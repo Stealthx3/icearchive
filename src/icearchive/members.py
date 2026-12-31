@@ -1,14 +1,17 @@
 """What the operator does when a member asks: stop archiving them, start again, erase them.
 
 IDs are asked for at a prompt and never taken from the command line: there they would stay in the
-shell's history, and after an erasure that would be the last place that has them. Nothing printed
-holds a member's ID, name or words.
+shell's history, and after an erasure that would be the last place that has them. Nor does the
+terminal show them while they are typed: in a container that is output, and Docker logs it. Nothing
+printed holds a member's ID, not even a part of it, nor a name or words.
 """
 
 from __future__ import annotations
 
+import getpass
 import re
 import sys
+import warnings
 from collections.abc import Callable
 from datetime import datetime
 
@@ -29,13 +32,30 @@ def _ask(question: str) -> str:
         raise StoppedError("no answer") from None
 
 
+def _ask_id(question: str) -> str:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass(question).strip()
+    except (EOFError, KeyboardInterrupt):
+        raise StoppedError("no answer") from None
+    except getpass.GetPassWarning:
+        raise StoppedError("this terminal would show the ID") from None
+
+
 def _member_id(archive: Archive) -> int:
-    text = _ask("Member's ID: ")
+    text = _ask_id("Member's ID (not shown while you type or paste): ")
     if not _ID.fullmatch(text) or int(text) >= 2**63:
         raise StoppedError("that isn't a member's ID (a number of 15 to 20 digits)")
     if archive.is_other_id(int(text)):
         raise StoppedError("that is the ID of a message, a channel or the server, not a member's")
     return int(text)
+
+
+def _again(member: int, question: str) -> None:
+    """Nobody sees a typing error, so every ID is asked for twice."""
+    if _ask_id(question) != str(member):
+        raise StoppedError("the two IDs differ")
 
 
 def _number(n: int, what: str) -> str:
@@ -61,6 +81,7 @@ def _show(state: MemberState) -> None:
 
 def stop(archive: Archive, backup_days: int) -> None:
     member = _member_id(archive)
+    _again(member, "Once more: ")
     state = archive.member(member)
     if state.erased:
         raise StoppedError("this member was erased, so nothing of theirs is archived")
@@ -76,6 +97,7 @@ def stop(archive: Archive, backup_days: int) -> None:
 
 def start(archive: Archive, backup_days: int) -> None:
     member = _member_id(archive)
+    _again(member, "Once more: ")
     state = archive.member(member)
     if state.erased:
         raise StoppedError("this member was erased, and that can't be undone")
@@ -104,8 +126,7 @@ def erase(archive: Archive, backup_days: int) -> None:
     _show(state)
     print("Erasing removes all of it and stops archiving this member. It can't be undone.")
     print("Books that are already published keep what they have until their next edition.")
-    if _ask("To erase, enter the member's ID once more: ") != str(member):
-        raise StoppedError("the two IDs differ")
+    _again(member, "To erase, enter the member's ID once more: ")
     archive.erase(member)
     print("OK erased.")
     _files_left(archive)

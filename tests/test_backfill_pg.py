@@ -888,6 +888,50 @@ def test_put_back_and_stopped_at_any_write(archive: Archive, pg_conn: Conn) -> N
         assert (35 in archive.stored_ids(GENERAL)) == begun, f"write {nth}"
 
 
+def test_a_stop_while_reading_makes_no_gap_longer(archive: Archive, start: Runner) -> None:
+    """Several channels are put back together. The process stops while it reads the first."""
+    server = make_server(GENERAL_CH, THREAD, MEDIA_CH, messages=0)
+    channels = (GENERAL, THREAD.id, MEDIA)
+    listed = [GENERAL, MEDIA]
+    for n, channel in enumerate(channels):
+        server.post(message(1 + n, channel=channel))
+    start(server, listed, at=10)
+    start(server, [], at=20)
+    for n, channel in enumerate(channels):
+        server.post(message(21 + n, channel=channel))
+    server.fail(server.requests + FIRST_PAGE, Crash())
+    with pytest.raises(Crash):
+        start(server, listed, at=30)
+    for n, channel in enumerate(channels):
+        server.post(message(35 + n, channel=channel))
+    start(server, listed, at=60)
+    for n, channel in enumerate(channels):
+        assert archive.stored_ids(channel) == [1 + n, 35 + n]
+
+
+def test_a_time_that_is_not_later_puts_nothing_back(archive: Archive, start: Runner) -> None:
+    """One answer said it was a day later than it was."""
+    server = make_server(GENERAL_CH, THREAD)
+    server.post(message(7, channel=THREAD.id))
+    day = 24 * 60
+    start(server, at=10 + day)
+    start(server, [], at=20)
+    server.post(message(25))
+    server.post(message(26, channel=THREAD.id))
+    report = start(server, at=30)
+    assert report.channels == {GENERAL: Outcome.FAILED, THREAD.id: Outcome.FAILED}
+    assert any("time" in step for step in report.steps_skipped)
+    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6]
+    assert archive.stored_ids(THREAD.id) == [7]
+    server.post(message(day + 15, minutes=day + 15))
+    report = start(server, at=20 + day)
+    assert report.channels == {GENERAL: Outcome.FINISHED, THREAD.id: Outcome.FINISHED}
+    assert [(g.start, g.end) for g in report.passed_over][0] == (
+        T0 + timedelta(minutes=10 + day),
+        T0 + timedelta(minutes=20 + day, seconds=1),
+    )
+
+
 def test_threads_wait_when_putting_their_channel_back_fails(
     archive: Archive, start: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

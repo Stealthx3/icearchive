@@ -388,8 +388,8 @@ class Backfill:
         too many malformed messages it isn't given out, so the cursor never passes it.
 
         Also returns the store's time from before Discord was asked."""
-        read_at = await self._store(Archive.now)
         page = await self._readable_page(history, channel_id, at)
+        read_at = await self._store(Archive.now)
         if _any_blank(page):
             self.report.pages_read_twice += 1
             await self._need_content()

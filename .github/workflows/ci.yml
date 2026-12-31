@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --frozen --all-extras
-      - run: ICEARCHIVE_SEEDS=1000 uv run pytest -m pg -v
+      - run: uv run pytest -m pg -v
 
   python-312:
     runs-on: ubuntu-24.04

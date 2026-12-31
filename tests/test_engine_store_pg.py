@@ -7,12 +7,13 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import psycopg
 import pytest
 
+from icearchive.capture.channels import select
 from icearchive.crypto import open_sealed
 from icearchive.model import Author, Channel, Message
 from icearchive.policy import CapturePolicy
@@ -652,6 +653,55 @@ def test_a_batch_and_an_erasure_at_the_same_time(
     assert archive.stored_ids(GENERAL) == []
     assert count(pg_conn, "SELECT count(*) FROM redactions") == 4
     assert archive.is_excluded(ALEX.id)
+
+
+def test_listed_private_thread_in_an_unlisted_channel(archive: Archive, pg_conn: Conn) -> None:
+    """The channel's row is needed, but nothing of the channel itself is captured."""
+    private = replace(THREAD, id=MEDIA + 500, parent_id=MEDIA, private=True)
+    picked = select([Channel(MEDIA, GUILD, "media"), private], [private.id])
+    for channel in getattr(picked, "parents", ()):
+        archive.save_channel(channel, archived=False)
+    for channel in picked.chosen:
+        archive.save_channel(channel, archived=True)
+    assert archive.save_message(message(1, channel=private.id), "backfill")
+    rows = pg_conn.execute(
+        "SELECT channel_id, archived FROM channels WHERE channel_id = ANY(%s) ORDER BY channel_id",
+        ([MEDIA, private.id],),
+    ).fetchall()
+    assert rows == [(MEDIA, False), (private.id, True)]
+    assert MEDIA not in [c.id for c in picked.chosen]
+
+
+def test_not_stored_and_deleted_are_different_answers(archive: Archive) -> None:
+    """Taking the first for the second would drop the thread for good."""
+    unplaced = archive.save_channel(replace(THREAD, parent_id=MEDIA))
+    archive.redact_channel(GENERAL)
+    assert unplaced != archive.save_channel(THREAD)
+
+
+@pytest.mark.parametrize("where", [GENERAL, THREAD.id])
+def test_messages_past_the_retention_are_not_stored(
+    archive: Archive, pg_conn: Conn, where: int
+) -> None:
+    """A backfill doesn't write what the next retention run removes."""
+    archive.save_channel(THREAD)
+    pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
+    now = datetime.now(UTC)
+    old = replace(message(1, channel=where), created_at=now - timedelta(days=31))
+    assert not archive.save_message(old, "backfill")
+    assert archive.save_message(replace(old, id=2, created_at=now - timedelta(days=29)), "backfill")
+    assert archive.stored_ids(where) == [2]
+    assert archive.apply_retention() == 0
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == 0
+
+
+def test_file_names_hold_no_member_id(archive: Archive, pg_conn: Conn) -> None:
+    pic = image(5001, f"<@{SAM.id}>.png")
+    archive.save_message(message(1, attachments=(pic,)), "live")
+    row = pg_conn.execute("SELECT sealed_meta FROM attachments").fetchone()
+    assert row is not None
+    opened = open_sealed(archive._keys[ALEX.id][1], bytes(row[0]), b"attachment:5001:meta")
+    assert str(SAM.id).encode() not in opened
 
 
 # ---------- progress and files ----------

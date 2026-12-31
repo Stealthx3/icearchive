@@ -1951,7 +1951,7 @@ class Archive:
                 " AND coalesce("
                 "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
                 " (SELECT max(restored_at) FROM restores)) < now() - %s",
-                (timedelta(days=backup_days + 1),),
+                (timedelta(days=backup_days),),
             ).rowcount
 
     # ---------- reading back (renderer, tests) ----------

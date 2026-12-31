@@ -3,14 +3,19 @@ ones appear nowhere any more."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from icearchive.model import Author, Message
+from icearchive.model import Author, Channel, Message
+from icearchive.policy import CapturePolicy
+from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive
 from tests.pg import KEYRING, Conn, count
-from tests.synthetic import ALEX, GENERAL, SAM, T0, image, message
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, SAM, T0, image, message
 from tests.test_backfill_pg import Runner, make_server
 
 pytestmark = pytest.mark.pg
@@ -203,10 +208,194 @@ def test_an_old_backup_brings_nothing_back(stored: Archive, pg_conn: Conn) -> No
     """The archive's tables from before the edit, beside the newest rights."""
     pg_conn.execute("CREATE TEMP TABLE m AS SELECT * FROM messages WHERE message_id = 1")
     pg_conn.execute("CREATE TEMP TABLE r AS SELECT * FROM message_revisions WHERE message_id = 1")
+    pg_conn.execute("CREATE TEMP TABLE a AS SELECT * FROM attachments WHERE message_id = 1")
     stored.opt_out(SAM.id)
     edit_event(stored, edited(NEW, minutes(60)))
     stored.delete_message(1, GENERAL)
     pg_conn.execute("DELETE FROM redactions")
     pg_conn.execute("INSERT INTO messages SELECT * FROM m")
     pg_conn.execute("INSERT INTO message_revisions SELECT * FROM r")
+    pg_conn.execute("INSERT INTO attachments SELECT * FROM a")
+    assert stored.read_attachment(5001) is None
     assert stored.read_message(1) == {"withheld": True}
+
+
+# ---------- what lifts a mark, and what doesn't ----------
+
+
+def marked(archive: Archive, conn: Conn) -> None:
+    """Out from minute 30 to 90, edited at 60."""
+    archive.opt_out(SAM.id)
+    edit_event(archive, edited(NEW, minutes(60)))
+    conn.execute("DELETE FROM rights.opt_outs")
+    was_out(conn, 30, 90)
+
+
+@pytest.mark.parametrize("by_page", [True, False])
+@pytest.mark.parametrize("minute", [20, 90])
+def test_an_older_edit_that_arrives_late(
+    stored: Archive, pg_conn: Conn, by_page: bool, minute: int
+) -> None:
+    """Newer than what is stored, but Sam replaced those words too."""
+    marked(stored, pg_conn)
+    late = edited("from in between", minutes(minute))
+    if by_page:
+        assert not stored.save_message(late, "backfill")
+    else:
+        assert not edit_event(stored, late)
+    assert stored.read_message(1) == {"withheld": True}
+    assert edit_event(stored, edited(LATER, minutes(91)))
+    assert shown(stored) == LATER
+
+
+def test_learnt_too_late_and_read_again_after_opting_in(stored: Archive) -> None:
+    """Hidden until Sam edits again, as if the edit had been made while out."""
+    stored.opt_out(SAM.id)
+    stored.save_message(edited(NEW, minutes(5)), "backfill")
+    stored.opt_in(SAM.id)
+    assert not stored.save_message(edited(NEW, minutes(5)), "backfill")
+    assert stored.read_message(1) == {"withheld": True}
+
+
+def test_the_latest_of_several_opt_outs_counts(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    was_out(pg_conn, 120, 150)
+    assert not edit_event(stored, edited(LATER, minutes(100)))
+    assert shown(stored) is None
+    assert edit_event(stored, edited(LATER, minutes(151)))
+
+
+def test_stored_anew_beside_an_old_mark(stored: Archive, pg_conn: Conn) -> None:
+    """An archive backup from before the message was stored, beside the newest rights."""
+    marked(stored, pg_conn)
+    pg_conn.execute("DELETE FROM messages WHERE message_id = 1")
+    pg_conn.execute("DELETE FROM redactions")
+    for old in (edited(NEW, minutes(60)), edited(OLD, minutes(20)), message(1, author=SAM)):
+        assert not stored.save_message(old, "backfill")
+    assert stored.stored_ids(GENERAL) == [2]
+    assert stored.save_message(edited(LATER, minutes(91)), "backfill")
+    assert shown(stored) == LATER
+    assert count(pg_conn, "SELECT count(*) FROM rights.withheld") == 0
+
+
+def test_lifting_a_mark_leaves_no_older_words(stored: Archive, pg_conn: Conn) -> None:
+    history = Archive(pg_conn, KEYRING, stored.blobs, CapturePolicy(keep_edit_history=True))
+    marked(stored, pg_conn)
+    assert edit_event(history, edited(LATER, minutes(91)))
+    assert history.revisions(1) == 1
+    assert edit_event(history, edited("and once more", minutes(92)))
+    assert history.revisions(1) == 2  # from here on as the policy says
+
+
+# ---------- reading while something is written ----------
+
+
+@pytest.mark.parametrize("what", ["text", "file"])
+@pytest.mark.parametrize("then", ["edit", "erase"])
+def test_nothing_slips_through_between_two_queries(
+    stored: Archive,
+    second: Archive,
+    pg_conn: Conn,
+    monkeypatch: pytest.MonkeyPatch,
+    what: str,
+    then: str,
+) -> None:
+    """The mark goes just after the reader's first query was answered."""
+    marked(stored, pg_conn)
+    real, asked = Archive._execute, 0
+
+    def and_then(self: Archive, *args: Any) -> Any:
+        nonlocal asked
+        answer = real(self, *args)
+        if self is stored:
+            asked += 1
+            if asked == 1 and then == "edit":
+                msg = edited(LATER, minutes(91))
+                assert msg.edited_at is not None
+                second.save_edit(1, SAM, msg.edited_at, msg.payload(), {5001})
+            elif asked == 1:
+                second.erase(SAM.id)
+        return answer
+
+    monkeypatch.setattr(Archive, "_execute", and_then)
+    if what == "text":
+        assert OLD not in str(stored.read_message(1))
+    else:
+        assert stored.read_attachment(5001) is None
+    assert asked >= 1
+
+
+# ---------- threads ----------
+
+FROM_1 = Channel(1, GUILD, OLD, "thread", GENERAL, private=False, owner_id=ALEX.id)
+OWN = Channel(GENERAL + 700, GUILD, "Sam's plan", "thread", GENERAL, False, SAM.id)
+
+
+def test_a_thread_named_after_a_withheld_message(stored: Archive, pg_conn: Conn) -> None:
+    """Alex started it from Sam's message, whose ID it has, and Discord took the name from there."""
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) == OLD
+    marked(stored, pg_conn)
+    assert stored.channel_name(1) is None
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
+
+
+def test_a_thread_renamed_while_its_owner_is_out(stored: Archive) -> None:
+    stored.save_channel(OWN, True)
+    stored.opt_out(SAM.id)
+    stored.save_channel(OWN, True)
+    assert stored.channel_name(OWN.id) == "Sam's plan"  # not renamed: opting out hides nothing
+    renamed = replace(OWN, name="something else")
+    stored.save_channel(renamed, True)
+    assert stored.channel_name(OWN.id) is None
+    stored.opt_in(SAM.id)
+    assert stored.channel_name(OWN.id) is None
+    stored.save_channel(renamed, True)
+    assert stored.channel_name(OWN.id) == "something else"
+
+
+# ---------- bots, files, and a second migration ----------
+
+
+def test_bots_are_never_marked(archive: Archive, pg_conn: Conn) -> None:
+    """The operator stops capturing bots. That is no bot's opt-out."""
+    with_bots = Archive(pg_conn, KEYRING, archive.blobs, CapturePolicy(capture_bots=True))
+    assert with_bots.save_message(message(1, author=BOT, content=OLD), "live")
+    newer = edited(NEW, minutes(60), author=BOT)
+    assert not edit_event(archive, newer)
+    assert not archive.save_message(newer, "backfill")
+    assert count(pg_conn, "SELECT count(*) FROM rights.withheld") == 0
+    assert shown(archive) == OLD
+
+
+def test_files_of_a_withheld_message(archive: Archive, pg_conn: Conn) -> None:
+    """A download that began before the opt-out ends after the opt-in."""
+    pic = image(5001)
+    archive.save_message(message(1, author=SAM, content=OLD, attachments=(pic,)), "live")
+    assert archive.file_counts() == {"waiting": 1}
+    marked(archive, pg_conn)
+    assert not archive.attach_file(1, 5001, b"P" * 1024)
+    assert count(pg_conn, "SELECT count(*) FROM attachments WHERE blob_path IS NOT NULL") == 0
+    assert archive.file_counts() == {}
+
+
+def test_the_migration_beside_newer_rights(stored: Archive, pg_conn: Conn) -> None:
+    """The archive backup is from before 0006, the rights backup from after it."""
+    marked(stored, pg_conn)
+    (path,) = Path(archive_module.__file__).parent.glob("migrations/0006_*.sql")
+    pg_conn.execute(path.read_text(encoding="utf-8").encode())
+    assert stored.read_message(1) == {"withheld": True}
+
+
+def test_words_of_a_member_who_is_out_are_not_touched(
+    stored: Archive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def touched(*args: object) -> object:
+        raise AssertionError("their words were read")
+
+    stored.opt_out(SAM.id)
+    monkeypatch.setattr(archive_module, "pseudonymize", touched)
+    assert not edit_event(stored, edited(NEW, minutes(60)))
+    assert not stored.save_message(edited(NEW, minutes(61)), "backfill")
+    assert shown(stored) is None

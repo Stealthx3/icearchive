@@ -184,6 +184,19 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] The scenarios of rules that weren't built yet (`not_built` in `tests/test_store_model_pg.py`) pass, and the
     random steps are freed of what they avoid because of them: an opt-in while older words are on their way, renames
     that nobody noticed, late answers, a channel off the list, a deletion on request.
+    Step 1 also needs, in the test:
+    - [ ] the margin for late answers as a setting that the test makes tiny; `settle` and `check` wait for it; a scenario
+      in which a message just stored isn't taken for deleted;
+    - [ ] a list of names asked for before the mark and saved after it (`read_name` can't do that yet);
+    - [ ] changes to the judge: an edit of a message that isn't stored is remembered (the line marked "step 1", and
+      `newer or post.refused_at is None` above it); whether a channel is on the list; deletions on request; a further
+      refused edit under one mark hides the names read before it;
+    - [ ] steps that are missing: malformed deletions; events twice and out of order; a file that arrives after its
+      message; a second opt-out and return (`refused_at` is never cleared, so the judge demands too little after it); a
+      clock difference between Discord and the database.
+  - [ ] Early markers expire only while no older event waits, and an event that waited an hour counts as a stop.
+  - [ ] To decide: a thread somebody else started from a message often has its words as a name. That name stays when the
+    message is deleted, and when its member is erased. Should it be hidden then, as after an edit during an opt-out?
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.

@@ -36,9 +36,10 @@ never read isn't missing; the backfill brings it. So a finished channel costs no
 
 **Names** are stored right after the list of channels was read, before the first message is compared. If a message turns
 out to be withheld, its thread's name is hidden, and a newer name stored after that would count as a rename and be shown.
-It may be the very words. After a restore, a thread that isn't in the list keeps its name hidden.
+It may be the very words. That goes for channels off the list, too. If the store refuses a thread's name, the thread and
+its channel aren't compared in that pass, and stay owed. After a restore, a thread that isn't in the list keeps its name hidden.
 
-**An outage:** if a channel fails through all tries, Discord is asked for the server once. If it doesn't answer that
+**An outage:** if a channel fails through all tries, Discord is asked for the server once. If that gets no answer
 either, the pass ends, and the other channels stay owed.
 
 **When.** A check is *owed*, per channel, after every start, after every `Gap`, and when an event for it

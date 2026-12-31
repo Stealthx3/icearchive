@@ -36,6 +36,7 @@ from icearchive.capture.source import (
     Malformed,
     MessageGoneError,
     RateLimitedError,
+    SourceError,
     SourceUnavailableError,
     UnexpectedDataError,
 )
@@ -71,11 +72,14 @@ class Check(Reader):
             self._note_nameless(listing)
             visible = {c.id: c for c in listing.channels}
             stored = {c.id: c for c in await self._store(Archive.stored_channels)}
-            named = await self._save_names(stored, visible)
+            named, not_saved = await self._save_names(stored, visible)
             for state in await self._checks(Checks.due):
                 channel = stored.get(state.channel_id)
                 if channel is None:
                     continue  # stored since; the next pass has it
+                if channel.id in not_saved:
+                    self.report.channels[channel.id] = Outcome.FAILED
+                    continue
                 wanted = channel.listed and self._is_listed(visible.get(channel.id) or channel)
                 try:
                     self.report.channels[channel.id] = await self._channel(
@@ -85,7 +89,12 @@ class Check(Reader):
                     log.warning("the check of channel %s stopped for now: %s", channel.id, exc)
                     self.report.channels[channel.id] = Outcome.FAILED
                     # If Discord doesn't answer this either, it isn't about the channel.
-                    await self._asked(1, self.source.guild)
+                    try:
+                        await self._asked(1, self.source.guild)
+                    except SourceUnavailableError:
+                        raise
+                    except SourceError:
+                        pass  # odd, but an answer
         finally:  # writing a deletion down doesn't need Discord
             again, self._not_written = self._not_written, []
             for channel_id in again:
@@ -98,14 +107,19 @@ class Check(Reader):
 
     async def _save_names(
         self, stored: dict[int, StoredChannel], visible: dict[int, Channel]
-    ) -> set[int]:
+    ) -> tuple[set[int], set[int]]:
         """Store the current names, before the first message is compared. If a message is found to
         be withheld, the name of its thread is hidden; a newer one stored after that would count as
-        a rename and be shown, although it may be the very words. Returns whose name is stored."""
-        named = set()
+        a rename and be shown, although it may be the very words. Off the list, too: there the
+        backfill would store it later.
+
+        Returns whose name is stored, and what mustn't be compared in this pass: threads whose
+        name the store refused, and the channels their messages are in."""
+        named: set[int] = set()
+        not_saved: set[int] = set()
         for channel in sorted(stored.values(), key=lambda c: (c.is_thread, c.id)):
             seen = visible.get(channel.id)
-            if seen is None or not channel.listed:
+            if seen is None:
                 continue
             wanted = self._is_listed(seen)
             saved = await self._try_to_store(
@@ -114,9 +128,13 @@ class Check(Reader):
                 seen,
                 None if wanted else False,
             )
-            if wanted and saved is ChannelSaved.STORED:
+            if saved is None and channel.is_thread:
+                not_saved.add(channel.id)
+                if channel.parent_id is not None:
+                    not_saved.add(channel.parent_id)
+            if channel.listed and wanted and saved is ChannelSaved.STORED:
                 named.add(channel.id)
-        return named
+        return named, not_saved
 
     async def _checks(
         self, call: Callable[Concatenate[Checks, P], T], *args: P.args, **kwargs: P.kwargs
@@ -175,7 +193,10 @@ class Check(Reader):
             )
             known = {*stored, *await self._checks(Checks.refused_below, channel_id, before)}
             # Nothing below was ever read. If there is something, the backfill brings it.
-            reached = cursor.oldest is None or (before is not None and before <= cursor.oldest)
+            if cursor.oldest is None:  # it hasn't been here, or the channel was empty then
+                reached = not cursor.backfill_done
+            else:
+                reached = before is not None and before <= cursor.oldest
             if not known and (reached or not wanted):
                 break
             # Off the list, what is newer than the newest known message isn't even asked for.

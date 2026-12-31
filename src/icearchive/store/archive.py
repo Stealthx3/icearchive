@@ -579,6 +579,9 @@ class Archive:
                     return ChannelSaved.TIME_NOT_LATER
                 return self._store_channel(channel, channel.name, archived, listing=listing)
             author = self._thread_owner(channel.owner_id)  # locks the member before any row
+            # A thread has the ID of the message it was started from. That message must not be
+            # marked just now: one of the two would miss the other.
+            self._lock_message(channel.id)
             parent = self._execute(
                 "SELECT deleted_at IS NOT NULL, retention_days FROM channels"
                 " WHERE channel_id = %s FOR KEY SHARE",
@@ -600,9 +603,18 @@ class Archive:
             listed = archived if archived is not None else bool(stored and stored[0])
             cutoff = _cutoff(parent[1], stored[1] if stored else None)
             expired = cutoff is not None and started < cutoff
-            renamed = author is None and self._renamed_while_out(channel)
-            if expired or renamed or (channel.private is not False and not listed):
-                return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
+            renamed = self._is_renamed(channel)
+            # Like an edit: the new name isn't kept, and the old one goes. Saving the thread after
+            # the opt-in brings the new one. (A stored name that can't be read goes as well.)
+            while_out = (
+                renamed is not False
+                and channel.owner_id is not None
+                and self.is_excluded(channel.owner_id)
+            )
+            if expired or while_out or (channel.private is not False and not listed):
+                return self._store_channel(
+                    channel, None, archived, drop_name=True, renamed=bool(renamed), listing=listing
+                )
             if (
                 author is None
                 or self._written_while_out(author.id, started)
@@ -619,19 +631,37 @@ class Archive:
                 f"channel:{channel.id}:name".encode(),
             )
             return self._store_channel(
-                channel, None, archived, (author.id, key_id, sealed), listing=listing
+                channel,
+                None,
+                archived,
+                (author.id, key_id, sealed),
+                renamed=bool(renamed),
+                listing=listing,
             )
 
-    def _renamed_while_out(self, thread: Channel) -> bool:
-        """Its starter is out and the name isn't the stored one any more: like an edit, the new name
-        isn't kept and the old one goes. Saving the thread after the opt-in brings the new one."""
-        if thread.owner_id is None or not self.is_excluded(thread.owner_id):
+    def _is_renamed(self, thread: Channel) -> bool | None:
+        """Whether the thread's stored name is another one; None if it can't be read. Hidden or not
+        makes no difference here. Without a stored name nobody can tell, so that is no rename."""
+        row = self._execute(
+            "SELECT c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
+            " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
+            " WHERE c.channel_id = %s AND c.sealed_name IS NOT NULL",
+            (thread.id,),
+        ).fetchone()
+        if row is None:
             return False
+        if row[1] is None:
+            return None
         try:
-            name = self.channel_name(thread.id)
+            name = self._open_name(thread.id, row[0], row[1], row[2])
         except crypto.CryptoError:
-            return True
-        return name is not None and name != pseudonymize_text(self.keyring, thread.name)
+            return None
+        return name != pseudonymize_text(self.keyring, thread.name)
+
+    def _open_name(self, channel_id: int, sealed: bytes, key_id: str, wrapped: bytes) -> str:
+        return crypto.open_sealed(
+            self._open(key_id, wrapped), bytes(sealed), f"channel:{channel_id}:name".encode()
+        ).decode()
 
     def _store_channel(
         self,
@@ -640,14 +670,20 @@ class Archive:
         archived: bool | None,
         sealed_name: tuple[int, str, bytes] | None = None,
         drop_name: bool = False,
+        renamed: bool = False,
         listing: Listing | None = None,
     ) -> ChannelSaved:
-        """Write the row. A sealed name already stored stays unless ``drop_name``."""
+        """Write the row. A sealed name already stored stays unless ``drop_name``.
+
+        A thread that is new while the message it was started from is withheld has a hidden name.
+        ``renamed``: the stored name was another one and goes now, so nothing is left to hide."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
-            " owner_id, name_key_id, sealed_name, listed_at, listed_itself,"
-            " private) VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s)"
+            " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private, name_hidden)"
+            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s,"
+            " %s AND is_withheld(%s) AND NOT EXISTS (SELECT 1 FROM channels p"
+            " WHERE p.channel_id = %s AND p.kind = 'forum'))"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
             " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
@@ -657,7 +693,8 @@ class Archive:
             " name_key_id = CASE WHEN %s THEN NULL"
             " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
             " sealed_name = CASE WHEN %s THEN NULL"
-            " ELSE coalesce(EXCLUDED.sealed_name, c.sealed_name) END"
+            " ELSE coalesce(EXCLUDED.sealed_name, c.sealed_name) END,"
+            " name_hidden = c.name_hidden AND NOT %s"
             " WHERE c.deleted_at IS NULL RETURNING 1",
             (
                 channel.id,
@@ -672,11 +709,15 @@ class Archive:
                 listing.at if listing else None,
                 bool(listing and listing.itself),
                 channel.private if channel.is_thread else None,
+                channel.is_thread,
+                channel.id,
+                channel.parent_id,
                 archived,
                 listing.itself if listing else None,
                 drop_name,
                 drop_name,
                 drop_name,
+                renamed,
             ),
         ).fetchone()
         return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
@@ -781,20 +822,19 @@ class Archive:
     def channel_name(self, channel_id: int) -> str | None:
         """A channel's name, or a thread's opened with its owner's key; None if there is none.
 
-        A thread started from a message has the message's ID, and often its words as a name: none
-        while that message is withheld.
+        A thread started from a message has the message's ID, and often its words as a name. None
+        while that message is withheld, and after that until the thread is renamed: the name stays
+        as it is when the message is edited (``name_hidden``, migration 0007).
         """
         row = self._execute(
             "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
             " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
-            " AND NOT is_withheld(c.channel_id) WHERE c.channel_id = %s",
+            " AND NOT c.name_hidden AND NOT is_withheld(c.channel_id) WHERE c.channel_id = %s",
             (channel_id,),
         ).fetchone()
         if row is None or row[2] is None:
             return None if row is None else row[0]
-        return crypto.open_sealed(
-            self._open(str(row[2]), row[3]), bytes(row[1]), f"channel:{channel_id}:name".encode()
-        ).decode()
+        return self._open_name(channel_id, row[1], str(row[2]), row[3])
 
     def _takes(self, msg: Message) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
@@ -1151,21 +1191,33 @@ class Archive:
     #
     # Whether a message is withheld is decided in one place, the SQL function `is_withheld`
     # (migration 0006). Whatever reads content asks it **in the same query** as the content:
-    # between two queries the mark could go, and the old words would slip through.
+    # between two queries the mark could go, and the old words would slip through. For the same
+    # reason the function must stay STABLE (migration 0007 says why).
 
     def _withhold_if_replaced(
         self, message_id: int, author: Author, edited_at: datetime | None
     ) -> None:
         """Inside a write that can't keep this version because its member is or was out: if the
         message is stored, theirs, and older than this version, mark its words as replaced. Only the
-        ID is kept. Never for a bot: that one isn't captured is the operator's choice."""
+        ID is kept. Never for a bot: that one isn't captured is the operator's choice.
+
+        A thread started from the message loses its name with the first mark, but not a post in a
+        forum: its title is a text of its own. Not again with every version that comes later, or a
+        thread renamed meanwhile would be hidden for nothing."""
         if edited_at is not None and not (author.is_bot or author.webhook):
-            self._execute(
+            new = self._execute(
                 "INSERT INTO rights.withheld (message_id) SELECT message_id FROM messages"
                 " WHERE message_id = %s AND author_id = %s"
                 " AND (edited_at IS NULL OR edited_at < %s) ON CONFLICT DO NOTHING",
                 (message_id, author.id, edited_at),
             )
+            if new.rowcount > 0:
+                self._execute(
+                    "UPDATE channels c SET name_hidden = true"
+                    " WHERE c.channel_id = %s AND c.kind = 'thread' AND NOT EXISTS (SELECT 1"
+                    " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')",
+                    (message_id,),
+                )
 
     def _stays_withheld(self, message_id: int, author_id: int, edited_at: datetime | None) -> bool:
         """Inside a write: whether the message is marked and this version isn't from after the

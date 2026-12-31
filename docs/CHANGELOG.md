@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The name of a thread started from a withheld message stays hidden until the thread is renamed (migration 0007).
 - Discord's messages, channels, events and refusals turned into the archive's records
   (`icearchive.capture.discord_data`), without a connection.
 - Withheld words (migration 0006): a stored message that its member edits while opted out appears nowhere any

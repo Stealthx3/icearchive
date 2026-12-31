@@ -58,6 +58,11 @@ the archive; Phase 3 writes the procedure.
 - **Exclusions first.** Before anything is stored, a member's keyed hash is checked against `erasures`
   and `opt_outs`. An excluded member gets no author row, no key, no message, no profile and no file.
   Opting out is forward-looking and can be undone; erasure can't.
+- **The check that counts is at write time.** Every write locks the member (a PostgreSQL advisory
+  lock on their keyed hash, shared) inside its transaction and checks both lists under that lock. An
+  opt-out or erasure takes the same lock exclusively. So an opt-out waits for writes already in
+  flight, and a write that starts after it, such as the rest of a backfill page, stores nothing of
+  theirs. Other members' writes aren't held up.
 - **A removed message stays removed.** A message with a redaction record is never stored again, so a
   later backfill can't bring back something a member deleted.
 - **Keys on first sight.** A member's data key is made with their first stored message and reused
@@ -67,6 +72,30 @@ the archive; Phase 3 writes the procedure.
 - **Attachments** are sealed with the author's key and written to the blob volume under the SHA-256 of
   the ciphertext (temporary file, then rename). A failed database write removes the files it just made;
   a deletion removes its files after the database commits.
+
+## What an opt-out does
+
+**Settled (built):**
+
+- From the moment the opt-out commits: none of the member's new messages, edits, profile snapshots or
+  files are stored. An edit to one of their earlier messages isn't stored either, so the archive keeps
+  the version from before the opt-out.
+- Deletions still apply: a message the member deletes on Discord becomes a redaction record, opted out
+  or not.
+- The lists hold only a keyed hash, never the Discord ID. Opting back in removes the entry; an erasure
+  can't be undone.
+
+**Open, parked for the owner** (members' rights; the recommendations are mine):
+
+1. **Messages stored before the opt-out.** Recommendation: they stay unless the member also asks for
+   them to go, and the opt-out command offers that in the same step ("stop archiving me" or "stop and
+   erase what's stored").
+2. **Replies and quotes by others that contain the member's words.** Recommendation: other members'
+   messages stay as their authors wrote them. A reply to a message that isn't in the archive shows as
+   a reply to "a message not in the archive". A member can ask for a specific quote to be removed,
+   handled as a moderator redaction.
+3. **Mentions of the member in others' messages.** Recommendation: books never print Discord IDs. A
+   mention of an opted-out or erased member shows as "@a member", without a name.
 
 ## Backups
 

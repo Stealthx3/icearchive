@@ -9,7 +9,8 @@ Every write goes through :class:`Archive`:
 * **Everything a member wrote is sealed** with that member's data key before it reaches the database
   or the blob volume. The data key is kept only wrapped by the key-encryption key (KEK).
 
-The caller owns the connection; each public method runs in its own transaction.
+The caller owns the connection. :class:`Archive` switches it to autocommit, so each public method is
+exactly one transaction (its ``transaction()`` block) and its locks end when that block does.
 """
 
 from __future__ import annotations
@@ -57,12 +58,33 @@ class Archive:
     def __init__(
         self, conn: psycopg.Connection[tuple[Any, ...]], keyring: Keyring, blobs: BlobStore
     ):
+        from psycopg.pq import TransactionStatus
+
+        if conn.info.transaction_status != TransactionStatus.IDLE:
+            raise RuntimeError("give Archive a connection with no transaction open")
+        conn.autocommit = True
         self.conn = conn
         self.keyring = keyring
         self.blobs = blobs
         self._keys: dict[int, tuple[str, bytes]] = {}  # author_id → (key_id, data key)
 
     # ---------- members' choices ----------
+
+    def _lock_member(self, author_id: int, exclusive: bool) -> None:
+        """Serialize writes with a member's opt-out or erasure. Call inside a transaction.
+
+        Writes take the member's lock shared, so they run side by side; an opt-out or erasure takes
+        it exclusively. An opt-out therefore waits for writes already in flight, and every write
+        that starts after it sees it. Released at commit or rollback.
+        """
+        key = int.from_bytes(self.keyring.author_hash(author_id)[:8], "big", signed=True)
+        fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+        self.conn.execute(f"SELECT {fn}(%s)", (key,))
+
+    def _admit(self, author_id: int) -> bool:
+        """Inside a write's transaction: lock the member, then check they may be stored."""
+        self._lock_member(author_id, exclusive=False)
+        return not self.is_excluded(author_id)
 
     def is_excluded(self, author_id: int) -> bool:
         """True if the member was erased or opted out."""
@@ -77,6 +99,7 @@ class Archive:
     def opt_out(self, author_id: int) -> None:
         """Stop archiving a member from now on. What was captured stays until they delete it."""
         with self.conn.transaction():
+            self._lock_member(author_id, exclusive=True)
             self.conn.execute(
                 "INSERT INTO opt_outs (author_hash) VALUES (%s) ON CONFLICT DO NOTHING",
                 (self.keyring.author_hash(author_id),),
@@ -152,6 +175,26 @@ class Archive:
         self._keys[author.id] = (key_id, data_key)
         return key_id, data_key
 
+    def erase(self, author_id: int) -> list[str]:
+        """Erase a member (``erase_author``), serialized with in-flight writes like an opt-out.
+
+        Phase 3's erasure command calls this; it returns nothing about the member. Their files are
+        removed after the commit.
+        """
+        with self.conn.transaction():
+            self._lock_member(author_id, exclusive=True)
+            paths = [
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT * FROM erase_author(%s, %s)",
+                    (author_id, self.keyring.author_hash(author_id)),
+                )
+            ]
+        self._keys.pop(author_id, None)
+        for path in paths:
+            self.blobs.delete(path)
+        return paths
+
     def forget_cached_keys(self) -> None:
         """Drop unwrapped keys from memory (after an erasure, or on shutdown)."""
         self._keys.clear()
@@ -177,12 +220,12 @@ class Archive:
         """
         if source not in ("backfill", "live"):
             raise ValueError("source is 'backfill' or 'live'")
-        if self.is_excluded(msg.author.id):
+        if self.is_excluded(msg.author.id):  # cheap early exit; the check that counts is below
             return False
         written: list[str] = []
         try:
             with self.conn.transaction():
-                if self._is_redacted(msg.id):
+                if not self._admit(msg.author.id) or self._is_redacted(msg.id):
                     return False
                 key_id, data_key = self._author_key(msg.author)
                 row = self.conn.execute(
@@ -280,6 +323,8 @@ class Archive:
         if self.is_excluded(author.id):
             return False
         with self.conn.transaction():
+            if not self._admit(author.id):
+                return False
             row = self.conn.execute(
                 "SELECT author_id FROM messages WHERE message_id = %s FOR UPDATE", (message_id,)
             ).fetchone()
@@ -324,6 +369,8 @@ class Archive:
             return False
         when = captured_at or datetime.now(UTC)
         with self.conn.transaction():
+            if not self._admit(author.id):
+                return False
             key_id, data_key = self._author_key(author)
             sealed = crypto.seal(
                 data_key,

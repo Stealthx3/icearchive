@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from icearchive.crypto import new_key
 from icearchive.store.archive import Archive, Keyring
 from icearchive.store.blobs import BlobStore
 from icearchive.store.migrate import migrate
+from tests.conftest import TEST_DSN
 from tests.synthetic import ALEX, GENERAL, GUILD, ROBIN, SAM, T0, image, message
 
 pytestmark = pytest.mark.pg
@@ -92,13 +94,7 @@ def test_opt_out_list_holds_no_id(archive: Archive, pg_conn: Conn) -> None:
 
 def test_erased_member_is_never_captured_again(archive: Archive, pg_conn: Conn) -> None:
     archive.save_message(message(1, author=ROBIN), "backfill")
-    list(
-        pg_conn.execute(
-            "SELECT * FROM erase_author(%s, %s)", (ROBIN.id, archive.keyring.author_hash(ROBIN.id))
-        )
-    )
-    pg_conn.commit()
-    archive.forget_cached_keys()
+    archive.erase(ROBIN.id)
     assert not archive.save_message(message(2, author=ROBIN), "live")
     assert count(pg_conn, "SELECT count(*) FROM messages") == 0
 
@@ -161,3 +157,69 @@ def test_profile_snapshot_sealed(archive: Archive, pg_conn: Conn) -> None:
     row = pg_conn.execute("SELECT sealed FROM author_profiles").fetchone()
     assert row is not None
     assert b"Alex Example" not in bytes(row[0])
+
+
+def _blocked(thread: threading.Thread) -> bool:
+    thread.join(0.7)
+    return thread.is_alive()
+
+
+def test_opt_out_waits_for_a_write_in_flight(archive: Archive, pg_conn: Conn) -> None:
+    """An opt-out can't slip in between a write's check and its commit."""
+    other = psycopg.connect(TEST_DSN)
+    try:
+        second = Archive(other, archive.keyring, archive.blobs)
+        with pg_conn.transaction():
+            assert archive._admit(SAM.id)  # a write in flight holds the member's lock shared
+            t = threading.Thread(target=second.opt_out, args=(SAM.id,))
+            t.start()
+            assert _blocked(t), "the opt-out must wait for the write in flight"
+        t.join(5)
+        assert not t.is_alive()
+        assert archive.is_excluded(SAM.id)
+    finally:
+        other.close()
+
+
+def test_write_after_an_opt_out_in_flight_is_refused(archive: Archive, pg_conn: Conn) -> None:
+    """A backfill page written while the member opts out stores nothing of theirs."""
+    other = psycopg.connect(TEST_DSN, autocommit=True)
+    try:
+        second = Archive(other, archive.keyring, archive.blobs)
+        result: list[bool] = []
+        with other.transaction():
+            second._lock_member(SAM.id, exclusive=True)
+            other.execute(
+                "INSERT INTO opt_outs (author_hash) VALUES (%s)",
+                (archive.keyring.author_hash(SAM.id),),
+            )
+            # The early check outside the transaction still sees no opt-out (uncommitted) …
+            t = threading.Thread(
+                target=lambda: result.append(archive.save_message(message(1, author=SAM), "live"))
+            )
+            t.start()
+            assert _blocked(t), "the write must wait for the opt-out in flight"
+        t.join(5)
+        assert result == [False]  # … but the check under the lock does
+        assert count(pg_conn, "SELECT count(*) FROM messages") == 0
+        assert count(pg_conn, "SELECT count(*) FROM keystore.author_keys") == 0
+    finally:
+        other.close()
+
+
+def test_other_members_writes_are_not_held_up(archive: Archive) -> None:
+    other = psycopg.connect(TEST_DSN, autocommit=True)
+    try:
+        second = Archive(other, archive.keyring, archive.blobs)
+        with other.transaction():
+            second._lock_member(SAM.id, exclusive=True)
+            assert archive.save_message(message(1, author=ALEX), "live")
+    finally:
+        other.close()
+
+
+def test_archive_needs_an_idle_connection(pg_conn: Conn, tmp_path: Path) -> None:
+    pg_conn.autocommit = False
+    pg_conn.execute("SELECT 1")  # opens a transaction
+    with pytest.raises(RuntimeError, match="no transaction open"):
+        Archive(pg_conn, Keyring("k", new_key(), b"p" * 32), BlobStore(tmp_path))

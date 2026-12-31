@@ -118,6 +118,11 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
       bot can't see; one bad file or message doesn't hold up its channel; file sizes and refused files; a
       count of missing files; a channel put back on the list is captured from that moment; a second busy
       server stopped at every step of the second run.
+
+**What may be read when.** Made-up text on the test server: once everything "before any real data" below is merged
+and the discord.py adapter exists. Members' real messages: only when the check after a stop exists and is tested,
+too ([design](design/live-engine.md)).
+
 - [x] **Before any real data** (the review of the robust backfill; its own PR, before the store part for checks):
   - [x] A channel is taken off the list by its stored ID before Discord is asked. The operator's guide says
         a run is needed between taking a channel off and putting it back.
@@ -126,6 +131,7 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
   - [x] An old archive restored beside the newest rights backup keeps the gaps and doesn't read them.
   - [x] Nothing is read without the message content intent. A file counts as gone only after its message, read
         again, no longer lists it.
+  - [x] If the intent is lost during a run, nothing is stored empty, and no cursor or gap passes it.
 - [ ] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
       opt-out appears nowhere from then on.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;

@@ -1068,6 +1068,9 @@ def test_intent_lost_in_the_middle_deletes_nothing(
     blank = replace(msg, content="", attachments=(), edited_at=T0 + timedelta(days=1))
     assert blank.edited_at is not None
     assert not archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set())
+    assert not archive.save_message(message(2, content=""), "live")
+    assert archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set(), content_known=True)
+    assert contents(archive, GENERAL) == {1: ""}
 
 
 def _switch(server: FixtureSource, request: int, on: bool) -> None:

@@ -12,21 +12,31 @@ its next edition. (The commands for members come with Phase 3.)
 
 `discord.channels` in the settings file is the list.
 
-- **Taking a channel off** stops capturing it at the next run. What is stored stays, and messages deleted on
-  Discord still go.
+- **Taking a channel off** stops capturing it at the next run. What is stored stays, and a
+  message that is already stored still takes a newer text when a run comes across it.
 - **A run is needed between taking a channel off and putting it back.** The archive learns about it only when a
   run starts. Without one in between, it looks as if the channel had been listed all the time, and what was
-  posted meanwhile is captured. The run may fail to reach Discord; that is enough.
+  posted meanwhile is captured. The run may fail to reach Discord, and still
+  counts. It doesn't count if it couldn't reach the database, if another run was reading, or if its report
+  lists "unlisting" as skipped.
 - **Putting it back** captures from then on. What was posted in between is passed over: members may have written
   there because it wasn't archived. The gap starts at the last run that saw the channel listed, because the
   archive can't know when exactly you took it off.
-- **Every report names every gap**, with the channel and both times. You can have a gap read after all; there is
-  no command for that yet.
+- **Every report names every gap**, with the channel and both times. You can have a gap read after all, for the
+  channel with its public threads; ask for the channel, not for such a thread. There is no command for that yet.
 - **A private thread** is captured only if you list its own ID.
+- **A channel the bot can't see at all** is reported as missing, not as unreadable.
+
+## What is deleted on Discord
+
+**Today** the archive notices only when a whole channel or thread is deleted. It doesn't notice yet when a
+member deletes a single message there, in any channel, on the list or not. That comes with the live engine, and
+members' real messages aren't read before the check that finds such deletions exists and is tested.
 
 ## What a run needs
 
-- The bot's **message content intent**. Without it a run stops at once and reads nothing.
+- The bot's **message content intent**. Without it a run reads nothing. If you switch it off
+  during a run, the run stops before it stores an empty message, and the next one goes on from there.
 - **Read Message History** in every listed channel. Without it the channel is reported as unreadable, and
   nothing is removed.
 - **Discord's time**, which comes with its answers. Without it nothing is read. If it and this machine's clock

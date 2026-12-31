@@ -18,6 +18,11 @@ message again changes nothing, so the next run repeats at most one page.
 when the permission is missing, so the engine asks for the permission, and then for the page again:
 the permission may have come back just after the first answer.
 
+**A blank message is stored only if its member certainly left it blank.** Discord sends every
+message blank when the bot lacks the message content intent, and the owner can switch that off while
+a run reads. So a page with a blank message counts only if the intent was there before *and* after it
+was read. If it is missing, the run ends, and the cursor stays in front of the page.
+
 **Only a certain deletion removes anything:** gone from its own history *and* missing from a fresh
 list of channels. If it can't be written down, the other channels go on, it is tried once more at
 the end, and the report names it. The next run finds it again in step 1 or 3.
@@ -164,8 +169,7 @@ class Backfill:
 
     async def _read(self) -> None:
         report = self.report
-        if not await self._ask(self.source.has_message_content):
-            raise NoContentError
+        await self._need_content()
         guild = await self._ask(self.source.guild)
         await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
         listing = await self._ask(self.source.channels)
@@ -278,9 +282,7 @@ class Backfill:
         """From the oldest message seen to the channel's first."""
         cursor = await self._store(Archive.cursor, channel_id)
         while not cursor.backfill_done:
-            page = await self._ask(self.source.history_before, channel_id, cursor.oldest)
-            if not page:
-                page = await self._again(self.source.history_before, channel_id, cursor.oldest)
+            page = await self._read_page(self.source.history_before, channel_id, cursor.oldest)
             if not page:
                 await self._store(Archive.advance_cursor, channel_id, None, None, True)
                 return
@@ -298,31 +300,50 @@ class Backfill:
             return
         after = cursor.newest or 0
         while True:
-            page = await self._ask(self.source.history_after, channel_id, after)
-            if not page:
-                page = await self._again(self.source.history_after, channel_id, after)
+            page = await self._read_page(self.source.history_after, channel_id, after)
             if not page:
                 return
             await self._page(page)
             after = max(m.id for m in page)
             await self._store(Archive.advance_cursor, channel_id, None, after)
 
-    async def _again(
+    async def _read_page(
         self, history: Callable[[int, T], Awaitable[Sequence[Message]]], channel_id: int, at: T
     ) -> Sequence[Message]:
-        """A page was empty. Make sure the history can be read, then ask for the same page again:
-        the permission may have been missing for the first answer and be back by now."""
+        """Every page that is stored comes from here. Empty: certainly the end. A blank message in
+        it: certainly blank, because the intent was there before and after this page was read."""
+        page = await self._readable_page(history, channel_id, at)
+        if any(m.is_blank for m in page):
+            await self._need_content()
+            page = await self._readable_page(history, channel_id, at)
+            if any(m.is_blank for m in page):
+                await self._need_content()
+        return page
+
+    async def _need_content(self) -> None:
+        if not await self._ask(self.source.has_message_content):
+            raise NoContentError
+
+    async def _readable_page(
+        self, history: Callable[[int, T], Awaitable[Sequence[Message]]], channel_id: int, at: T
+    ) -> Sequence[Message]:
+        """If the page is empty, make sure the history can be read, then ask for it again: the
+        permission may have been missing for the first answer and be back by now."""
+        page = await self._ask(history, channel_id, at)
+        if page:
+            return page
         if not await self._ask(self.source.can_read_history, channel_id):
             raise ChannelUnreadableError(channel_id)
         return await self._ask(history, channel_id, at)
 
     async def _page(self, page: Sequence[Message]) -> None:
-        """Store the whole page first, then its files: a page gets older with every file, and what
-        is deleted meanwhile should already be there to be removed."""
+        """Store a page from :meth:`_read_page`. All of its messages first, then its files: a
+        page gets older with every file, and what is deleted meanwhile should already be there to be
+        removed."""
         new = []
         for message in page:
             try:
-                stored = await self._store(Archive.save_message, message, "backfill")
+                stored = await self._store(Archive.save_message, message, "backfill", None, True)
             except (StoreError, CryptoError) as exc:
                 if isinstance(exc, StoreError) and not exc.refused:
                     raise
@@ -362,7 +383,8 @@ class Backfill:
 
     async def _asked_for(self, chosen: Sequence[Channel]) -> None:
         """Read what was passed over, where the operator wants it. The cursors have nothing to do
-        with it. A gap goes only when its channel and every thread it covers were read through."""
+        with it. A gap goes only when its channel and every thread it covers were read through: the
+        ones known to be public, because a private thread is captured only by its own ID."""
         gaps = [
             g for g in await self._try_to_store("gaps asked for", Archive.gaps) or () if g.asked
         ]
@@ -373,7 +395,7 @@ class Backfill:
             covered = {gap.channel_id} | {
                 c.id
                 for c in stored
-                if c.is_thread and c.parent_id == gap.channel_id and not c.itself
+                if c.is_thread and c.parent_id == gap.channel_id and c.private is False
             }
             readable = {c.id for c in chosen if self.report.channels.get(c.id) is Outcome.FINISHED}
             done = [await self._read_gap(c, gap) for c in sorted(covered & readable)]
@@ -381,17 +403,18 @@ class Backfill:
                 await self._try_to_store("a gap asked for", Archive.gap_was_read, gap)
 
     async def _read_gap(self, channel_id: int, gap: Gap) -> bool:
-        after, last = snowflake_at(gap.start), snowflake_at(gap.end)
+        # The gap's last millisecond belongs to it.
+        after, last = snowflake_at(gap.start), snowflake_at(gap.end + timedelta(milliseconds=1))
         try:
             while True:
-                page = await self._ask(self.source.history_after, channel_id, after)
-                if not page:
-                    page = await self._again(self.source.history_after, channel_id, after)
+                page = await self._read_page(self.source.history_after, channel_id, after)
                 inside = [m for m in page if m.id <= last]
                 await self._page(inside)
                 if len(inside) < len(page) or not page:
                     return True
                 after = max(m.id for m in page)
+        except NoContentError:
+            raise
         except (SourceError, StoreError) as exc:
             log.warning("a gap in channel %s wasn't read: %s", channel_id, exc)
             return False
@@ -612,10 +635,10 @@ class ClocksDisagreeError(SourceError):
 
 
 class NoContentError(SourceError):
-    """Reading now would store empty messages, and take every file for deleted."""
+    """Reading on would store empty messages, and take every file for deleted."""
 
     def __init__(self) -> None:
-        super().__init__("the bot lacks the message content intent; nothing was read")
+        super().__init__("the bot lacks the message content intent; nothing is read without it")
 
 
 def _file_in(message: Message | None, attachment_id: int) -> Attachment | FileProblem:

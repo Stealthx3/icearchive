@@ -45,6 +45,8 @@ really answers. The live engine's [design](../design/live-engine.md) rests on th
 
 - [ ] The list of channels comes with a `Date` header, and it agrees with the times in new message IDs. (The
       public gateway address sends one; checked 31 Dec 2026.)
+- [ ] The message content intent is switched off **during** a run: the bot's next question about it is answered
+      with no, and nothing is stored empty. (You switch it off and on again in the Developer Portal.)
 
 Then:
 
@@ -56,6 +58,7 @@ Then:
 - [ ] What it says for a message in a deleted thread, and in a deleted channel.
 - [ ] Without the message content intent, messages come with empty text and no files, and the bot can tell
       beforehand that it lacks the intent. (You switch it off and on again in the Developer Portal.)
+- [ ] A message with text and a sticker whose text is removed: whether Discord allows it, and what arrives.
 - [ ] Whether updates arrive without an edit time, and whether deleting a channel sends events for its threads.
 - [ ] How many requests a second Discord allows for history and for single messages.
 - [ ] Whether events are ever lost without the library reporting a gap.

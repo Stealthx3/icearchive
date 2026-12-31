@@ -14,8 +14,8 @@
 * **a lost permission** as opposed to a deletion, with an error (``lose_access``) or, as Discord
   does for the history permission, with empty pages (``hide_history``);
 * **expired file links** (``expire_links``) as opposed to deleted files;
-* **no message content intent** (``content_intent = False``, at any time, as when the owner switches it
-  off in the middle of a run): messages come without their content;
+* **no message content intent** (``content_intent = False``, at any time, as when the owner
+  switches it off in the middle of a run): messages come without their content;
 * **no time from the server** (``sends_time = False``);
 * **rate limits and failures**: ``fail(n, error)`` makes the nth request fail, doing nothing;
 * **a restart at every step**: raise :class:`Crash` with ``fail`` or from ``during``, for each n in

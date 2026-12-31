@@ -718,12 +718,24 @@ class Archive:
     def read_passed_over(self, channel_id: int) -> int:
         """The operator wants what was posted while the channel was off the list, in its threads
         too. Only marks the gaps, so it can be called while a run is reading; a run reads them and
-        then calls :meth:`gap_was_read`. Returns how many gaps that concerns."""
+        then calls :meth:`gap_was_read`. Returns how many gaps that concerns.
+
+        "Its threads" are the ones known to be public. A private one has to be asked for by its own
+        ID. A public thread that is listed through its channel is refused: its channel's gap would
+        still hold its messages back, so the channel is the one to ask for.
+        """
         with self._write():
+            row = self._execute(
+                "SELECT kind = 'thread' AND private IS FALSE AND NOT listed_itself FROM channels"
+                " WHERE channel_id = %s",
+                (channel_id,),
+            ).fetchone()
+            if row and row[0]:
+                raise ValueError("this thread is listed through its channel: ask for the channel")
             return self._execute(
                 "UPDATE rights.capture_gaps SET asked_at = now() WHERE asked_at IS NULL"
                 " AND (channel_id = %s OR channel_id IN (SELECT channel_id FROM channels"
-                " WHERE parent_id = %s AND kind = 'thread' AND NOT listed_itself))",
+                " WHERE parent_id = %s AND kind = 'thread' AND private IS FALSE))",
                 (channel_id, channel_id),
             ).rowcount
 
@@ -896,6 +908,8 @@ class Archive:
                 " name_key_id = NULL, owner_id = NULL WHERE channel_id = %s",
                 (channel_id,),
             )
+            # What was passed over there can't be read any more.
+            self._execute("DELETE FROM rights.capture_gaps WHERE channel_id = %s", (channel_id,))
         return row is not None
 
     def _redact_batches(self, select: LiteralString, params: tuple[Any, ...], reason: str) -> int:
@@ -1114,7 +1128,11 @@ class Archive:
         return bool(row and row[0])
 
     def save_message(
-        self, msg: Message, source: str, attachment_data: dict[int, bytes] | None = None
+        self,
+        msg: Message,
+        source: str,
+        attachment_data: dict[int, bytes] | None = None,
+        content_known: bool = False,
     ) -> bool:
         """Store a message with its attachments; return whether anything was stored.
 
@@ -1122,6 +1140,9 @@ class Archive:
         a deletion seen early), messages of a deleted channel or past its retention, and versions
         no newer than the one in the store. A newer version replaces the text. An edit seen early
         is applied.
+
+        ``content_known``: the caller made sure that the bot could see the content when it got this
+        version. Without that a blank message isn't stored, and replaces nothing.
 
         Raises :class:`ChannelNotStoredError` when the channel has to be saved first.
         """
@@ -1137,7 +1158,7 @@ class Archive:
             if self._removed(msg.id):
                 self._settle_early_deletion(msg)
                 return False
-            if not self._takes(msg):
+            if not self._takes(msg) or (msg.is_blank and not content_known):
                 return False
             key = self._author_key(msg.author)
             row = self._execute(
@@ -1174,8 +1195,7 @@ class Archive:
         attachment_data: dict[int, bytes] | None,
         written: list[str],
     ) -> bool:
-        """The message is stored already; replace its text if this version was edited later. Never
-        by a blank one: that is what Discord sends when the bot may not see the content."""
+        """The message is stored already; replace its text if this version was edited later."""
         row = self._execute(
             "SELECT author_id, edited_at FROM messages WHERE message_id = %s FOR UPDATE", (msg.id,)
         ).fetchone()
@@ -1183,7 +1203,6 @@ class Archive:
             row is None
             or int(row[0]) != msg.author.id
             or msg.edited_at is None
-            or msg.is_blank
             or (row[1] is not None and msg.edited_at <= row[1])
         ):
             return False
@@ -1414,15 +1433,18 @@ class Archive:
         edited_at: datetime,
         payload: dict[str, Any],
         attachment_ids: set[int] | None = None,
+        content_known: bool = False,
     ) -> bool:
         """Apply an edit; return whether it was recorded (now, or early for later).
 
         ``attachment_ids`` are the attachments the message still has after the edit; any other is
         removed. Skipped for bots and webhooks (by default), excluded members, removed messages,
-        another author's message, and an edit already seen.
+        another author's message, an edit already seen, and a blank one unless ``content_known``:
+        that is also what Discord sends when the bot may not see the content.
         """
-        if not (payload.get("content") or payload.get("embeds") or attachment_ids):
-            return False  # blank: the bot may not see the content; an edit can't leave nothing
+        blank = not (payload.get("content") or payload.get("embeds") or attachment_ids)
+        if blank and not content_known:
+            return False
         if self.is_excluded(author.id):
             return False
         payload = pseudonymize(self.keyring, payload)  # once, before anything is sealed

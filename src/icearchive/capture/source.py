@@ -181,7 +181,12 @@ class Source(Protocol):
 
     async def has_message_content(self) -> bool:
         """Whether the bot has the message content intent. Without it Discord sends every message
-        with empty text, no embeds and no files."""
+        with empty text, no embeds and no files.
+
+        The answer must be **fresh, from Discord, at every call**. The intent can be switched off
+        while the bot is connected, so an answer remembered from the start of the connection would
+        let empty messages in.
+        """
         ...
 
     async def can_read_history(self, channel_id: int) -> bool:

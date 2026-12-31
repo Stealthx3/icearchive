@@ -115,7 +115,7 @@ class Checks:
             a._execute(
                 "UPDATE channels c SET name_hidden = true, name_hidden_at = h.hidden_at"
                 " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
-                " AND (c.name_hidden_at IS NULL OR true)"
+                " AND (c.name_hidden_at IS NULL OR c.name_hidden_at < h.hidden_at)"
             )
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"

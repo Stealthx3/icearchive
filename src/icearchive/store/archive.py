@@ -687,7 +687,7 @@ class Archive:
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
             " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private, name_hidden)"
             " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s,"
-            " %s AND (EXISTS (SELECT 1 FROM rights.hidden_names WHERE thread_id = %s)"
+            " %s AND (%s < 0"
             " OR is_withheld(%s) AND NOT EXISTS (SELECT 1 FROM channels p"
             " WHERE p.channel_id = %s AND p.kind = 'forum')))"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"

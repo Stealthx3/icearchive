@@ -1947,11 +1947,10 @@ class Archive:
         with self._write():
             return self._execute(
                 "DELETE FROM rights.withheld w"
-                " WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = w.message_id)"
-                " AND coalesce("
+                " WHERE coalesce("
                 "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
                 " (SELECT max(restored_at) FROM restores)) < now() - %s",
-                (timedelta(days=backup_days),),
+                (timedelta(days=backup_days + 1),),
             ).rowcount
 
     # ---------- reading back (renderer, tests) ----------

@@ -107,7 +107,11 @@ the archive; Phase 3 writes the procedure.
   opted out, the old words appear nowhere from then on: they may be what the member wanted gone. That also
   counts for an edit from before the opt-out that the archive learns of too late. `read_message` returns only
   that something is withheld, and its files aren't given out. A thread started from the message has no name
-  meanwhile. The mark is the message's ID and nothing else, and never made for a bot.
+  meanwhile, and keeps none after the mark is gone until the thread is renamed (`channels.name_hidden`): editing a
+  message doesn't rename its thread. A rename is noticed by comparing with the stored name, so without one the name
+  stays hidden. A post in a forum gets its title back with the message, because the title is a text of its own.
+  A restored archive backup from before the mark has lost this; its messages are hidden until they are checked, too.
+  The mark is the message's ID and nothing else, and never made for a bot.
   Emptying the message counts as editing it. A message that is deleted is removed as always; its mark stays, for
   the case that an old archive backup brings the message back.
   The words stay sealed. Only a version edited after the member's latest opt-in lifts the mark, and brings the

@@ -142,7 +142,7 @@ too ([design](design/live-engine.md)).
       report). Those that Discord writes itself, such as "joined the server", no longer count.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
-- [ ] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
+- [x] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
 - [ ] Before any member's real message, too: **a refused message is remembered.** Its ID is stored in the step that
       moves the cursor, and every report names it until the message is stored. Malformed messages in a row count
       across pages and channels. An entry without an ID in the list of channels doesn't end the run; no channel
@@ -186,7 +186,7 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
   - [ ] Every channel owes a check afterwards. Until it is done, nothing of that channel is shown anywhere:
-        books, search and exports included. The restored rows can hold deleted and replaced words.
+        books, search and exports included. Thread names too. The restored rows can hold deleted and replaced words.
   - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in
         `rights` exist already, and the migration must neither fail nor empty them (0006 is written that way).
 - [ ] Backups in three streams (`docs/RAW-STORE.md`, *Backups*): the archive without the `keystore` and

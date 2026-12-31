@@ -183,6 +183,11 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
+  - [ ] A check is owed at the program's start and at a gap, not at every pass: `owe()` moves out of `Check`.
+  - [ ] **Before live events:** a thread's name has a time of its own, "name read at", from the database's clock, taken
+        before the list of channels is asked for. An older reading never changes a name, nor counts as a rename. A
+        thread event brings no name of its own, because it may have waited; it triggers a fresh reading. (`listed_at`
+        isn't enough: events don't set it, and it decides about gaps.)
   - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
         in `due()`, which would otherwise stay first.
   - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to

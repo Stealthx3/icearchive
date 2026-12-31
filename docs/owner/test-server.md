@@ -51,7 +51,10 @@ really answers. The live engine's [design](../design/live-engine.md) rests on th
 Then:
 
 - [ ] A history page has no holes: every message between its first and last is in it.
-- [ ] Asking for one deleted message says "unknown message".
+- [ ] Asking for one deleted message says "unknown message". (Status 404 with code 10008. Until this is confirmed, no
+      member's message may depend on it.)
+- [ ] In a thread started from a message, whether the thread's opening message (type 21) has the same number as that
+      message in the parent channel.
 - [ ] Asking for one message without the permission to see the channel, or to read its history, says
       something else.
 - [ ] What it says for a message in a channel the bot can no longer see at all.

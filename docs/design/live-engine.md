@@ -28,12 +28,18 @@ but as *not understood*, with their number in the report. The check itself is do
 what nobody understands is hidden. So it isn't owed again for the same messages.
 
 **Off the admin's list** a channel is checked, too: it loses what was deleted and gets newer versions of what is
-stored, but no message the archive lacks.
+stored, but no message the archive lacks. So it is read from just above its newest stored message, and stretches with
+nothing stored in them are skipped.
 
-**Where the backfill hasn't been yet** a check ends below the last stored message: what was never read isn't missing.
+**Where it ends:** below the last stored message, once the check has come as far down as the archive ever read. What was
+never read isn't missing; the backfill brings it. So a finished channel costs no empty pages at its end.
 
-**A thread's name** is taken from the current list before the check is finished. After a restore, one that isn't in the
-list stays hidden.
+**Names** are stored right after the list of channels was read, before the first message is compared. If a message turns
+out to be withheld, its thread's name is hidden, and a newer name stored after that would count as a rename and be shown.
+It may be the very words. After a restore, a thread that isn't in the list keeps its name hidden.
+
+**An outage:** if a channel fails through all tries, Discord is asked for the server once. If it doesn't answer that
+either, the pass ends, and the other channels stay owed.
 
 **When.** A check is *owed*, per channel, after every start, after every `Gap`, and when an event for it
 couldn't be stored. "Owed since" is written to the store first, so a crash can't lose it. Beside that, a
@@ -49,7 +55,8 @@ read without it: Discord would send every message with empty text, no embeds and
    stored meanwhile is never taken for a missing one;
 2. a stored ID that isn't in the page is only a **suspicion**, wherever it is. Ask Discord for that one
    message. It was deleted only if the answer is "unknown message" **and**, asked right after, the channel
-   and its history can still be read. Then redact it;
+   and its history can still be read, **and** it says "unknown message" once more after that yes: the permission
+   could have been missing for the first answer only. Then redact it;
 3. if the message comes back, keep it, and log that a page had a hole. Any other answer (no permission, an
    outage) changes nothing, and the check stays owed;
 4. a newer edit time replaces the text and removes files the edit removed, and a message we don't have is
@@ -82,8 +89,9 @@ their own request.
 | 100,000 | about 17 minutes |
 | 1,000,000 | about 3 hours |
 
-Each deleted message adds one request, two with the permission: after a purge of 10,000 messages, about 3 to
-6 hours more. They leave the archive one by one during that time, not at the end.
+Each channel and thread adds at least one page, however few messages it has: 1,000 threads, about 17 minutes. Each
+deleted message adds three requests: after a purge of 10,000 messages, about 8 hours more. They leave the archive one by one
+during that time, not at the end.
 
 After a stop: the rest of the stop, plus one check. If another gap falls into that check: two. While Discord
 or the permission is missing, until it is back; `status` shows how long each channel has been owed a check.

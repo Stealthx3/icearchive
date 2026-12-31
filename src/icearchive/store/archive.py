@@ -60,7 +60,7 @@ EARLY_KEPT = timedelta(hours=24)  # far longer than a history page can be on its
 # How much longer than the backups a mark stays. A day each for: a redaction record that holds only
 # the day (after an erasure); a backup service that cleans up once a day; the time a dump and its
 # upload take, because a backup shows the data as it was when the dump began.
-BACKUP_MARGIN = timedelta(days=3)
+BACKUP_MARGIN = timedelta(days=2)
 _BATCH = 500  # messages removed per transaction; each costs a lock
 _RETRYABLE = {"55P03", "40P01", "40001"}  # lock timeout, deadlock, conflict
 _PEPPER_CHECK = b"icearchive:pepper-check:v1"

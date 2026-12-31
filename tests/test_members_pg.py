@@ -14,7 +14,7 @@ from tests.conftest import TEST_DSN
 from tests.pg import KEYRING, Conn, blob_files, count
 from tests.synthetic import ALEX, GENERAL, SAM, image, message
 
-pytestmark = pytest.mark.postgres
+pytestmark = pytest.mark.pg
 
 Command = Callable[..., tuple[int, str]]
 NOBODY = 910000000000099999  # an ID nothing is stored from

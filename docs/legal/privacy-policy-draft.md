@@ -81,7 +81,8 @@ Backups are kept for [35] days. If the archive is ever restored from one:
 
 If you edit an archived message while you're opted out, we hide its old text and note the message's number, so that
 no backup brings the text back. Once the message is removed, by you or with an erasure, that note is deleted within
-[39] days. If the archive is restored from a backup in the meantime, it can take that long again.
+[39] days. If the archive is restored from a backup in the meantime, it can take that long again. So can the note about
+a thread that was started from the message.
 
 ## Children
 

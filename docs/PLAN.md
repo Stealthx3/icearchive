@@ -120,8 +120,8 @@ the five IceTome answers affects Phase 2. The live parts need the Discord applic
       server stopped at every step of the second run.
 
 **What may be read when.** Made-up text on the test server: once everything "before any real data" below is merged
-and the discord.py adapter exists. Members' real messages: only when the check after a stop exists and is tested,
-too ([design](design/live-engine.md)).
+and the discord.py adapter exists. Members' real messages: only when every box under
+[Before the first real message](#before-the-first-real-message) is ticked.
 
 - [x] **Before any real data** (the review of the robust backfill; its own PR, before the store part for checks):
   - [x] A channel is taken off the list by its stored ID before Discord is asked. The operator's guide says
@@ -137,22 +137,12 @@ too ([design](design/live-engine.md)).
 - [x] Before any member's real message (its own PR): the archive backups' lifetime is a setting (35 days), and
       `Archive.expire_marks` deletes the marks of withheld messages that no backup can bring back any more
       ([design](design/marks-and-restores.md)). The privacy policy draft says how long they stay.
-- [ ] The engine's schedule runs `expire_marks` daily, with the days from the settings.
-- [x] Before any member's real message, too (its own PR): the IDs of threads whose name was hidden are kept in `rights`,
-      so that a restore of an older backup can't bring such a name back after its mark is gone.
-- [ ] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
-      stays hidden. After a restore the stored name may be an old one.
-- [ ] `status` says that a channel is hidden because of a restore.
-- [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
       report). Those that Discord writes itself, such as "joined the server", no longer count.
 - [x] The store part for checks (migration 0009): which channel is owed a comparison with Discord, since when, and
       how far it has come.
-- [ ] The check after a stop, on the fixture source.
 - [x] After an archive backup is restored, every channel owes a check and is hidden until it is done
       (`Checks.restored`). The restore command calls it (Phase 3).
-- [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
-      an early edit of a message in a gap or an opt-out isn't kept.
 - [x] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
 - [x] Before any member's real message, too: **a refused message is remembered.** Its ID is stored in the step that
       moves the cursor, and every report names it until the message is stored. Malformed messages in a row count
@@ -160,37 +150,88 @@ too ([design](design/live-engine.md)).
       counts as deleted in that run.
 - [x] A stored message whose newer version is malformed isn't shown, and leaves its channel owed a check; so does an
       event nobody understands (`Checks.unclear`).
-- [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
-      by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
-      with `read_at`).
-- [ ] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
-- [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
-      in `due()`, which would otherwise stay first.
-- [ ] After a format change a busy channel must not be checked without end: an event nobody understands owes a check
-      only if its refusal is new or it names something the store can't place.
-- [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
-      `Checks.unclear`.
 - [ ] Later: read the cursor again after claiming the reader's lock on a new
       connection; a test that a stopped migration leaves nothing behind.
-- [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.
+- [x] Discord's data turned into the archive's records (`icearchive.capture.discord_data`), from its public
+      documentation and made-up examples; no connection, no token.
+- [ ] Later, if the owner wants them: polls, with the same rules as any text (the question is its author's words);
+      stickers and buttons. Until then the archive says only that one was there. They can still be read while they
+      exist on Discord.
+
+**Exit test.** In the owner's test server: backfill of a seeded channel, then live edits and deletes, show
+up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner.
+
+### Before the first real message
+
+The one list. **Real** means written by a member, on the real server. The owner's gate can be read from it: while a box
+is open, no real message is read. Whatever a later review adds goes here too.
+
+**1. Built and tested, without a connection**
+
+- [x] What the reviews of 31 Dec asked for: every point ticked above.
+- [x] The IDs of threads whose name was hidden are kept in `rights` (its own PR),
+      so that a restore of an older backup can't bring such a name back after its mark is gone.
+- [ ] **The check after a stop**, on the fixture source ([design](design/live-engine.md)):
+  - [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
+        by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
+        with `read_at`).
+  - [ ] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
+  - [ ] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
+        stays hidden. After a restore the stored name may be an old one.
+- [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
-- [x] Discord's data turned into the archive's records (`icearchive.capture.discord_data`), from its public
-      documentation and made-up examples; no connection, no token.
-- [ ] The adapter requests the message content intent when it connects. `may_see_content` reads only the switch in the
-      Developer Portal; without the request, live events could come blank while the switch is on.
-- [ ] Later, if the owner wants them: polls, with the same rules as any text (the question is its author's words);
-      stickers and buttons. Until then the archive says only that one was there. They can still be read while they
-      exist on Discord.
+  - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
+        in `due()`, which would otherwise stay first.
+  - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
+        `Checks.unclear`.
+  - [ ] After a format change a busy channel must not be checked without end: an event nobody understands owes a check
+        only if its refusal is new or it names something the store can't place.
+  - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
+        an early edit of a message in a gap or an opt-out isn't kept.
+  - [ ] The engine's schedule runs `expire_marks` daily, with the days from the settings.
+- [ ] **`icearchive status`** and the container's health check, as in the design.
+  - [ ] `status` says that a channel is hidden because of a restore.
+
+**2. On the test server, with made-up text only**
+
+This needs the owner's Discord application and test server. Everything "before any real data" is merged; the adapter is
+what is missing.
+
 - [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)
       [assumption]. Runs only once the Discord application and test server exist. It checks the history
       permission itself: without it Discord returns an empty page, not an error (checked in Discord's
       documentation, 31 Dec).
+- [ ] The adapter requests the message content intent when it connects. `may_see_content` reads only the switch in the
+      Developer Portal; without the request, live events could come blank while the switch is on.
+- [ ] Every question in the [test server's checklist](owner/test-server.md#5-what-the-session-checks-first) is
+      answered, and what the answers change is built.
+- [ ] The exit test of this phase has passed.
 
-**Exit test.** In the owner's test server: backfill of a seeded channel, then live edits and deletes, show
-up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner.
+**3. The owner's part**
+
+- [ ] Discord's Developer Terms and Developer Policy read, and the
+      [questions only the owner can answer](owner/discord-developer-duties.md#questions-only-the-owner-can-answer)
+      answered: above all whether members' messages may be published as books, and how members agreed.
+- [ ] The backup service chosen, and `[backups] archive_days` set to match it
+      ([why](OPERATOR-GUIDE.md#backups)). Raising it later doesn't bring back marks that already ended.
+- [ ] **Gate:** the owner allows the first real message.
+
+**4. What the privacy policy promises** (coordinating session's ruling of 31 Dec; the owner's veto is open)
+
+A promise nobody can use yet isn't kept, so these come before the first real message, too. They are taken out of
+Phases 3 to 8, smallest first; their full lists stay there.
+
+- [ ] **The operator's commands** for what the store can already do: a member stops being archived, and starts again;
+      a message is deleted; a member is erased.
+- [ ] **The backups and the restore command** (Phase 3): the three streams, and a restore that hides every channel until
+      it is checked and erases again who was erased.
+  - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
+- [ ] **The members' commands** on Discord: "stop archiving me", delete a message, erase everything.
+- [ ] **The privacy policy** (Phase 8) is final and published where members find it, and they were told beforehand that
+      archiving starts.
 
 ## Phase 3: Member rights
 

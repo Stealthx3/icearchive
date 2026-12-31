@@ -114,6 +114,9 @@ class Report:
     messages_refused: dict[int, int] = field(default_factory=dict)
     # Channel → IDs of messages that were passed and never stored, in this run or an earlier one.
     messages_not_stored: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    # Channel → IDs of stored messages with a newer version that couldn't be stored. They aren't
+    # shown until they were read properly.
+    messages_outdated: dict[int, tuple[int, ...]] = field(default_factory=dict)
     channels_malformed: tuple[int, ...] = ()  # listed by Discord in a shape nobody understands
     unknown_fields: set[str] = field(default_factory=set)  # new in Discord's messages: names only
     files_missing: dict[str, int] = field(default_factory=dict)  # state → how many, in the store
@@ -186,6 +189,9 @@ class Backfill:
         self.report.passed_over = await self._try_to_store("gaps", Archive.gaps) or []
         self.report.messages_not_stored = (
             await self._try_to_store("refused messages", Archive.refused_messages) or {}
+        )
+        self.report.messages_outdated = (
+            await self._try_to_store("outdated messages", Archive.outdated_messages) or {}
         )
         if failed is not None:
             raise failed
@@ -336,16 +342,25 @@ class Backfill:
         """From the oldest message seen to the channel's first."""
         cursor = await self._store(Archive.cursor, channel_id)
         while not cursor.backfill_done:
-            page = await self._read_page(self.source.history_before, channel_id, cursor.oldest)
+            page, read_at = await self._read_page(
+                self.source.history_before, channel_id, cursor.oldest
+            )
             if not page:
                 await self._store(Archive.advance_cursor, channel_id, None, None, True)
                 return
-            refused, understood = await self._page(channel_id, page)
+            refused, understood = await self._page(channel_id, page, read_at)
             ids = [m.id for m in page]
             # The first page also says where catching up starts.
             newest = max(ids) if cursor.oldest is None else None
             cursor = await self._store(
-                Archive.advance_cursor, channel_id, min(ids), newest, False, refused, understood
+                Archive.advance_cursor,
+                channel_id,
+                min(ids),
+                newest,
+                False,
+                refused,
+                understood,
+                read_at,
             )
 
     async def _catch_up(self, channel_id: int) -> None:
@@ -356,21 +371,24 @@ class Backfill:
             return
         after = cursor.newest or 0
         while True:
-            page = await self._read_page(self.source.history_after, channel_id, after)
+            page, read_at = await self._read_page(self.source.history_after, channel_id, after)
             if not page:
                 return
-            refused, understood = await self._page(channel_id, page)
+            refused, understood = await self._page(channel_id, page, read_at)
             after = max(m.id for m in page)
             await self._store(
-                Archive.advance_cursor, channel_id, None, after, False, refused, understood
+                Archive.advance_cursor, channel_id, None, after, False, refused, understood, read_at
             )
 
     async def _read_page(
         self, history: Callable[[int, T], Awaitable[Page]], channel_id: int, at: T
-    ) -> Page:
+    ) -> tuple[Page, datetime]:
         """Every page that is stored comes from here. Empty: certainly the end. A blank message in
         it: certainly blank, because the intent was there before and after this page was read. With
-        too many malformed messages it isn't given out, so the cursor never passes it."""
+        too many malformed messages it isn't given out, so the cursor never passes it.
+
+        Also returns the store's time from before Discord was asked."""
+        read_at = await self._store(Archive.now)
         page = await self._readable_page(history, channel_id, at)
         if _any_blank(page):
             self.report.pages_read_twice += 1
@@ -386,8 +404,11 @@ class Backfill:
         if max(len(malformed), longest) > MAX_MALFORMED:
             for message in malformed:
                 self._not_understood(channel_id, message)
+            # Reading stops here, but a stored one among them has a newer version all the same.
+            ids = [m.id for m in malformed]
+            await self._store(Archive.note_refused, channel_id, ids, [], None, passed=False)
             raise TooManyMalformedError(channel_id, len(malformed))
-        return page
+        return page, read_at
 
     def _refused(self, channel_id: int) -> None:
         refused = self.report.messages_refused
@@ -413,7 +434,9 @@ class Backfill:
             raise ChannelUnreadableError(channel_id)
         return await self._ask(history, channel_id, at)
 
-    async def _page(self, channel_id: int, page: Page) -> tuple[list[int], list[int]]:
+    async def _page(
+        self, channel_id: int, page: Page, read_at: datetime
+    ) -> tuple[list[int], list[int]]:
         """Store a page from :meth:`_read_page`. All of its messages first, then its files: a
         page gets older with every file, and what is deleted meanwhile should already be there to be
         removed.
@@ -428,7 +451,9 @@ class Backfill:
                 continue
             self.report.unknown_fields.update(message.unknown_fields)
             try:
-                stored = await self._store(Archive.save_message, message, "backfill", None, True)
+                stored = await self._store(
+                    Archive.save_message, message, "backfill", None, True, read_at
+                )
             except (StoreError, CryptoError) as exc:
                 if isinstance(exc, StoreError) and not exc.refused:
                     raise
@@ -493,10 +518,10 @@ class Backfill:
         after, last = snowflake_at(gap.start), snowflake_at(gap.end + timedelta(milliseconds=1))
         try:
             while True:
-                page = await self._read_page(self.source.history_after, channel_id, after)
+                page, read_at = await self._read_page(self.source.history_after, channel_id, after)
                 inside = [m for m in page if m.id <= last]
-                refused, understood = await self._page(channel_id, inside)
-                await self._store(Archive.note_refused, channel_id, refused, understood)
+                refused, understood = await self._page(channel_id, inside, read_at)
+                await self._store(Archive.note_refused, channel_id, refused, understood, read_at)
                 if len(inside) < len(page) or not page:
                     return True
                 after = max(m.id for m in page)
@@ -573,6 +598,9 @@ class Backfill:
     async def _read_again(self, channel_id: int, message_id: int) -> Message | None:
         page = await self._ask(self.source.history_before, channel_id, message_id + 1, 1)
         found = page[0] if page else None
+        if isinstance(found, Malformed) and found.id == message_id:
+            self._not_understood(channel_id, found)
+            await self._store(Archive.note_refused, channel_id, [message_id], [])
         return found if isinstance(found, Message) and found.id == message_id else None
 
     # ---------- deletions ----------

@@ -59,6 +59,8 @@ Then:
 - [ ] Without the message content intent, messages come with empty text and no files, and the bot can tell
       beforehand that it lacks the intent. (You switch it off and on again in the Developer Portal.)
 - [ ] A message with text and a sticker whose text is removed: whether Discord allows it, and what arrives.
+- [ ] Whether an update can lack the field for the edit time altogether. The archive then takes the message for one
+      it doesn't understand and hides it. (Discord's documents always show the field, empty if nothing was edited.)
 - [ ] Whether updates arrive without an edit time, and whether deleting a channel sends events for its threads.
 - [ ] How many requests a second Discord allows for history and for single messages.
 - [ ] Whether events are ever lost without the library reporting a gap.

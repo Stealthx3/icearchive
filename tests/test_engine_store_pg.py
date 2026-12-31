@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -30,7 +30,6 @@ from icearchive.store.archive import (
     SweepRefusedError,
 )
 from tests.breaking_proxy import BreakingProxy
-from tests.conftest import TEST_DSN
 from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, blocked, count, in_thread
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
 
@@ -181,13 +180,6 @@ def test_unlisted_private_thread_leaves_no_name_or_owner(
 
 
 # ---------- commits whose outcome is unknown ----------
-
-
-@pytest.fixture
-def proxy(archive: Archive) -> Iterator[BreakingProxy]:
-    p = BreakingProxy(TEST_DSN)
-    yield p
-    p.close()
 
 
 def test_connection_lost_after_the_server_committed(archive: Archive, proxy: BreakingProxy) -> None:

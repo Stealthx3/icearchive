@@ -1941,3 +1941,59 @@ def test_a_listed_channel_without_an_id(archive: Archive, start: Runner) -> None
     start(server, listed)
     assert archive.stored_ids(MEDIA) == []
     assert len(archive.stored_ids(GENERAL)) == 6
+
+
+def test_a_newer_version_nobody_understands(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = raw_server()
+    start(server, (GENERAL, MEDIA))
+    odd = spoil(server, GENERAL, 2)
+    pg_conn.execute("DELETE FROM capture_cursors")
+    report = start(server, (GENERAL, MEDIA))
+    assert report.messages_outdated == {GENERAL: tuple(odd)}
+    assert report.messages_not_stored == {}
+    assert contents(archive, GENERAL)[odd[0]] is None
+    assert count(pg_conn, "SELECT count(*) FROM capture_checks WHERE owed_since IS NOT NULL") == 1
+    server.spoiled.clear()
+    pg_conn.execute("DELETE FROM capture_cursors")
+    assert start(server, (GENERAL, MEDIA)).messages_outdated == {}
+    assert_complete(archive, server)
+
+
+def test_newer_versions_on_a_page_that_stops_the_channel(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    """The cursor stays in front of the page, but what is stored from it is out of date."""
+    server = raw_server(GENERAL_CH)
+    start(server)
+    server.post(message(odd_id(GENERAL, 7)))
+    odd = spoil(server, GENERAL, 1, 2, 3, 7)
+    pg_conn.execute("DELETE FROM capture_cursors")
+    report = start(server)
+    assert report.channels == {GENERAL: Outcome.FAILED}
+    assert report.messages_outdated == {GENERAL: tuple(odd[:3])}
+    assert report.messages_not_stored == {}  # 7 is read again: nothing passed it
+
+
+def test_a_message_read_again_for_its_file(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    server = raw_server(GENERAL_CH, messages=1)
+    start(server)
+    (mid,) = spoil(server, GENERAL, 1)
+    pg_conn.execute(
+        "INSERT INTO attachments (attachment_id, message_id, size_bytes, key_id, sealed_meta)"
+        " SELECT 5001, message_id, 1024, key_id, sealed FROM message_revisions"
+    )
+    assert start(server).messages_outdated == {GENERAL: (mid,)}
+
+
+def test_a_refusal_that_arrives_while_a_page_is_read(
+    archive: Archive, second: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    """The page may have been put together before the edit nobody understands."""
+    server = raw_server(GENERAL_CH)
+    start(server)
+    pg_conn.execute("DELETE FROM capture_cursors")
+    mid = odd_id(GENERAL, 1)
+    asked = server.requests
+    server.during(asked + FIRST_PAGE, lambda: second.note_refused(GENERAL, [mid], []))
+    assert start(server).messages_outdated == {GENERAL: (mid,)}
+    assert contents(archive, GENERAL)[mid] is None

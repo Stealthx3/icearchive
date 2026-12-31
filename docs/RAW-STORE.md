@@ -28,6 +28,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
 | `capture_cursors` | Per channel: oldest and newest message seen, and whether the backfill is finished | No |
+| `capture_checks` | Per channel: since when a comparison with Discord is owed, how far it has come, and what the last one covered | No |
 | `icearchive_migrations` | Applied migrations with checksums | No |
 
 ## How it keeps members' rights
@@ -150,6 +151,21 @@ the archive; Phase 3 writes the procedure.
 - **A message that was passed is remembered** (`refused_messages`: its ID, its channel, a time), whether nobody
   understood it or the database refused it. That happens in the step that moves the cursor. Every report names it
   (`messages_not_stored`) until it was read properly, was deleted, or is past the retention.
+- **If the refused message is stored in an older version,** that text is out of date, and perhaps what its member
+  wanted gone. In the same step it stops being shown (`is_hidden`, together with its files and the name of a thread
+  started from it), and its channel owes a check. The report names it apart (`messages_outdated`). It is shown again
+  once a page that was asked for **after** the refusal has it in a proper shape (`read_at`, by the database's
+  clock); not because a check ended. A page asked for earlier takes nothing back, and an event never does: it may
+  have waited in the queue and be older. What it brings is stored but stays hidden, and its channel owes a check.
+- **Accepted limit:** a member who is out edits a message that a thread was started from, and that version is
+  malformed. Nobody knows it was theirs to hide, so no mark is made. Once their next edit after opting in was read,
+  the thread's old name shows again.
+- **A newer version that isn't stored** because the message is past its retention hides the old one until the
+  retention removes it. When a channel is deleted, its hidden messages stay hidden until each one is removed.
+- **An event nobody understands** isn't an error, which would end the stream, but says what is certain
+  (`NotUnderstood`), and `Checks.unclear` acts on it: the messages it names are hidden, their channel owes a check.
+  Without a channel, and with nothing stored to tell, every channel owes one. In a bulk deletion the usable IDs are
+  deleted, and the channel owes a check for the rest (`incomplete`).
 - **An entry without an ID in the list of channels** could be any channel that seems to be missing. The run goes on,
   and no channel counts as deleted in it.
 - **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't

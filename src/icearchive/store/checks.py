@@ -1,0 +1,183 @@
+"""What is owed a comparison with Discord, per channel, and how far each has come.
+
+* A **known gap** (a start, a lost connection, an event that couldn't be stored) makes a check
+  *owed*. It stays owed, through any number of restarts, until a check that began after the gap is
+  finished.
+* A gap **during** a check doesn't restart it: with frequent gaps, old messages would never be
+  reached. The check goes on, and one more is owed after it.
+* A **routine** check follows no known gap. It is never owed, so nothing waits for it.
+
+Every stored channel that isn't deleted takes part, also one that is off the admin's list: what is
+stored from it must still lose what its members delete.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from icearchive.store.archive import Archive
+
+ROUTINE = timedelta(days=7)
+
+
+@dataclass(frozen=True)
+class CheckState:
+    channel_id: int
+    owed_since: datetime | None  # the oldest known gap not covered yet
+    running: bool
+    before_id: int | None  # a running check goes on below this ID; None: from the newest
+    covered_until: datetime | None  # every deletion made before this was found
+    unreadable_since: datetime | None
+
+
+def _state(row: tuple[Any, ...]) -> CheckState:
+    return CheckState(int(row[0]), row[1], bool(row[2]), row[3], row[4], row[5])
+
+
+class Checks:
+    """The checks of one store. Uses the archive's connection, locks and errors."""
+
+    def __init__(self, archive: Archive) -> None:
+        self._archive = archive
+
+    def owe(self, channel_ids: Sequence[int] | None = None) -> int:
+        """There was a gap: owe a check to these channels, or to every stored one. Call it before
+        anything else is done about the gap. Returns how many channels that concerns.
+
+        Without IDs, channels with nothing stored or refused are left out: they have nothing to
+        compare, and catching up reads them anyway. A named channel always counts: perhaps it was
+        its first message that couldn't be stored, and only the check brings that back.
+        """
+        with self._archive._write():
+            return self._archive._owe(channel_ids)
+
+    def unclear(
+        self, channel_id: int | None, message_ids: Sequence[int], deleted: bool = False
+    ) -> bool:
+        """An event nobody understands, or one the database refused: something changed. What it
+        names isn't shown any more, and the channel owes a check, in one step.
+
+        ``channel_id``: None if the event didn't say. The store knows where its own messages are;
+        if that isn't enough, every channel owes a check. ``deleted``: a message that isn't stored
+        isn't missing then.
+
+        Returns False if the store doesn't know the channel: then list the channels again."""
+        a = self._archive
+        ids = sorted(set(message_ids))
+        with a._write():
+            for mid in ids:
+                a._lock_message(mid)
+            placed: dict[int, list[int]] = {}
+            for mid, where in a._execute(
+                "SELECT message_id, channel_id FROM messages WHERE message_id = ANY(%s)", (ids,)
+            ):
+                placed.setdefault(int(where), []).append(int(mid))
+            unplaced = sorted(set(ids) - {mid for found in placed.values() for mid in found})
+            channel = a._execute(
+                "SELECT archived FROM channels WHERE channel_id = %s", (channel_id,)
+            ).fetchone()
+            # Off the admin's list, a new message isn't wanted, so it isn't missing.
+            if channel_id is not None and channel and channel[0] and not deleted:
+                placed.setdefault(channel_id, []).extend(unplaced)
+            everywhere = channel_id is None and (bool(unplaced) or not ids)
+            for where, found in sorted(placed.items()):
+                a._note_refused(where, found, (), None)
+            named = set(placed) if channel_id is None else {*placed, channel_id}
+            a._owe(None if everywhere else sorted(named))
+        return channel_id is None or channel is not None
+
+    def begin(self, channel_id: int) -> CheckState:
+        """Start a check, or go on with the one that is running."""
+        a = self._archive
+        with a._write():
+            a._execute(
+                "INSERT INTO capture_checks AS k (channel_id, started_at) VALUES (%s, now())"
+                " ON CONFLICT (channel_id) DO UPDATE"
+                " SET started_at = coalesce(k.started_at, now())",
+                (channel_id,),
+            )
+        return self.state(channel_id)
+
+    def advance(self, channel_id: int, before_id: int) -> None:
+        """Everything from ``before_id`` up was compared. It never moves up again."""
+        a = self._archive
+        with a._write():
+            a._execute(
+                "UPDATE capture_checks SET before_id = least(before_id, %s)"
+                " WHERE channel_id = %s AND started_at IS NOT NULL",
+                (before_id, channel_id),
+            )
+
+    def finish(self, channel_id: int) -> CheckState:
+        """The running check reached the channel's first message. If there was another gap
+        meanwhile, a check stays owed, since that gap."""
+        a = self._archive
+        with a._write():
+            a._execute(
+                "UPDATE capture_checks SET covered_until = started_at, owed_since = owed_again,"
+                " owed_again = NULL, started_at = NULL, before_id = NULL, unreadable_since = NULL"
+                " WHERE channel_id = %s AND started_at IS NOT NULL",
+                (channel_id,),
+            )
+        return self.state(channel_id)
+
+    def unreadable(self, channel_id: int, now: bool = True) -> None:
+        """Note that a channel can't be read (or can again). What is owed stays owed."""
+        a = self._archive
+        with a._write():
+            a._execute(
+                "INSERT INTO capture_checks AS k (channel_id, unreadable_since)"
+                " VALUES (%s, CASE WHEN %s THEN now() END) ON CONFLICT (channel_id) DO UPDATE"
+                " SET unreadable_since = CASE WHEN %s"
+                " THEN coalesce(k.unreadable_since, now()) END",
+                (channel_id, now, now),
+            )
+
+    def state(self, channel_id: int) -> CheckState:
+        rows = self._archive._execute(
+            "SELECT channel_id, owed_since, started_at IS NOT NULL, before_id, covered_until,"
+            " unreadable_since FROM capture_checks WHERE channel_id = %s",
+            (channel_id,),
+        ).fetchall()
+        return _state(rows[0]) if rows else CheckState(channel_id, None, False, None, None, None)
+
+    def due(self, routine: timedelta = ROUTINE) -> list[CheckState]:
+        """What to compare, most important first: owed checks, the ones already running before
+        the others, then by how long they have been owed; then routine checks, running or due."""
+        return [
+            _state(r)
+            for r in self._archive._execute(
+                "SELECT c.channel_id, k.owed_since, k.started_at IS NOT NULL, k.before_id,"
+                " k.covered_until, k.unreadable_since"
+                " FROM channels c LEFT JOIN capture_checks k USING (channel_id)"
+                " WHERE c.deleted_at IS NULL"
+                " AND (k.owed_since IS NOT NULL OR k.started_at IS NOT NULL"
+                " OR (coalesce(k.covered_until, '-infinity') < now() - %s"
+                " AND (EXISTS (SELECT 1 FROM messages m WHERE m.channel_id = c.channel_id)"
+                " OR EXISTS (SELECT 1 FROM refused_messages r"
+                " WHERE r.channel_id = c.channel_id))))"
+                " ORDER BY k.owed_since IS NULL, k.started_at IS NULL, k.owed_since,"
+                " k.covered_until NULLS FIRST, c.channel_id",
+                (routine,),
+            )
+        ]
+
+    def stored_versions(
+        self, channel_id: int, before_id: int | None, limit: int = 1000
+    ) -> dict[int, datetime | None]:
+        """Stored messages below ``before_id``, newest first, with their edit times. Read them
+        **before** asking Discord for the same stretch: what is stored in between then can't look
+        like a message that is missing there."""
+        return {
+            int(r[0]): r[1]
+            for r in self._archive._execute(
+                "SELECT message_id, edited_at FROM messages WHERE channel_id = %s"
+                " AND (%s::bigint IS NULL OR message_id < %s::bigint)"
+                " ORDER BY message_id DESC LIMIT %s",
+                (channel_id, before_id, before_id, limit),
+            )
+        }

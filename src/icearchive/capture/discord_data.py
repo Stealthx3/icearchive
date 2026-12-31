@@ -38,6 +38,7 @@ from icearchive.capture.source import (
     MessageCreated,
     MessageEdited,
     MessagesDeleted,
+    NotUnderstood,
     RateLimitedError,
     SourceError,
     SourceUnavailableError,
@@ -347,7 +348,9 @@ def event(name: str, data: Data, guild_id: int) -> Event | None:
     connection isn't here: the adapter itself notices that.
 
     Naming the server is optional for Discord. A deletion that doesn't is taken as ours: its IDs
-    exist only once, so one from elsewhere removes nothing. A message that doesn't is an error."""
+    exist only once, so one from elsewhere removes nothing. A message that doesn't isn't understood.
+
+    Never an error: that would end the stream, and what changed would be forgotten."""
     if name not in _EVENTS:
         return None
 
@@ -360,7 +363,41 @@ def event(name: str, data: Data, guild_id: int) -> Event | None:
             raise KeyError("guild_id")
         return found
 
-    return _checked(name.lower().replace("_", " "), data, read)
+    try:
+        return _checked(name.lower().replace("_", " "), data, read)
+    except UnexpectedDataError as exc:
+        return _not_understood(name, data, exc.problem)
+
+
+def _not_understood(name: str, data: Data, problem: str) -> NotUnderstood:
+    ids: list[int] = []
+    if name.startswith("MESSAGE_"):
+        many = _get(data, "ids") if name == "MESSAGE_DELETE_BULK" else [_get(data, "id")]
+        ids, _ = _usable_ids(many if isinstance(many, list) else [])
+    channel, _ = _usable_ids([_get(data, "channel_id")])
+    return NotUnderstood(channel[0] if channel else None, tuple(ids), "DELETE" in name, problem)
+
+
+def _get(data: Any, field: str) -> Any:
+    return data.get(field) if isinstance(data, dict) else None
+
+
+def _usable_ids(values: list[Any]) -> tuple[list[int], bool]:
+    """The IDs among them, and whether that was all."""
+    found = []
+    for value in values:
+        try:
+            found.append(_id(value))
+        except (TypeError, ValueError):
+            continue
+    return found, len(found) == len(values)
+
+
+def _bulk_deleted(d: Data) -> Event:
+    if not isinstance(d["ids"], list):
+        raise TypeError
+    ids, complete = _usable_ids(d["ids"])
+    return MessagesDeleted(_id(d["channel_id"]), tuple(ids), incomplete=not complete)
 
 
 def _created(d: Data) -> Event | None:
@@ -368,8 +405,9 @@ def _created(d: Data) -> Event | None:
 
 
 def _edited(d: Data) -> Event | None:
-    """Without an edit time the member changed nothing: a link preview was loaded, say."""
-    if d.get("edited_timestamp") is None or _for_one_member(d):
+    """If the edit time is null the member changed nothing: a link preview was loaded, say. If the
+    field is missing, nobody knows whether they did."""
+    if _for_one_member(d) or d["edited_timestamp"] is None:
         return None
     return MessageEdited(message(d))
 
@@ -382,9 +420,7 @@ _EVENTS: dict[str, Callable[[Data], Event | None]] = {
     "MESSAGE_CREATE": _created,
     "MESSAGE_UPDATE": _edited,
     "MESSAGE_DELETE": lambda d: MessagesDeleted(_id(d["channel_id"]), (_id(d["id"]),)),
-    "MESSAGE_DELETE_BULK": lambda d: MessagesDeleted(
-        _id(d["channel_id"]), tuple(_id(i) for i in d["ids"])
-    ),
+    "MESSAGE_DELETE_BULK": _bulk_deleted,
     "CHANNEL_DELETE": lambda d: ChannelDeleted(_id(d["id"])),
     "THREAD_DELETE": lambda d: ChannelDeleted(_id(d["id"])),
 }

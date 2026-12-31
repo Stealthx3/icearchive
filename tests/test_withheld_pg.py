@@ -223,10 +223,10 @@ def test_an_old_backup_brings_nothing_back(stored: Archive, pg_conn: Conn) -> No
 # ---------- what lifts a mark, and what doesn't ----------
 
 
-def marked(archive: Archive, conn: Conn) -> None:
+def marked(archive: Archive, conn: Conn, mid: int = 1) -> None:
     """Out from minute 30 to 90, edited at 60."""
     archive.opt_out(SAM.id)
-    edit_event(archive, edited(NEW, minutes(60)))
+    edit_event(archive, edited(NEW, minutes(60), mid=mid))
     conn.execute("DELETE FROM rights.opt_outs")
     was_out(conn, 30, 90)
 

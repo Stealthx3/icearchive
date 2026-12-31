@@ -140,6 +140,11 @@ too ([design](design/live-engine.md)).
 - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
       report). Those that Discord writes itself, such as "joined the server", no longer count.
+- [x] The store part for checks (migration 0009): which channel is owed a comparison with Discord, since when, and
+      how far it has come.
+- [ ] The check after a stop, on the fixture source.
+- [ ] After an archive backup is restored, every channel owes a check before anything is printed: the restored
+      rows say what was owed back then.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
 - [x] Before any member's real message, too: **a hidden thread name stays hidden** until the thread is renamed.
@@ -147,9 +152,18 @@ too ([design](design/live-engine.md)).
       moves the cursor, and every report names it until the message is stored. Malformed messages in a row count
       across pages and channels. An entry without an ID in the list of channels doesn't end the run; no channel
       counts as deleted in that run.
-- [ ] With the check: a stored message whose newer version is malformed leaves its channel owed a check, and its
-      text isn't shown until that is done. IDs of malformed messages count as present. The check also reads the
-      messages in `refused_messages` again, and hands what it refuses to the store (`note_refused`), like live capture.
+- [x] A stored message whose newer version is malformed isn't shown, and leaves its channel owed a check; so does an
+      event nobody understands (`Checks.unclear`).
+- [ ] The check counts the IDs of malformed messages as present. It reads the messages in `refused_messages` again,
+      by ID if a page didn't have them, and hands what it refuses and what it understood to the store (`note_refused`
+      with `read_at`).
+- [ ] In a channel off the list, the check compares what is stored but stores no message the archive lacks.
+- [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
+      in `due()`, which would otherwise stay first.
+- [ ] After a format change a busy channel must not be checked without end: an event nobody understands owes a check
+      only if its refusal is new or it names something the store can't place.
+- [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
+      `Checks.unclear`.
 - [ ] Later: read the cursor again after claiming the reader's lock on a new
       connection; a test that a stopped migration leaves nothing behind.
 - [ ] Live capture: create, edit (latest text only), delete (redaction record), bulk delete.

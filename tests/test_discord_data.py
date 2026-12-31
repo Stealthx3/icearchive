@@ -155,11 +155,60 @@ def test_an_ordinary_payload_names_nothing() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kind", "blank"), [(0, True), (19, True), (99, True), (6, False), (7, False), (21, False)]
+    ("kind", "blank"),
+    [
+        (0, True),
+        (19, True),
+        (99, True),
+        (4, False),
+        (6, False),
+        (7, False),
+        (18, False),
+        (21, False),
+    ],
 )
 def test_blank_by_nature(kind: int, blank: bool) -> None:
     """Discord wrote "joined the server" itself: a blank one hides no member's words."""
     assert discord.message(msg(type=kind, content="")).is_blank is blank
+
+
+@pytest.mark.parametrize("kind", [4, 18])
+def test_a_threads_name_is_no_message_text(kind: int) -> None:
+    """Discord posts it in the name of whoever started or renamed the thread, and the name can quote
+    somebody else. It is kept with the thread, where every rule about names holds."""
+    got = discord.message(msg(type=kind, content=OTHER, mentions=[user(SAM)]))
+    assert OTHER not in str(got.payload())
+    assert got.mentions == ()
+    assert not got.is_blank
+
+
+def test_a_polls_result_quotes_the_poll() -> None:
+    fields = [
+        {"name": "poll_question_text", "value": OTHER},
+        {"name": "victor_answer_text", "value": OTHER},
+    ]
+    link = {"type": "link", "url": "https://example.com"}
+    result = {"type": "poll_result", "fields": fields}
+    got = discord.message(msg(type=46, content="", embeds=[result, link]))
+    assert got.embeds == (link,)
+    assert got.left_out == ("poll",)
+    assert OTHER not in str(got.payload())
+    assert not got.is_blank
+
+
+def test_what_auto_moderation_blocked_is_not_kept() -> None:
+    alert = {"type": "auto_moderation_message", "description": OTHER}
+    got = discord.message(msg(type=24, content="", embeds=[alert]))
+    assert OTHER not in str(got.payload())
+
+
+def test_new_fields_are_named_and_never_quoted() -> None:
+    got = discord.message(msg(hologram={"text": OTHER}, **{f"{OTHER} <@5>": 1}))
+    assert got.unknown_fields == ("(not a field name)", "hologram")
+    assert OTHER not in repr(got)
+    assert "hologram" not in str(got.payload())
+    everything = msg(poll=POLL, components=[], thread={}, reactions=[], guild_id="1", member={})
+    assert discord.message(everything).unknown_fields == ()
 
 
 def test_who_wrote_it() -> None:
@@ -218,6 +267,11 @@ def test_what_is_no_channel_to_archive(kind: int) -> None:
     assert discord.channel(raw_channel(kind), GUILD) is None
 
 
+def test_a_channel_without_a_name_is_refused() -> None:
+    with pytest.raises(discord.UnexpectedDataError):
+        discord.channel(raw_channel(0, name=None), GUILD)
+
+
 def test_a_thread_without_its_channel_is_refused() -> None:
     with pytest.raises(discord.UnexpectedDataError):
         discord.channel(raw_channel(11), GUILD)
@@ -250,9 +304,25 @@ def test_events_that_change_nothing() -> None:
 
 
 @pytest.mark.parametrize("name", ["MESSAGE_CREATE", "MESSAGE_DELETE", "CHANNEL_DELETE"])
-def test_other_servers_and_direct_messages(name: str) -> None:
-    assert discord.event(name, msg(), GUILD) is None
+def test_other_servers(name: str) -> None:
     assert discord.event(name, msg(guild_id="5"), GUILD) is None
+
+
+@pytest.mark.parametrize("more", [{}, {"guild_id": None}])
+def test_an_event_that_does_not_name_its_server(more: JSON) -> None:
+    """The field is optional. A deletion must not get lost over that: its IDs exist only once, so
+    one from elsewhere removes nothing. Anything else is an error, and no silence."""
+    one = {"id": "7", "channel_id": "5", **more}
+    assert discord.event("MESSAGE_DELETE", one, GUILD) == MessagesDeleted(5, (7,))
+    many = {"ids": ["7", "8"], "channel_id": "5", **more}
+    assert discord.event("MESSAGE_DELETE_BULK", many, GUILD) == MessagesDeleted(5, (7, 8))
+    assert discord.event("CHANNEL_DELETE", {"id": "5", **more}, GUILD) == ChannelDeleted(5)
+    assert discord.event("THREAD_DELETE", {"id": "6", **more}, GUILD) == ChannelDeleted(6)
+    for name in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
+        with pytest.raises(discord.UnexpectedDataError, match="guild_id"):
+            discord.event(name, msg(**more), GUILD)
+        # What only one member sees never names a server.
+        assert discord.event(name, msg(flags=1 << 6, **more), GUILD) is None
 
 
 # ---------- what isn't as documented ----------
@@ -267,6 +337,16 @@ def test_other_servers_and_direct_messages(name: str) -> None:
         msg(content=OTHER, attachments=[file(size=OTHER)]),
         msg(content=OTHER, author=None),
         msg(content=OTHER, id=OTHER),
+        msg(content=OTHER, embeds=[OTHER]),
+        msg(content=OTHER, embeds=OTHER),
+        msg(content=OTHER, mentions=[OTHER]),
+        msg(content=OTHER, mentions=[{"id": OTHER}]),
+        msg(content=OTHER, id="9" * 27),
+        msg(content=None),
+        msg(content=[OTHER]),
+        msg(content=OTHER, author={"id": "5", "username": None}),
+        msg(content=OTHER, attachments=[file(filename=None)]),
+        msg(content=OTHER, attachments=[file(description=[OTHER])]),
     ],
 )
 def test_errors_quote_nobody(broken: JSON) -> None:
@@ -323,6 +403,13 @@ def test_rate_limits() -> None:
     unsaid = discord.file_refusal(5, 429)
     assert isinstance(unsaid, RateLimitedError)
     assert unsaid.retry_after > 0
+
+
+@pytest.mark.parametrize("wait", [0.0, -1.0, 1e9, float("inf"), float("nan")])
+def test_a_wait_is_neither_none_nor_endless(wait: float) -> None:
+    limit = discord.refusal(429, wait)
+    assert isinstance(limit, RateLimitedError)
+    assert 0.1 <= limit.retry_after <= 3600
 
 
 @pytest.mark.parametrize("status", [403, 404, 410])

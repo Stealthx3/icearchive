@@ -27,6 +27,7 @@ from icearchive.store.blobs import BlobStore
 from tests.conftest import TEST_DSN
 from tests.fixture_source import Crash, FixtureSource
 from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, count
+from tests.raw_source import RawSource
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
 
 pytestmark = pytest.mark.pg
@@ -1115,6 +1116,16 @@ def test_intent_back_before_anyone_asked(archive: Archive, start: Runner) -> Non
     assert_complete(archive, server)
 
 
+def test_an_edit_that_leaves_only_a_poll(archive: Archive, start: Runner) -> None:
+    """Not blank for the backfill, so nobody asked about the intent; nor for the store."""
+    archive.save_message(message(1, content="old words"), "live")
+    new = replace(message(1, content=""), left_out=("poll",), edited_at=T0 + timedelta(days=1))
+    assert new.edited_at is not None
+    assert not new.is_blank
+    assert archive.save_edit(1, new.author, new.edited_at, new.payload(), set())
+    assert (archive.read_message(1) or {}).get("content") == ""
+
+
 def test_joins_cost_no_extra_requests(archive: Archive, start: Runner) -> None:
     """A welcome channel: Discord's own messages, blank by nature."""
     server = make_server(messages=0)
@@ -1671,3 +1682,97 @@ def test_newer_words_from_a_page_win(archive: Archive, start: Runner) -> None:
     server.edit(msg, str(PAYLOAD["content"]))
     start(server)
     assert_complete(archive, server)
+
+
+# ---------- what Discord sends isn't as documented ----------
+
+
+def odd_id(channel_id: int, n: int) -> int:
+    return channel_id % 100 * 100 + n
+
+
+def raw_server(*channels: Channel, messages: int = 6) -> RawSource:
+    server = RawSource(Guild(GUILD, "Example Server"), channels or (GENERAL_CH, MEDIA_CH))
+    for channel in channels or (GENERAL_CH, MEDIA_CH):
+        for n in range(1, messages + 1):
+            if not channel.is_thread:
+                server.post(message(odd_id(channel.id, n), channel=channel.id))
+    return server
+
+
+def spoil(server: RawSource, channel_id: int, *which: int) -> list[int]:
+    ids = [odd_id(channel_id, n) for n in which]
+    server.spoiled.update(ids)
+    return ids
+
+
+def test_one_odd_message_is_counted_and_passed(archive: Archive, start: Runner) -> None:
+    server = raw_server()
+    odd = spoil(server, GENERAL, 2, 5)
+    report = start(server, (GENERAL, MEDIA))
+    assert report.ended_early is None
+    assert report.channels == {GENERAL: Outcome.FINISHED, MEDIA: Outcome.FINISHED}
+    assert report.messages_refused == {GENERAL: 2}
+    everything = {m.id for m in server.current(GENERAL)}
+    assert set(archive.stored_ids(GENERAL)) == everything - set(odd)
+    assert_complete(archive, server, MEDIA)
+
+
+def test_three_odd_messages_on_a_page_stop_the_channel(archive: Archive, start: Runner) -> None:
+    """Then it is rather Discord's format that changed, and the cursor would pass everything."""
+    server = raw_server()
+    spoil(server, GENERAL, 1, 3, 5)
+    report = start(server, (GENERAL, MEDIA))
+    assert report.ended_early is None
+    assert report.channels == {GENERAL: Outcome.FAILED, MEDIA: Outcome.FINISHED}
+    assert report.messages_refused == {GENERAL: 3}
+    assert archive.stored_ids(GENERAL) == []
+    assert archive.cursor(GENERAL).oldest is None
+    server.spoiled.clear()
+    start(server, (GENERAL, MEDIA))
+    assert_complete(archive, server)
+
+
+def test_an_odd_message_in_a_channel_no_longer_listed(archive: Archive, start: Runner) -> None:
+    """Whether later channels were deleted is still found."""
+    server = raw_server()
+    start(server, (GENERAL, MEDIA))
+    server.hide_from_list.add(GENERAL)
+    server.delete_channel(MEDIA)
+    spoil(server, GENERAL, 6)
+    report = start(server, (GENERAL, MEDIA))
+    assert report.ended_early is None
+    assert archive.stored_ids(MEDIA) == []
+    assert len(archive.stored_ids(GENERAL)) == 6
+
+
+def test_an_odd_channel_in_the_list(archive: Archive, start: Runner) -> None:
+    """It is there, so it isn't deleted, and the others go on."""
+    server = raw_server()
+    start(server, (GENERAL, MEDIA))
+    server.spoiled.add(GENERAL)
+    server.post(message(odd_id(MEDIA, 7), channel=MEDIA))
+    report = start(server, (GENERAL, MEDIA))
+    assert report.ended_early is None
+    assert report.channels == {GENERAL: Outcome.FAILED, MEDIA: Outcome.FINISHED}
+    assert report.missing == ()
+    assert len(archive.stored_ids(GENERAL)) == 6
+    assert_complete(archive, server, MEDIA)
+
+
+def test_a_gone_channel_that_is_oddly_listed_stays(archive: Archive, start: Runner) -> None:
+    """An answer says "deleted", but the fresh list has it, if in a form nobody understands."""
+    server = raw_server()
+    start(server, (GENERAL, MEDIA))
+    server.spoiled.add(GENERAL)
+    server.hide_from_list.add(GENERAL)
+    server.says_gone.add(GENERAL)
+    server.shown_again_after = server.lists + 1  # the first list lacks it, the fresh one has it
+    start(server, (GENERAL, MEDIA))
+    assert len(archive.stored_ids(GENERAL)) == 6
+
+
+def test_new_fields_reach_the_report(start: Runner) -> None:
+    server = raw_server()
+    server.new_field = "hologram"
+    assert start(server).unknown_fields == {"hologram"}

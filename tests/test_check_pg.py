@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from datetime import timedelta
+from functools import partial
 
 import pytest
 
@@ -251,6 +252,30 @@ def test_without_the_intent_nothing_is_lost(
     assert contents(archive, GENERAL) in (before, {**before, 7: "edited"})
     assert archive.read_attachment(5001) is not None
     assert owed(archive)
+
+
+def test_the_intent_comes_back_only_for_the_question(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    """Blank, then the intent is there, then blank again without it: still not emptied."""
+    server = make_server()
+    server.post(message(7, attachments=(image(5001),)))
+    start(server)
+    before = contents(archive, GENERAL)
+    server.edit(server.current(GENERAL)[6], "edited")
+    server.left_out = {7}
+    # After the newest page: the message, the intent, the message again, the intent again.
+    for n, there in ((0, False), (1, True), (2, False)):
+        server.during(
+            server.requests + FIRST_PAGE + n,
+            partial(setattr, server, "content_intent", there),
+        )
+    asked = len(server.log)
+    assert check(server).ended_early is not None
+    one, intent = f"message {GENERAL} 7", "may see content"
+    assert server.log[asked + FIRST_PAGE :] == [one, intent, one, intent]
+    assert contents(archive, GENERAL) == before
+    assert archive.read_attachment(5001) is not None
 
 
 def test_a_message_that_was_really_emptied(

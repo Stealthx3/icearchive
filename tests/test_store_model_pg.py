@@ -11,23 +11,28 @@ import functools
 import random
 from collections import Counter
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
+import psycopg
 import pytest
 
-from icearchive.model import Channel
 from icearchive.store.archive import Archive
-from tests.pg import Conn
-from tests.store_model import Member, World
-from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, ROBIN, SAM
+from tests.made_up_discord import Step, World, plan, shorten
+from tests.pg import TEST_DSN, Conn, empty_database, new_archive
+from tests.store_model import Member
+from tests.synthetic import GENERAL
 
 pytestmark = pytest.mark.pg
 
 SEEDS = range(40)
-STEPS = 70
-Scenario = Callable[[World, Member], None]
+STEPS = 150
+Scenario = Callable[..., None]
 TOLD = "shows version 0, but the archive was told of version 1"
 _reached: Counter[str] = Counter()
 _ran: set[int] = set()
+_shortened: list[int] = []
 
 
 def not_built(rule: str, fails_with: str) -> Callable[[Scenario], Scenario]:
@@ -35,9 +40,9 @@ def not_built(rule: str, fails_with: str) -> Callable[[Scenario], Scenario]:
 
     def mark(scenario: Scenario) -> Scenario:
         @functools.wraps(scenario)
-        def run(world: World, sam: Member) -> None:
+        def run(**given: Any) -> None:
             with pytest.raises(AssertionError, match=fails_with):
-                scenario(world, sam)
+                scenario(**given)
             pytest.xfail(f"step 1: {rule}")
 
         return run
@@ -47,8 +52,7 @@ def not_built(rule: str, fails_with: str) -> Callable[[Scenario], Scenario]:
 
 @pytest.fixture
 def world(archive: Archive, pg_conn: Conn) -> World:
-    archive.save_channel(Channel(MEDIA, GUILD, "media"), archived=True)
-    return World(archive, pg_conn, [GENERAL, MEDIA], [SAM, ALEX, ROBIN])
+    return World(archive, pg_conn)
 
 
 @pytest.fixture
@@ -56,12 +60,38 @@ def sam(world: World) -> Member:
     return world.members[0]
 
 
+@pytest.fixture
+def robin(world: World) -> Member:
+    return world.members[1]
+
+
+def play(steps: list[Step], root: Path) -> tuple[str | None, World]:
+    """The steps in an empty database, until something goes wrong. What did, and the world then."""
+    empty_database()
+    with psycopg.connect(TEST_DSN) as conn:
+        world = World(new_archive(conn, root / uuid4().hex), conn)
+        try:
+            for step in steps:
+                world.do(step)
+            world.settle()
+        except Exception as exc:
+            conn.rollback()
+            return f"{type(exc).__name__}: {exc}", world
+    return None, world
+
+
 @pytest.mark.parametrize("seed", SEEDS)
-def test_random_steps(world: World, seed: int) -> None:
-    chance = random.Random(seed)  # noqa: S311  (the same steps every time)
-    for _ in range(STEPS):
-        world.step(chance)
-    world.settle()
+def test_random_steps(tmp_path: Path, seed: int) -> None:
+    if not TEST_DSN:
+        pytest.skip("set ICEARCHIVE_TEST_DSN to run PostgreSQL tests")
+    steps = plan(random.Random(seed), STEPS)  # noqa: S311  (the same steps every time)
+    mistake, world = play(steps, tmp_path)
+    if mistake and len(_shortened) < 3:  # each can take a minute and a half
+        _shortened.append(seed)
+        steps = shorten(steps, lambda fewer: play(fewer, tmp_path)[0])
+        mistake, world = play(steps, tmp_path)
+    if mistake:
+        pytest.fail(f"{mistake}\nWhat happened, in order:{world.story()}", pytrace=False)
     _reached.update(world.seen)
     _ran.add(seed)
 
@@ -174,14 +204,16 @@ def test_a_restore_of_replaced_and_deleted_words(world: World, sam: Member) -> N
     world.settle()
 
 
-def test_a_thread_named_after_words_that_were_replaced(world: World, sam: Member) -> None:
+def test_a_thread_named_after_words_that_were_replaced(
+    world: World, sam: Member, robin: Member
+) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
-    world.write(world.members[2], GENERAL)  # the thread's owner has to be known
+    world.write(robin, GENERAL)  # the thread's owner has to be known
     world.deliver()
     world.rename(post, post.versions[0].words)
     world.read_name(post)
-    assert world.archive.channel_name(post.id) == post.versions[0].words
+    assert world.archive.channel_name(world.ids[post.number][0]) == post.versions[0].words
     world.opt_out(sam)
     world.edit(post)
     world.deliver()
@@ -189,10 +221,10 @@ def test_a_thread_named_after_words_that_were_replaced(world: World, sam: Member
     world.opt_in(sam)
     world.edit(post)  # the mark goes, but not what the name says
     world.deliver()
-    assert world.archive.channel_name(post.id) is None
+    assert world.archive.channel_name(world.ids[post.number][0]) is None
     world.rename(post, "something else")
     world.read_name(post)
-    assert world.archive.channel_name(post.id) == "something else"
+    assert world.archive.channel_name(world.ids[post.number][0]) == "something else"
 
 
 # ---------- one per rule that isn't ----------
@@ -233,7 +265,7 @@ def test_an_answer_that_lags(world: World, sam: Member) -> None:
     world.deliver()
     world.edit(post, understood=False)
     world.deliver()
-    world.ask_page(GENERAL, stale=lambda _post: 0)
+    world.ask_page(GENERAL, late=True)
     world.settle()
 
 
@@ -247,11 +279,11 @@ def test_a_deletion_nobody_understands(world: World, sam: Member) -> None:
     world.settle()
 
 
-@not_built("thread names by the count of hidings", "name still says the old words")
-def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member) -> None:
+@not_built("thread names by the count of hidings", "name still says old words")
+def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member, robin: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
-    world.write(world.members[2], GENERAL)
+    world.write(robin, GENERAL)
     world.deliver()
     world.rename(post, "plan")
     world.read_name(post)
@@ -270,4 +302,4 @@ def test_a_new_message_off_the_list(world: World, sam: Member) -> None:
     world.archive.unlist(GENERAL)
     post = world.write(sam, GENERAL)
     world.deliver()
-    assert world.archive.read_message(post.id) is None, "off the list is stored"
+    assert world.archive.read_message(world.ids[post.number][0]) is None, "off the list is stored"

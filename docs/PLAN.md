@@ -180,7 +180,10 @@ is open, no real message is read. Whatever a later review adds goes here too.
         stays hidden. After a restore the stored name may be an old one.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
   - [x] The [design](design/live-capture.md) is reviewed. Where it differs from the points below, it counts.
-  - [ ] The test against a model of what may be shown, first against the store alone.
+  - [x] The test against a model of what may be shown, first against the store alone (`tests/store_model.py`).
+  - [ ] The scenarios of rules that weren't built yet (`not_built` in `tests/test_store_model_pg.py`) pass, and the
+    random steps are freed of what they avoid because of them: an opt-in while older words are on their way, renames
+    that nobody noticed, late answers, a channel off the list, a deletion on request.
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.

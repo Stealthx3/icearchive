@@ -25,9 +25,8 @@ from icearchive.model import Channel, Guild, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store.archive import Archive, Keyring, StoreError, snowflake_time
 from icearchive.store.blobs import BlobStore
-from tests.conftest import TEST_DSN
 from tests.fixture_source import Crash, FixtureSource
-from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, count
+from tests.pg import KEYRING, PAYLOAD, TEST_DSN, Conn, blob_files, count
 from tests.raw_source import RawSource
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
 

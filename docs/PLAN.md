@@ -138,6 +138,11 @@ too ([design](design/live-engine.md)).
       `Archive.expire_marks` deletes the marks of withheld messages that no backup can bring back any more
       ([design](design/marks-and-restores.md)). The privacy policy draft says how long they stay.
 - [ ] The engine's schedule runs `expire_marks` daily, with the days from the settings.
+- [ ] Before any member's real message, too (its own PR): the IDs of threads whose name was hidden are kept in `rights`,
+      so that a restore of an older backup can't bring such a name back after its mark is gone.
+- [ ] The check saves the thread from a current list before `finish()`. If the thread isn't in the list, its name
+      stays hidden. After a restore the stored name may be an old one.
+- [ ] `status` says that a channel is hidden because of a restore.
 - [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
       report). Those that Discord writes itself, such as "joined the server", no longer count.
@@ -201,6 +206,7 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
       their rows). Capture's exclusion check alone doesn't remove them. Capture refuses to start on a restored
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
+  - [ ] Its order: restore, migrate, `Checks.restored()`, and only then anything else.
   - [ ] It calls `Checks.restored()`: every channel owes a check. Until it is done, nothing of that channel is shown:
         books, search and exports included. Thread names too. The restored rows can hold deleted and replaced words.
   - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in

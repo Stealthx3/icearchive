@@ -7,8 +7,8 @@
 ALTER TABLE capture_checks
     ADD COLUMN restored_at timestamptz NULL;    -- hidden since then, until a check is finished
 
--- When the archive was restored: times only. The latest one says how long a mark without message and without
--- redaction record is still needed (Archive.expire_marks).
+-- When the archive was restored: times only. A restore can bring back a message that was removed, so a mark
+-- outlives the latest one, too, by the backups' lifetime (Archive.expire_marks).
 CREATE TABLE restores (
     restored_at     timestamptz PRIMARY KEY
 );
@@ -20,7 +20,7 @@ LANGUAGE sql STABLE AS $$
 $$;
 COMMENT ON FUNCTION is_unchecked(bigint) IS 'Must stay STABLE, for the reason given at is_withheld.';
 
--- What is_hidden was until now: this message's own words are out of date. Its files needn't be fetched.
+-- What is_hidden was until now: this message's own words are out of date. Its files aren't fetched.
 CREATE FUNCTION is_outdated(p_message_id bigint) RETURNS boolean
 LANGUAGE sql STABLE AS $$
     SELECT is_withheld(p_message_id)

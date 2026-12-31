@@ -57,6 +57,10 @@ LOCK_TIMEOUT = "10s"  # waiting for another writer
 TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
 ORPHAN_GRACE = timedelta(hours=1)
 EARLY_KEPT = timedelta(hours=24)  # far longer than a history page can be on its way
+# How much longer than the backups a mark stays. A day each for: a redaction record that holds only
+# the day (after an erasure); a backup service that cleans up once a day; the time a dump and its
+# upload take, because a backup shows the data as it was when the dump began.
+BACKUP_MARGIN = timedelta(days=3)
 _BATCH = 500  # messages removed per transaction; each costs a lock
 _RETRYABLE = {"55P03", "40P01", "40001"}  # lock timeout, deadlock, conflict
 _PEPPER_CHECK = b"icearchive:pepper-check:v1"
@@ -1938,20 +1942,22 @@ class Archive:
 
     def expire_marks(self, backup_days: int) -> int:
         """Forget the marks of withheld messages that no archive backup can bring back any more;
-        return how many. ``backup_days``: how long archive backups are really kept.
+        return how many. ``backup_days``: the age of the oldest backup that could still be restored.
 
-        Never the mark of a stored message. For a removed one, every backup that holds it is older
-        than its redaction record. Without a record, a backup from before the message was stored
-        was restored, and those that hold it were made before that; with no restore noted the mark
-        stays. A day more, because the records of an erasure hold only the day."""
+        Never the mark of a stored message. For a removed one, a backup that holds it is older than
+        its redaction record, or than the last restore: that may have brought the message back, and
+        a second one the old record. So the later of the two counts, plus :data:`BACKUP_MARGIN`.
+        With neither, the mark stays."""
+        if backup_days < 1:
+            raise ValueError("backups are kept for at least 1 day")
         with self._write():
             return self._execute(
                 "DELETE FROM rights.withheld w"
                 " WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = w.message_id)"
-                " AND coalesce("
+                " AND greatest("  # it ignores a missing one
                 "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
                 " (SELECT max(restored_at) FROM restores)) < now() - %s",
-                (timedelta(days=backup_days + 1),),
+                (timedelta(days=backup_days) + BACKUP_MARGIN,),
             ).rowcount
 
     # ---------- reading back (renderer, tests) ----------

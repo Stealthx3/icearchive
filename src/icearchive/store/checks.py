@@ -94,19 +94,28 @@ class Checks:
     def restored(self) -> None:
         """The archive was restored from a backup. Call it once the data is in place, before
         anything else. Every channel is hidden until a check that begins from now on is finished:
-        the backup can hold what was deleted or replaced since.
+        the backup can hold what was deleted or replaced since. One that was being deleted in the
+        backup owes no check; it stays hidden while its messages go.
 
         A check that was running in the backup starts again. Its position would skip the newest
         messages, and that is where the newest deletions are."""
         a = self._archive
         with a._write():
             a._execute("INSERT INTO restores VALUES (now()) ON CONFLICT DO NOTHING")
+            # As in migration 0007: the backup may be from before the mark, which outlived it.
+            a._execute(
+                "UPDATE channels c SET name_hidden = true"
+                " WHERE c.kind = 'thread' AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
+                " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
+            )
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"
-                " SELECT channel_id, now(), now() FROM channels WHERE deleted_at IS NULL"
-                " ORDER BY channel_id"
+                " SELECT channel_id, CASE WHEN deleted_at IS NULL THEN now() END, now()"
+                " FROM channels ORDER BY channel_id"
                 " ON CONFLICT (channel_id) DO UPDATE SET"
-                " owed_since = coalesce(k.owed_since, now()), restored_at = now(),"
+                " owed_since = CASE WHEN EXCLUDED.owed_since IS NOT NULL"
+                " THEN coalesce(k.owed_since, EXCLUDED.owed_since) END,"
+                " restored_at = EXCLUDED.restored_at, unreadable_since = NULL,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, covered_until = NULL"
             )
 

@@ -8,8 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- `[backups] archive_days`: how long archive backups are kept. The marks of withheld messages end a day after the last
-  backup that could bring them back (migration 0010).
+- `[backups] archive_days`: how long archive backups are kept. The marks of withheld messages end three days after the
+  last backup that could bring them back (migration 0010). An unknown section in the settings is an error now.
 - After a restore every channel is hidden until it was compared with Discord (`Checks.restored`).
 - A stored message whose newer version nobody understands isn't shown until it was read properly, and its channel
   owes a check. The report names it (`messages_outdated`).

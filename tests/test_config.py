@@ -164,7 +164,8 @@ def test_misspelt_and_empty_channel_list_warned(settings_file: Path) -> None:
 
 def test_how_long_archive_backups_are_kept(settings_file: Path) -> None:
     data = _data(settings_file)
-    for unset in ({}, {"backups": {}}):
+    unsets: tuple[dict[str, object], ...] = ({}, {"backups": {}})
+    for unset in unsets:
         settings = parse({k: v for k, v in data.items() if k != "backups"} | unset)
         assert settings.archive_backup_days == 35
         assert settings.warnings == ("backups.archive_days isn't set: 35 days are assumed",)

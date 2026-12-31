@@ -29,4 +29,4 @@ capture_bots = false                   # bots and webhooks can repost an exclude
 max_attachment_mb = 100                # larger files keep their metadata only
 
 [backups]
-archive_days = 35                      # how long archive backups are really kept; never less than that
+archive_days = 35                      # age of the oldest archive backup that could still be restored

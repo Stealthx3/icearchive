@@ -267,8 +267,8 @@ Rules:
   ([design](design/marks-and-restores.md)). The restore command will call it (Phase 3); until that exists, nothing
   does, and capture doesn't notice by itself that the archive was restored.
 - **A mark ends with the backups** (`Archive.expire_marks`, daily once the engine has a schedule): when the message
-  was removed longer ago than `[backups] archive_days` plus a day. That setting must be at least what the backup
-  service really keeps.
+  was removed, and the archive last restored, longer ago than `[backups] archive_days` plus three days. That setting
+  is the age of the oldest backup that could still be restored.
 - A restored archive still holds the rows of members erased since that backup, and single messages
   deleted since. The erasures must be applied again before capture starts (Phase 3's restore command,
   not built yet). Single deletions can't be: the backup's lifetime bounds how long that lasts.

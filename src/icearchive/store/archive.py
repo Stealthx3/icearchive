@@ -836,7 +836,7 @@ class Archive:
             return None if row is None else row[0]
         return self._open_name(channel_id, row[1], str(row[2]), row[3])
 
-    def _takes(self, msg: Message) -> bool:
+    def _takes(self, channel_id: int, message_id: int, created_at: datetime) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
         and see whether they still take this message. Not once one was deleted; not when the message
         is past the retention, because the next run would only remove it again; and not when it was
@@ -845,7 +845,7 @@ class Archive:
             "SELECT deleted_at IS NOT NULL, retention_days,"
             " CASE WHEN kind = 'thread' THEN parent_id END, listed_itself"
             " FROM channels WHERE channel_id = %s FOR KEY SHARE",
-            (msg.channel_id,),
+            (channel_id,),
         ).fetchone()
         if row is None:
             raise ChannelNotStoredError("the message's channel isn't stored yet")
@@ -858,16 +858,16 @@ class Archive:
             ).fetchone()
         if row[0] or (parent and parent[0]):
             return False
-        if self._in_gap(msg.channel_id, None if row[3] else row[2], msg.created_at):
+        if self._in_gap(channel_id, None if row[3] else row[2], created_at):
             # A gap starts with the last run that saw the channel, and that run may have stored this
             # message itself. What is stored still takes a newer text.
             stored = self._execute(
-                "SELECT 1 FROM messages WHERE message_id = %s", (msg.id,)
+                "SELECT 1 FROM messages WHERE message_id = %s", (message_id,)
             ).fetchone()
             if stored is None:
                 return False
         cutoff = _cutoff(row[1], parent[1] if parent else None)
-        return cutoff is None or msg.created_at >= cutoff
+        return cutoff is None or created_at >= cutoff
 
     def stored_channels(self) -> list[StoredChannel]:
         """Every stored channel and thread that isn't marked deleted."""
@@ -973,6 +973,7 @@ class Archive:
             )
             # What was passed over there can't be read any more.
             self._execute("DELETE FROM rights.capture_gaps WHERE channel_id = %s", (channel_id,))
+            self._execute("DELETE FROM refused_messages WHERE channel_id = %s", (channel_id,))
         return row is not None
 
     def _redact_batches(self, select: LiteralString, params: tuple[Any, ...], reason: str) -> int:
@@ -1030,6 +1031,10 @@ class Archive:
                     )
             with self._write():
                 self._execute(
+                    "DELETE FROM refused_messages WHERE channel_id = ANY(%s) AND message_id <= %s",
+                    (covered, snowflake_at(cutoff)),
+                )
+                self._execute(
                     "INSERT INTO retention_runs (ran_at, channel_id, cutoff, redacted)"
                     " VALUES (%s, %s, %s, %s)",
                     (when, channel_id, cutoff, removed),
@@ -1053,10 +1058,16 @@ class Archive:
         oldest: int | None = None,
         newest: int | None = None,
         backfill_done: bool = False,
+        refused: Sequence[int] = (),
+        understood: Sequence[int] = (),
     ) -> Cursor:
         """Widen what was seen. It never narrows, and a finished backfill stays finished, so
-        repeating or reordering calls does no harm. Call it after the messages are stored."""
+        repeating or reordering calls does no harm. Call it after the messages are stored.
+
+        ``refused`` and ``understood`` as in :meth:`note_refused`. In the same transaction: a stop
+        can't leave a message behind the cursor that nobody knows of."""
         with self._write():
+            self._note_refused(channel_id, refused, understood)
             self._execute(
                 "INSERT INTO capture_cursors AS c"
                 " (channel_id, oldest_message_id, newest_message_id, backfill_done)"
@@ -1067,6 +1078,41 @@ class Archive:
                 (channel_id, oldest, newest, backfill_done),
             )
         return self.cursor(channel_id)
+
+    def note_refused(
+        self, channel_id: int, refused: Sequence[int], understood: Sequence[int]
+    ) -> None:
+        """After messages were read: remember those that couldn't be stored, and forget those that
+        were read properly this time, whether the archive wanted them or not."""
+        with self._write():
+            self._note_refused(channel_id, refused, understood)
+
+    def _note_refused(
+        self, channel_id: int, refused: Sequence[int], understood: Sequence[int]
+    ) -> None:
+        for mid in sorted(set(refused)):
+            self._lock_message(mid)  # a deletion on its way must not come in between
+        for mid in sorted(set(refused)):
+            # Not missing: what is deleted, past the retention, or was passed over with a gap.
+            if not self._removed(mid) and self._takes(channel_id, mid, snowflake_time(mid)):
+                self._execute(
+                    "INSERT INTO refused_messages (message_id, channel_id) VALUES (%s, %s)"
+                    " ON CONFLICT DO NOTHING",
+                    (mid, channel_id),
+                )
+        if understood:
+            self._execute(
+                "DELETE FROM refused_messages WHERE message_id = ANY(%s)", (list(understood),)
+            )
+
+    def refused_messages(self) -> dict[int, tuple[int, ...]]:
+        """Channel → IDs of messages that were read and passed, but never stored."""
+        found: dict[int, tuple[int, ...]] = {}
+        for channel_id, message_id in self._execute(
+            "SELECT channel_id, message_id FROM refused_messages ORDER BY channel_id, message_id"
+        ):
+            found[int(channel_id)] = (*found.get(int(channel_id), ()), int(message_id))
+        return found
 
     def stored_ids(
         self, channel_id: int, after: int = 0, before: int | None = None, limit: int = 1000
@@ -1282,7 +1328,9 @@ class Archive:
             if self._removed(msg.id):
                 self._settle_early_deletion(msg)
                 return False
-            if not self._takes(msg) or (msg.is_blank and not content_known):
+            if not self._takes(msg.channel_id, msg.id, msg.created_at) or (
+                msg.is_blank and not content_known
+            ):
                 return False
             if self._stays_withheld(msg.id, msg.author.id, msg.edited_at):
                 return False

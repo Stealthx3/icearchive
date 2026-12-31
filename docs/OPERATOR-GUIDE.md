@@ -31,7 +31,7 @@ old ones. After they come back, editing the message once more brings it back.
 - **A private thread** is captured only if you list its own ID.
 - **A channel the bot can't see at all** is reported as missing, not as unreadable.
 - **If a report counts refused messages, malformed channels or new fields**, Discord probably changed something. The
-  messages aren't in the archive. Report it to the developer; nothing in the report holds anybody's words.
+  messages aren't in the archive. Every report names their IDs (`messages_not_stored`) until they are. Report it to the developer; nothing in the report holds anybody's words.
 
 ## What is deleted on Discord
 

@@ -18,6 +18,7 @@ class RawSource(FixtureSource):
     def __init__(self, guild: Guild, channels: Sequence[Channel]) -> None:
         super().__init__(guild, channels)
         self.spoiled: set[int] = set()  # messages and channels
+        self.nameless: set[int] = set()  # channels that are listed without their ID
         self.new_field: str | None = None  # in every message
         self.says_gone: set[int] = set()
         self.hide_from_list: set[int] = set()
@@ -29,11 +30,10 @@ class RawSource(FixtureSource):
         hidden = self.hide_from_list if self.lists < self.shown_again_after else set()
         self.lists += 1
         seen = tuple(c for c in answer.channels if c.id not in hidden)
-        if self.spoiled.isdisjoint(c.id for c in seen):
+        if (self.spoiled | self.nameless).isdisjoint(c.id for c in seen):
             return replace(answer, channels=seen)
         raw = [self._raw_channel(c) for c in seen]
-        good, malformed = discord.channels(raw, GUILD)
-        return replace(answer, channels=good, malformed=malformed)
+        return discord.channel_list(raw, GUILD, answer.at)
 
     async def history_before(
         self, channel_id: int, before: int | None, limit: int = MAX_PAGE
@@ -56,6 +56,8 @@ class RawSource(FixtureSource):
             raw["owner_id"] = str(c.owner_id)
         if c.id in self.spoiled:
             del raw["name"]
+        if c.id in self.nameless:
+            del raw["id"]
         return raw
 
     def _raw(self, m: Message) -> dict[str, Any]:

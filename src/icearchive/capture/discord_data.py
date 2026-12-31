@@ -31,6 +31,7 @@ from icearchive.capture.source import (
     AttachmentLinkExpiredError,
     ChannelDeleted,
     ChannelGoneError,
+    ChannelList,
     ChannelUnreadableError,
     Event,
     Malformed,
@@ -171,17 +172,6 @@ def _checked[T](what: str, data: Data, read: Callable[[Data], T]) -> T:
         raise UnexpectedDataError(what, item_id, problem) from None
 
 
-def _read_each[T](items: Iterable[Data], read: Callable[[Data], T]) -> Iterable[T | Malformed]:
-    """One bad item doesn't spoil the rest. One without a usable ID does: nobody could say which."""
-    for item in items:
-        try:
-            yield read(item)
-        except UnexpectedDataError as exc:
-            if exc.item_id is None:
-                raise
-            yield Malformed(exc.item_id, exc.problem)
-
-
 # ---------- values ----------
 
 
@@ -225,15 +215,21 @@ def guild(data: Data) -> Guild:
     return _checked("server", data, lambda d: Guild(_id(d["id"]), _text(d, "name")))
 
 
-def channels(
-    items: Iterable[Data], guild_id: int
-) -> tuple[tuple[Channel, ...], tuple[Malformed, ...]]:
-    """A list of channels or threads: those that hold messages, and those nobody understands."""
-    read = [c for c in _read_each(items, lambda d: channel(d, guild_id)) if c is not None]
-    return (
-        tuple(c for c in read if isinstance(c, Channel)),
-        tuple(c for c in read if isinstance(c, Malformed)),
-    )
+def channel_list(items: Iterable[Data], guild_id: int, at: datetime) -> ChannelList:
+    """Channels and threads: those that hold messages, and those nobody understands."""
+    good, malformed, nameless = [], [], False
+    for item in items:
+        try:
+            found = channel(item, guild_id)
+        except UnexpectedDataError as exc:
+            if exc.item_id is None:
+                nameless = True
+            else:
+                malformed.append(Malformed(exc.item_id, exc.problem))
+        else:
+            if found is not None:
+                good.append(found)
+    return ChannelList(tuple(good), at, tuple(malformed), nameless)
 
 
 def channel(data: Data, guild_id: int) -> Channel | None:
@@ -448,5 +444,15 @@ def file_refusal(attachment_id: int, status: int, retry_after: float | None = No
 
 
 def messages(page: Sequence[Data]) -> tuple[Message | Malformed, ...]:
-    """A history page, in Discord's order. Nothing is left out: an empty page means the end."""
-    return tuple(_read_each(page, message))
+    """A history page, in Discord's order. Nothing is left out: an empty page means the end. A
+    message without a usable ID spoils the page: nobody could say which one is missing."""
+
+    def read(data: Data) -> Message | Malformed:
+        try:
+            return message(data)
+        except UnexpectedDataError as exc:
+            if exc.item_id is None:
+                raise
+            return Malformed(exc.item_id, exc.problem)
+
+    return tuple(read(m) for m in page)

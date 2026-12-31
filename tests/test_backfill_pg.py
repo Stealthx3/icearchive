@@ -1805,3 +1805,139 @@ def test_new_fields_reach_the_report(start: Runner) -> None:
     server = raw_server()
     server.new_field = "hologram"
     assert start(server).unknown_fields == {"hologram"}
+
+
+# ---------- what was refused is remembered ----------
+
+
+def missed(archive: Archive) -> dict[int, tuple[int, ...]]:
+    return archive.refused_messages()
+
+
+def test_refused_messages_are_named_until_they_are_stored(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    server = raw_server(GENERAL_CH)
+    odd = spoil(server, GENERAL, 2, 5)
+    assert start(server).messages_not_stored == {GENERAL: tuple(odd)}
+    again = start(server)
+    assert again.messages_refused == {}  # nobody read them again
+    assert again.messages_not_stored == {GENERAL: tuple(odd)}
+    server.spoiled.remove(odd[0])
+    pg_conn.execute("DELETE FROM capture_cursors")  # read everything once more
+    assert start(server).messages_not_stored == {GENERAL: (odd[1],)}
+    server.spoiled.clear()
+    pg_conn.execute("DELETE FROM capture_cursors")
+    assert start(server).messages_not_stored == {}
+    assert_complete(archive, server)
+
+
+def test_a_stop_right_after_a_refused_message(archive: Archive, start: Runner) -> None:
+    """The report of that run is lost. The next one still knows."""
+    server = raw_server(GENERAL_CH)
+    odd = spoil(server, GENERAL, 3)
+    server.fail(FIRST_PAGE + 1, Crash())
+    with pytest.raises(Crash):
+        start(server)
+    assert archive.cursor(GENERAL).oldest == odd_id(GENERAL, 1)  # it was passed
+    assert start(server).messages_not_stored == {GENERAL: tuple(odd)}
+
+
+def test_a_message_the_database_refuses_is_remembered(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=1)
+    server.post(message(2, attachments=(replace(image(5002), width=2**40),)))
+    start(server)
+    assert start(server).messages_not_stored == {GENERAL: (2,)}
+
+
+def test_a_member_who_is_out_ends_the_wait(archive: Archive, start: Runner, pg_conn: Conn) -> None:
+    """Read at last, and not wanted: nothing is missing any more. The same for a bot's message."""
+    server = raw_server(GENERAL_CH, messages=0)
+    server.post(message(1, author=SAM))
+    server.post(message(2, author=ALEX))
+    server.spoiled.update((1, 2))
+    assert start(server).messages_not_stored == {GENERAL: (1, 2)}
+    archive.opt_out(SAM.id)
+    server.spoiled.clear()
+    pg_conn.execute("DELETE FROM capture_cursors")
+    assert start(server).messages_not_stored == {}
+    assert archive.stored_ids(GENERAL) == [2]
+
+
+def test_what_is_deleted_is_not_missed(archive: Archive, start: Runner) -> None:
+    server = raw_server()
+    odd = spoil(server, GENERAL, 2, 5)
+    spoil(server, MEDIA, 1)
+    archive.delete_message(odd[0], GENERAL)  # the event came before the page
+    start(server, (GENERAL, MEDIA))
+    assert missed(archive) == {GENERAL: (odd[1],), MEDIA: (odd_id(MEDIA, 1),)}
+    archive.delete_message(odd[1], GENERAL)
+    archive.redact_channel(MEDIA)
+    assert missed(archive) == {}
+
+
+def test_what_is_older_than_the_retention_is_not_missed(
+    archive: Archive, start: Runner, pg_conn: Conn
+) -> None:
+    """By its ID, the only thing known about it."""
+    server = raw_server(GENERAL_CH)
+    spoil(server, GENERAL, 2)
+    start(server)
+    pg_conn.execute("UPDATE channels SET retention_days = 30")
+    archive.apply_retention()
+    assert missed(archive) == {}
+    pg_conn.execute("DELETE FROM capture_cursors")
+    assert start(server).messages_not_stored == {}
+
+
+def test_a_refused_message_in_a_gap(archive: Archive, start: Runner) -> None:
+    """Passed over with the gap, so nobody misses it; once the gap is read after all, it counts."""
+    server = raw_server(GENERAL_CH, messages=0)
+    start(server, at=10)
+    start(server, [], at=20)
+    start(server, at=30)
+    (gap,) = archive.gaps()
+    ms = int(gap.end.timestamp() * 1000) - 1_420_070_400_000
+    mid = (ms << 22) + 7
+    server.post(replace(message(mid), created_at=gap.end))
+    server.spoiled.add(mid)
+    assert start(server, at=40).messages_not_stored == {}
+    archive.read_passed_over(GENERAL)
+    report = start(server, at=50)
+    assert report.passed_over == []
+    assert report.messages_not_stored == {GENERAL: (mid,)}
+
+
+def test_odd_messages_in_a_row_across_channels(archive: Archive, start: Runner) -> None:
+    """Quiet channels: one new message each, and Discord's format has changed."""
+    quiet = [Channel(GENERAL + n, GUILD, f"quiet-{n}") for n in range(20, 25)]
+    server = raw_server(*quiet, messages=1)
+    server.spoiled.update(odd_id(c.id, 1) for c in quiet)
+    ids = [c.id for c in quiet]
+    report = start(server, ids)
+    assert [report.channels[i] for i in ids] == [Outcome.FINISHED] * 2 + [Outcome.FAILED] * 3
+    assert archive.cursor(ids[2]).oldest is None
+    server.spoiled.remove(odd_id(ids[3], 1))  # one that is as it should be ends the row
+    report = start(server, ids)
+    assert [report.channels[i] for i in ids[2:]] == [Outcome.FINISHED] * 3
+
+
+def test_a_listed_channel_without_an_id(archive: Archive, start: Runner) -> None:
+    """Any channel that is missing could be this one, so none counts as deleted in this run."""
+    other = Channel(MEDIA + 1, GUILD, "other")
+    server = raw_server(GENERAL_CH, MEDIA_CH, other)
+    listed = (GENERAL, MEDIA, other.id)
+    start(server, listed)
+    server.nameless.add(GENERAL)
+    server.delete_channel(MEDIA)
+    server.post(message(odd_id(other.id, 7), channel=other.id))
+    report = start(server, listed)
+    assert report.ended_early is None
+    assert any("without an ID" in step for step in report.steps_skipped)
+    assert report.channels == {other.id: Outcome.FINISHED}
+    assert_complete(archive, server, other.id)
+    assert len(archive.stored_ids(GENERAL)) == len(archive.stored_ids(MEDIA)) == 6
+    server.nameless.clear()
+    start(server, listed)
+    assert archive.stored_ids(MEDIA) == []
+    assert len(archive.stored_ids(GENERAL)) == 6

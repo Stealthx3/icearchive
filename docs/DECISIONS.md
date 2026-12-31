@@ -104,3 +104,6 @@ ahead on Claude's recommendation, with the owner's veto open). A reversal is a n
 - **2026-12-31** · change · Nothing at all is kept of an automatic moderation note or a poll's result, their text and files included; for the second the word "poll" stays (coordinating session's ruling)
 - **2026-12-31** · decision · If a stored message's newer version is malformed, its stored text isn't shown until its channel was checked: there is a newer version, and nobody knows what it says (coordinating session's ruling, the owner's veto open)
 - **2026-12-31** · decision · Once the message a thread was started from was withheld, the thread's name stays hidden until the thread is renamed; posts in forums and media channels are excepted (coordinating session's ruling, the owner's veto open)
+- **2026-12-31** · decision · A refused message's ID is stored in the step that moves the cursor and named in every report until the message is stored; malformed messages in a row count across pages and channels (coordinating session's ruling)
+- **2026-12-31** · change · An entry without an ID in the list of channels no longer ends the run; no channel counts as deleted in that run (coordinating session's ruling)
+- **2026-12-31** · decision · A refused message stops being named, too, once it is deleted, past the retention, or read properly and not wanted (by claude)

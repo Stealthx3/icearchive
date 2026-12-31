@@ -254,6 +254,10 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: a.advance_cursor(GENERAL, 5, 9, True),
         lambda a: a.cursor(GENERAL) == Cursor(5, 9, True),
     ),
+    "note_refused": (
+        lambda a: a.note_refused(GENERAL, [77], [76]),
+        lambda a: a.refused_messages() == {GENERAL: (77,)},
+    ),
     "attach_file": (
         lambda a: a.attach_file(1, 5001, b"D" * 1024),
         lambda a: a.read_attachment(5001) == b"D" * 1024 and len(blob_files(a.blobs.root)) == 1,

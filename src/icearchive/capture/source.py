@@ -180,6 +180,8 @@ class ChannelList:
     channels: tuple[Channel, ...]
     at: datetime  # Discord's own time of this answer (its ``Date`` header, exact to the second)
     malformed: tuple[Malformed, ...] = ()  # there, so not deleted, but it can't be read
+    # An entry had no usable ID. It could be any channel that seems to be missing.
+    nameless: bool = False
 
     def __post_init__(self) -> None:
         if self.at.tzinfo is None:

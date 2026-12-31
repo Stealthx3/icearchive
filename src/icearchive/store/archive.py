@@ -444,10 +444,13 @@ class Archive:
 
     def _admit(self, author: Author) -> bool:
         """Inside a write: lock the member, then check they may be stored."""
-        if (author.is_bot or author.webhook) and not self.policy.capture_bots:
+        if self._is_unwanted_bot(author):
             return False
         self._lock_member(author.id, exclusive=False)
         return not self.is_excluded(author.id)
+
+    def _is_unwanted_bot(self, author: Author) -> bool:
+        return (author.is_bot or author.webhook) and not self.policy.capture_bots
 
     # ---------- members' choices ----------
 
@@ -562,6 +565,7 @@ class Archive:
           something of theirs is stored;
         * they were erased or opted out;
         * the thread is private, or not known to be public, and isn't listed;
+        * it was renamed since they opted out;
         * it was started during an opt-out of theirs, or in a gap: it is what they wrote then;
         * the thread is older than its channel's retention.
 
@@ -596,7 +600,8 @@ class Archive:
             listed = archived if archived is not None else bool(stored and stored[0])
             cutoff = _cutoff(parent[1], stored[1] if stored else None)
             expired = cutoff is not None and started < cutoff
-            if expired or (channel.private is not False and not listed):
+            renamed = author is None and self._renamed_while_out(channel)
+            if expired or renamed or (channel.private is not False and not listed):
                 return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
             if (
                 author is None
@@ -616,6 +621,17 @@ class Archive:
             return self._store_channel(
                 channel, None, archived, (author.id, key_id, sealed), listing=listing
             )
+
+    def _renamed_while_out(self, thread: Channel) -> bool:
+        """Its starter is out and the name isn't the stored one any more: like an edit, the new name
+        isn't kept and the old one goes. Saving the thread after the opt-in brings the new one."""
+        if thread.owner_id is None or not self.is_excluded(thread.owner_id):
+            return False
+        try:
+            name = self.channel_name(thread.id)
+        except crypto.CryptoError:
+            return True
+        return name is not None and name != pseudonymize_text(self.keyring, thread.name)
 
     def _store_channel(
         self,
@@ -763,13 +779,18 @@ class Archive:
         return Author(owner_id) if row is not None and not row[0] else None
 
     def channel_name(self, channel_id: int) -> str | None:
-        """A channel's name, or a thread's opened with its owner's key; None if there is none."""
+        """A channel's name, or a thread's opened with its owner's key; None if there is none.
+
+        A thread started from a message has the message's ID, and often its words as a name: none
+        while that message is withheld.
+        """
         row = self._execute(
             "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
-            " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id WHERE c.channel_id = %s",
+            " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
+            " AND NOT is_withheld(c.channel_id) WHERE c.channel_id = %s",
             (channel_id,),
         ).fetchone()
-        if row is None or row[1] is None:
+        if row is None or row[2] is None:
             return None if row is None else row[0]
         return crypto.open_sealed(
             self._open(str(row[2]), row[3]), bytes(row[1]), f"channel:{channel_id}:name".encode()
@@ -1100,10 +1121,10 @@ class Archive:
             "SELECT max(revision) FROM message_revisions WHERE message_id = %s", (message_id,)
         ).fetchone()
         revision = int(top[0]) + 1 if top and top[0] is not None else 1
-        if not self.policy.keep_edit_history:
+        # Words that were withheld aren't kept as history either.
+        if self._lift_mark(message_id) or not self.policy.keep_edit_history:
             self._execute("DELETE FROM message_revisions WHERE message_id = %s", (message_id,))
         self._seal_revision(message_id, revision, edited_at, key, payload)
-        self._execute("DELETE FROM rights.withheld WHERE message_id = %s", (message_id,))
         self._execute(
             "UPDATE messages SET edited_at = %s WHERE message_id = %s", (edited_at, message_id)
         )
@@ -1126,29 +1147,44 @@ class Archive:
     # out. The old ones may be exactly what they wanted gone. So they appear nowhere, until an edit
     # from after the opt-in brings newer ones. That the edit left nothing, or that the bot couldn't
     # see what it left, makes no difference: it is newer. The words stay sealed in the store. A mark
-    # outlives its message, so an old archive backup doesn't show them again. If the owner decides
-    # differently, `is_withheld` is the one place to change.
+    # outlives its message, so an old archive backup doesn't show them again.
+    #
+    # Whether a message is withheld is decided in one place, the SQL function `is_withheld`
+    # (migration 0006). Whatever reads content asks it **in the same query** as the content:
+    # between two queries the mark could go, and the old words would slip through.
 
     def _withhold_if_replaced(
-        self, message_id: int, author_id: int, edited_at: datetime | None
+        self, message_id: int, author: Author, edited_at: datetime | None
     ) -> None:
-        """Inside a write that can't keep this version: if the message is stored, theirs, and older
-        than this version, mark its words as replaced. Only the ID is kept."""
-        if edited_at is not None:
+        """Inside a write that can't keep this version because its member is or was out: if the
+        message is stored, theirs, and older than this version, mark its words as replaced. Only the
+        ID is kept. Never for a bot: that one isn't captured is the operator's choice."""
+        if edited_at is not None and not (author.is_bot or author.webhook):
             self._execute(
                 "INSERT INTO rights.withheld (message_id) SELECT message_id FROM messages"
                 " WHERE message_id = %s AND author_id = %s"
                 " AND (edited_at IS NULL OR edited_at < %s) ON CONFLICT DO NOTHING",
-                (message_id, author_id, edited_at),
+                (message_id, author.id, edited_at),
             )
 
-    def is_withheld(self, message_id: int) -> bool:
-        """Whether the message's words must not be shown to anyone. Everything that reads content
-        goes through this."""
+    def _stays_withheld(self, message_id: int, author_id: int, edited_at: datetime | None) -> bool:
+        """Inside a write: whether the message is marked and this version isn't from after the
+        member's latest opt-in. Then it may be a version they replaced while they were out."""
         row = self._execute(
-            "SELECT EXISTS (SELECT 1 FROM rights.withheld WHERE message_id = %s)", (message_id,)
+            "SELECT is_withheld(%s) AND NOT coalesce(%s::timestamptz > (SELECT max(opted_in_at)"
+            " FROM rights.opt_out_periods WHERE author_hash = %s), false)",
+            (message_id, edited_at, self.keyring.author_hash(author_id)),
         ).fetchone()
         return bool(row and row[0])
+
+    def _lift_mark(self, message_id: int) -> bool:
+        """Newer words are being stored, and :meth:`_stays_withheld` was asked."""
+        return (
+            self._execute(
+                "DELETE FROM rights.withheld WHERE message_id = %s", (message_id,)
+            ).rowcount
+            > 0
+        )
 
     # ---------- messages ----------
 
@@ -1181,20 +1217,25 @@ class Archive:
         """
         if source not in ("backfill", "live"):
             raise ValueError("source is 'backfill' or 'live'")
-        payload = pseudonymize(self.keyring, msg.payload())  # once, before anything is sealed
+        if self._is_unwanted_bot(msg.author):
+            return False
         with self._write_files() as written:
             admitted = self._admit(msg.author)
             self._lock_message(msg.id)
             if not admitted or self._written_while_out(
                 msg.author.id, msg.created_at, msg.edited_at
             ):
-                self._withhold_if_replaced(msg.id, msg.author.id, msg.edited_at)
+                self._withhold_if_replaced(msg.id, msg.author, msg.edited_at)
                 return False
             if self._removed(msg.id):
                 self._settle_early_deletion(msg)
                 return False
             if not self._takes(msg) or (msg.is_blank and not content_known):
                 return False
+            if self._stays_withheld(msg.id, msg.author.id, msg.edited_at):
+                return False
+            # Only now: the words of a member who is out aren't touched at all.
+            payload = pseudonymize(self.keyring, msg.payload())
             key = self._author_key(msg.author)
             row = self._execute(
                 "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
@@ -1215,6 +1256,7 @@ class Archive:
             ).fetchone()
             if row is None:
                 return self._store_newer_version(msg, key, payload, attachment_data, written)
+            self._lift_mark(msg.id)
             self._seal_revision(msg.id, 0, None, key, payload)
             for att in msg.attachments:
                 data = (attachment_data or {}).get(att.id)
@@ -1305,8 +1347,7 @@ class Archive:
                 " JOIN messages m USING (message_id)"
                 " WHERE m.channel_id = %s AND a.attachment_id > %s"
                 " AND coalesce(a.size_bytes, 0) <= %s"
-                " AND NOT EXISTS (SELECT 1 FROM rights.withheld w"
-                " WHERE w.message_id = m.message_id)"
+                " AND NOT is_withheld(m.message_id)"
                 " AND ((a.fetch_state = 'waiting' AND coalesce(a.fetch_next_at, now()) <= now())"
                 " OR (a.fetch_state = 'too_large' AND a.fetch_cap < %s))"
                 " ORDER BY a.attachment_id LIMIT %s",
@@ -1357,11 +1398,12 @@ class Archive:
             ).rowcount
 
     def file_counts(self) -> dict[str, int]:
-        """How many files aren't stored, by state."""
+        """How many files aren't stored, by state. Those of withheld messages aren't asked for."""
         return {
             str(r[0]): int(r[1])
             for r in self._execute(
                 "SELECT fetch_state, count(*) FROM attachments WHERE fetch_state <> 'stored'"
+                " AND NOT is_withheld(message_id)"
                 " GROUP BY fetch_state ORDER BY fetch_state"
             )
         }
@@ -1369,8 +1411,8 @@ class Archive:
     def attach_file(self, message_id: int, attachment_id: int, data: bytes) -> bool:
         """Store the bytes of a file whose metadata is stored already; return whether they were.
 
-        Refused for excluded members, removed messages or files, a file that is stored already, and
-        bytes that are too large or not the size Discord reported.
+        Refused for excluded members, removed or withheld messages, a file that is removed or stored
+        already, and bytes that are too large or not the size Discord reported.
         """
         found = self._execute(
             "SELECT m.author_id, w.is_bot FROM messages m JOIN authors w USING (author_id)"
@@ -1386,7 +1428,7 @@ class Archive:
             self._lock_message(message_id)
             row = self._execute(
                 "SELECT size_bytes FROM attachments WHERE attachment_id = %s AND message_id = %s"
-                " AND blob_path IS NULL FOR UPDATE",
+                " AND blob_path IS NULL AND NOT is_withheld(message_id) FOR UPDATE",
                 (attachment_id, message_id),
             ).fetchone()
             if row is None or not self._file_fits(data, row[0]):
@@ -1480,18 +1522,22 @@ class Archive:
         that is also what Discord sends when the bot may not see the content.
         """
         blank = not (payload.get("content") or payload.get("embeds") or attachment_ids)
-        payload = pseudonymize(self.keyring, payload)  # once, before anything is sealed
+        if self._is_unwanted_bot(author):
+            return False
         with self._write():
             admitted = self._admit(author)
             self._lock_message(message_id)
             # (The second: an event that arrives after they opted in again.)
             if not admitted or self._written_while_out(author.id, edited_at):
-                self._withhold_if_replaced(message_id, author.id, edited_at)
+                self._withhold_if_replaced(message_id, author, edited_at)
                 return False
             if blank and not content_known:
                 return False
             if self._removed(message_id):
                 return False
+            if self._stays_withheld(message_id, author.id, edited_at):
+                return False
+            payload = pseudonymize(self.keyring, payload)
             row = self._execute(
                 "SELECT author_id, edited_at FROM messages WHERE message_id = %s FOR UPDATE",
                 (message_id,),
@@ -1658,14 +1704,14 @@ class Archive:
         removed one, and the member's own export tells them that it is withheld, and why.
         """
         row = self._execute(
-            "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key"
+            "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key, is_withheld(r.message_id)"
             " FROM message_revisions r JOIN keystore.author_keys k USING (key_id)"
             " WHERE r.message_id = %s ORDER BY r.revision DESC LIMIT 1",
             (message_id,),
         ).fetchone()
         if row is None:
             return None
-        if self.is_withheld(message_id):
+        if row[4]:
             return {"withheld": True}
         opened = crypto.open_sealed(
             self._open(str(row[2]), row[3]),
@@ -1682,11 +1728,12 @@ class Archive:
 
     def read_attachment(self, attachment_id: int) -> bytes | None:
         row = self._execute(
-            "SELECT a.blob_path, k.key_id::text, k.wrapped_key, a.message_id FROM attachments a"
+            "SELECT a.blob_path, k.key_id::text, k.wrapped_key, is_withheld(a.message_id)"
+            " FROM attachments a"
             " JOIN keystore.author_keys k USING (key_id) WHERE a.attachment_id = %s",
             (attachment_id,),
         ).fetchone()
-        if row is None or row[0] is None or self.is_withheld(int(row[3])):
+        if row is None or row[0] is None or row[3]:
             return None  # an edit may have been about the file
         return crypto.open_sealed(
             self._open(str(row[1]), row[2]),

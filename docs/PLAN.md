@@ -134,6 +134,10 @@ too ([design](design/live-engine.md)).
   - [x] If the intent is lost during a run, nothing is stored empty, and no cursor or gap passes it.
 - [x] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
       opt-out appears nowhere from then on.
+- [ ] Before any member's real message (its own PR): the archive backups' lifetime becomes a setting (35 days), and
+      a daily job deletes the marks of withheld messages that were removed longer ago than that plus a day.
+      Until then a mark can outlive its member's erasure. The privacy policy draft says how long it can stay.
+- [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
 - [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
       report). If system messages such as "joined the server" make it nearly every page, tell by the message
       type which ones are blank by nature, and ask only for the others.
@@ -168,6 +172,10 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
       their rows). Capture's exclusion check alone doesn't remove them. Capture refuses to start on a restored
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
+  - [ ] Every channel owes a check afterwards. Until it is done, nothing of that channel is shown anywhere:
+        books, search and exports included. The restored rows can hold deleted and replaced words.
+  - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in
+        `rights` exist already, and the migration must neither fail nor empty them (0006 is written that way).
 - [ ] Backups in three streams (`docs/RAW-STORE.md`, *Backups*): the archive without the `keystore` and
       `rights` schemas (35-day retention), the keystore alone (7-day retention) and the rights schema
       alone (newest always kept); logical dumps only. Erasure

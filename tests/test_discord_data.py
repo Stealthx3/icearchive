@@ -1,0 +1,296 @@
+"""Discord's shapes, as its public documentation describes them, with made-up IDs and words."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from icearchive.capture import discord_data as discord
+from icearchive.capture.source import (
+    AttachmentLinkExpiredError,
+    ChannelDeleted,
+    ChannelGoneError,
+    ChannelUnreadableError,
+    MessageCreated,
+    MessageEdited,
+    MessagesDeleted,
+    RateLimitedError,
+    SourceUnavailableError,
+)
+from icearchive.store.archive import snowflake_at
+from tests.synthetic import ALEX, GENERAL, GUILD, SAM, T0
+
+MID = snowflake_at(T0) + 1
+OTHER = "words of somebody else"
+JSON = dict[str, Any]
+
+
+def user(author: Any = ALEX, **more: Any) -> JSON:
+    return {
+        "id": str(author.id),
+        "username": author.username,
+        "discriminator": "0",
+        "global_name": author.display_name,
+        "avatar": None,
+        **more,
+    }
+
+
+def msg(**more: Any) -> JSON:
+    return {
+        "id": str(MID),
+        "channel_id": str(GENERAL),
+        "author": user(),
+        "content": "made-up words",
+        "timestamp": "2025-03-01T12:00:00.000000+00:00",
+        "edited_timestamp": None,
+        "tts": False,
+        "mention_everyone": False,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": False,
+        "type": 0,
+        **more,
+    }
+
+
+def file(**more: Any) -> JSON:
+    return {
+        "id": "910000000000005001",
+        "filename": "picture.png",
+        "size": 1024,
+        "url": "https://cdn.example.net/picture.png?ex=1&is=2&hm=3",
+        "proxy_url": "https://media.example.net/picture.png",
+        **more,
+    }
+
+
+def of_guild(data: JSON) -> JSON:
+    return {**data, "guild_id": str(GUILD)}
+
+
+# ---------- messages ----------
+
+
+def test_an_ordinary_message() -> None:
+    got = discord.message(
+        msg(
+            mentions=[user(SAM)],
+            attachments=[file(width=4, height=3, content_type="image/png")],
+            embeds=[{"type": "link", "url": "https://example.com"}],
+            pinned=True,
+        )
+    )
+    assert (got.id, got.channel_id, got.author) == (MID, GENERAL, ALEX)
+    assert (got.content, got.kind, got.pinned) == ("made-up words", "default", True)
+    assert got.created_at == T0
+    assert got.edited_at is None
+    assert got.mentions == (SAM.id,)
+    assert got.embeds == ({"type": "link", "url": "https://example.com"},)
+    (att,) = got.attachments
+    assert (att.id, att.size, att.width, att.height) == (910000000000005001, 1024, 4, 3)
+    assert att.description is None
+
+
+def test_an_edited_message_in_any_zone() -> None:
+    got = discord.message(msg(edited_timestamp="2025-03-01T14:30:00+02:00"))
+    assert got.edited_at == datetime(2025, 3, 1, 12, 30, tzinfo=UTC)
+
+
+def test_a_reply_keeps_the_id_and_not_the_words() -> None:
+    got = discord.message(
+        msg(
+            type=19,
+            message_reference={"type": 0, "message_id": "7", "channel_id": str(GENERAL)},
+            referenced_message=msg(id="7", author=user(SAM), content=OTHER),
+        )
+    )
+    assert (got.kind, got.reply_to_id) == ("reply", 7)
+    assert OTHER not in str(got.payload())
+
+
+def test_a_forward_keeps_nothing_of_the_other_message() -> None:
+    """Discord doesn't say who wrote the forwarded words, so nobody could have them erased."""
+    copy = {"type": 0, "content": OTHER, "embeds": [], "attachments": [file(description=OTHER)]}
+    got = discord.message(
+        msg(
+            content="",
+            flags=1 << 14,
+            message_reference={"type": 1, "message_id": "7", "channel_id": "8"},
+            message_snapshots=[{"message": copy}],
+        )
+    )
+    assert got.is_blank
+    assert got.reply_to_id is None
+    assert OTHER not in str(got.payload())
+
+
+@pytest.mark.parametrize("more", [{"sticker_items": [{"id": "1", "name": "x"}]}, {"type": 7}])
+def test_messages_without_words_are_blank(more: JSON) -> None:
+    assert discord.message(msg(content="", **more)).is_blank
+
+
+def test_who_wrote_it() -> None:
+    assert discord.message(msg(author=user(bot=True))).author.is_bot
+    assert discord.message(msg(author=user(system=True))).author.is_bot
+    hook = discord.message(msg(author={"id": "5", "username": "x"}, webhook_id="5")).author
+    assert hook.webhook
+    assert not discord.message(msg()).author.webhook
+    assert discord.message(msg(author=user(global_name=None))).author.display_name == "alex.example"
+
+
+def test_a_kind_nobody_knew_yet() -> None:
+    assert discord.message(msg(type=99)).kind == "type_99"
+
+
+def test_a_page_keeps_its_order_and_length() -> None:
+    page = [msg(id="9"), msg(id="8", type=7, content=""), msg(id="7")]
+    assert [m.id for m in discord.messages(page)] == [9, 8, 7]
+    assert discord.messages([]) == ()
+
+
+# ---------- channels ----------
+
+
+def raw_channel(kind: int, **more: Any) -> JSON:
+    return {"id": "5", "type": kind, "name": "a name", "parent_id": None, **more}
+
+
+@pytest.mark.parametrize(
+    ("kind", "ours"),
+    [
+        (0, "text"),
+        (2, "voice_text"),
+        (5, "announcement"),
+        (13, "stage_text"),
+        (15, "forum"),
+        (16, "forum"),
+    ],
+)
+def test_channels(kind: int, ours: str) -> None:
+    got = discord.channel(raw_channel(kind, parent_id="4", owner_id="3"), GUILD)
+    assert got is not None
+    assert (got.id, got.guild_id, got.kind, got.parent_id) == (5, GUILD, ours, 4)
+    assert (got.private, got.owner_id) == (None, None)
+
+
+@pytest.mark.parametrize(("kind", "private"), [(10, False), (11, False), (12, True)])
+def test_threads(kind: int, private: bool) -> None:
+    got = discord.channel(raw_channel(kind, parent_id="4", owner_id=str(SAM.id)), GUILD)
+    assert got is not None
+    assert (got.kind, got.private, got.owner_id, got.parent_id) == ("thread", private, SAM.id, 4)
+
+
+@pytest.mark.parametrize("kind", [1, 3, 4, 14, 99])
+def test_what_is_no_channel_to_archive(kind: int) -> None:
+    assert discord.channel(raw_channel(kind), GUILD) is None
+
+
+def test_a_thread_without_its_channel_is_refused() -> None:
+    with pytest.raises(discord.UnexpectedDataError):
+        discord.channel(raw_channel(11), GUILD)
+
+
+# ---------- events ----------
+
+
+def test_events() -> None:
+    created = discord.event("MESSAGE_CREATE", of_guild(msg()), GUILD)
+    assert isinstance(created, MessageCreated)
+    when = "2025-03-01T13:00:00+00:00"
+    edited = discord.event("MESSAGE_UPDATE", of_guild(msg(edited_timestamp=when)), GUILD)
+    assert isinstance(edited, MessageEdited)
+    one = of_guild({"id": "7", "channel_id": "5"})
+    assert discord.event("MESSAGE_DELETE", one, GUILD) == MessagesDeleted(5, (7,))
+    many = of_guild({"ids": ["7", "8"], "channel_id": "5"})
+    assert discord.event("MESSAGE_DELETE_BULK", many, GUILD) == MessagesDeleted(5, (7, 8))
+    assert discord.event("CHANNEL_DELETE", of_guild(raw_channel(0)), GUILD) == ChannelDeleted(5)
+    thread = of_guild({"id": "6", "parent_id": "5", "type": 11})  # no name in this one
+    assert discord.event("THREAD_DELETE", thread, GUILD) == ChannelDeleted(6)
+
+
+def test_events_that_change_nothing() -> None:
+    preview = of_guild(msg(embeds=[{"type": "link"}]))  # loaded later; no edit time
+    assert discord.event("MESSAGE_UPDATE", preview, GUILD) is None
+    for flags in (1 << 6, 1 << 6 | 1 << 7):  # only one member sees it
+        assert discord.event("MESSAGE_CREATE", of_guild(msg(flags=flags)), GUILD) is None
+    assert discord.event("TYPING_START", of_guild({}), GUILD) is None
+
+
+@pytest.mark.parametrize("name", ["MESSAGE_CREATE", "MESSAGE_DELETE", "CHANNEL_DELETE"])
+def test_other_servers_and_direct_messages(name: str) -> None:
+    assert discord.event(name, msg(), GUILD) is None
+    assert discord.event(name, msg(guild_id="5"), GUILD) is None
+
+
+# ---------- what isn't as documented ----------
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {k: v for k, v in msg(content=OTHER).items() if k != "mentions"},
+        msg(content=OTHER, edited_timestamp=OTHER),
+        msg(content=OTHER, edited_timestamp="2025-03-01T12:00:00"),  # no zone
+        msg(content=OTHER, attachments=[file(size=OTHER)]),
+        msg(content=OTHER, author=None),
+        msg(content=OTHER, id=OTHER),
+    ],
+)
+def test_errors_quote_nobody(broken: JSON) -> None:
+    with pytest.raises(discord.UnexpectedDataError) as caught:
+        discord.event("MESSAGE_CREATE", of_guild(broken), GUILD)
+    assert OTHER not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
+# ---------- the intent, the time, and refusals ----------
+
+
+@pytest.mark.parametrize(
+    ("flags", "may"),
+    [(0, False), (1 << 18, True), (1 << 19, True), (1 << 15, False), (1 << 23, False)],
+)
+def test_the_message_content_intent(flags: int, may: bool) -> None:
+    assert discord.may_see_content({"id": "1", "flags": flags}) is may
+
+
+def test_the_intent_when_discord_does_not_say() -> None:
+    with pytest.raises(discord.UnexpectedDataError):
+        discord.may_see_content({"id": "1"})
+
+
+def test_discords_time() -> None:
+    noon = "Sat, 01 Mar 2025 12:00:00 GMT"
+    assert discord.answered_at({"date": noon}) == T0
+    assert discord.answered_at({"Date": noon}) == T0
+    for headers in ({}, {"Date": "noon"}, {"Date": "Sat, 01 Mar 2025 12:00:00 -0000"}):
+        with pytest.raises(SourceUnavailableError):
+            discord.answered_at(headers)
+
+
+def test_only_an_unknown_channel_is_a_deleted_one() -> None:
+    assert isinstance(discord.channel_refusal(5, 404, 10003), ChannelGoneError)
+    for status, code in ((404, 0), (404, 10008), (403, 50001), (403, 50013), (403, 10003)):
+        assert isinstance(discord.channel_refusal(5, status, code), ChannelUnreadableError)
+    for status in (401, 500, 502, 503):
+        assert isinstance(discord.channel_refusal(5, status, 10003), SourceUnavailableError)
+
+
+def test_rate_limits() -> None:
+    limit = discord.channel_refusal(5, 429, 0, 1.5)
+    assert isinstance(limit, RateLimitedError)
+    assert limit.retry_after == 1.5
+    unsaid = discord.file_refusal(5, 429)
+    assert isinstance(unsaid, RateLimitedError)
+    assert unsaid.retry_after > 0
+
+
+@pytest.mark.parametrize("status", [403, 404, 410])
+def test_a_refused_file_never_counts_as_deleted(status: int) -> None:
+    assert isinstance(discord.file_refusal(5, status), AttachmentLinkExpiredError)

@@ -62,3 +62,5 @@ Then:
 - [ ] Whether updates arrive without an edit time, and whether deleting a channel sends events for its threads.
 - [ ] How many requests a second Discord allows for history and for single messages.
 - [ ] Whether events are ever lost without the library reporting a gap.
+- [ ] What the file server answers for an expired address, and for a deleted file.
+- [ ] What a reply, a forwarded message and a poll look like, with and without the message content intent.

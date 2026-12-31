@@ -143,6 +143,9 @@ too ([design](design/live-engine.md)).
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
+- [x] Discord's data turned into the archive's records (`icearchive.capture.discord_data`), from its public
+      documentation and made-up examples; no connection, no token.
+- [ ] Decide what to do with polls, which are a member's words but aren't kept yet; stickers and buttons too.
 - [ ] The discord.py adapter, with the least intents (Guilds, Guild Messages, Message Content)
       [assumption]. Runs only once the Discord application and test server exist. It checks the history
       permission itself: without it Discord returns an empty page, not an error (checked in Discord's

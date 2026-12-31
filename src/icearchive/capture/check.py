@@ -227,8 +227,6 @@ class Check(Reader):
         except MessageGoneError as gone:
             if gone.message_id != message_id:
                 raise UnexpectedDataError("answer", message_id, "about another message") from None
-            if not await self._ask(self.source.can_read_history, channel_id):
-                raise ChannelUnreadableError(channel_id) from None
             return None
         if found.id != message_id:
             raise UnexpectedDataError("answer", message_id, "about another message")

@@ -77,6 +77,8 @@ def plan(chance: random.Random, length: int) -> list[Step]:
         steps.insert(place + moved, step)
     if chance.random() < 0.4:
         steps.insert(chance.randrange(length // 2, len(steps)), ("erase", (chance.randrange(2),)))
+    if chance.random() < 0.7:  # or most of it would stay hidden in the end, and prove little
+        steps += [("catch up", (0,)), ("in", (0,)), ("in", (1,)), ("edit", (post, 1, 1))]
     return steps
 
 
@@ -149,6 +151,8 @@ class World:
             self.write(self.members[more[0]], list(CHANNELS)[more[1]], more[2] == 1, number=n)
         elif kind == "event" and self.events:
             self.deliver()
+        elif kind == "catch up":
+            self.catch_up()
         elif kind == "row" and self.page is not None:
             self.write_row()
         elif kind == "out" and not member.out and not member.erased:
@@ -264,6 +268,12 @@ class World:
             post.told = max(post.told, version)
             self.seen["not understood"] += 1
         self.look()
+
+    def catch_up(self) -> None:
+        while self.events:
+            self.deliver()
+        while self.page is not None:
+            self.write_row()
 
     def ask_page(self, channel: int, late: bool = False) -> None:
         """Ask for the whole channel. ``late``: Discord still answers with the first versions."""
@@ -477,10 +487,7 @@ class World:
         """Everything on its way arrives, and what was noted is asked for. Without a check, unless
         events were lost: it would repair a mistake, and hide it."""
         self.note("in the end, everything on its way arrives:")
-        while self.events:
-            self.deliver()
-        while self.page is not None:
-            self.write_row()
+        self.catch_up()
         for channel in CHANNELS:
             if self.needs_check:
                 self.check(channel)

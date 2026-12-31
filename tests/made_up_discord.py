@@ -36,7 +36,7 @@ KINDS = {
     "edit": 8,
     "delete": 2,
     "name": 6,
-    "event": 14,
+    "event": 22,
     "page": 5,
     "row": 14,
     "ask": 2,
@@ -52,9 +52,11 @@ def plan(chance: random.Random, length: int) -> list[Step]:
     """Random steps. Those that make no sense when their turn comes are passed over."""
     steps: list[Step] = []
     posts = 0
+    writers = []
     for kind in chance.choices(list(KINDS), list(KINDS.values()), k=length):
         if kind == "write":
-            steps.append((kind, (posts, *_some(chance, 2, 2, 2))))
+            writers.append(chance.randrange(2))
+            steps.append((kind, (posts, writers[-1], *_some(chance, 2, 2))))
             posts += 1
         elif kind in ("edit", "delete", "name", "ask"):
             if posts:
@@ -63,6 +65,16 @@ def plan(chance: random.Random, length: int) -> list[Step]:
                 steps.append((kind, (post, *_some(chance, 5, 3))))
         else:
             steps.append((kind, (chance.randrange(2),)))
+    # What chance alone almost never brings about, in this order between the other steps: a thread
+    # with the message's words as its name, an edit while its member is out, and one after that.
+    post = chance.randrange(min(posts, 3))
+    member = writers[post]
+    start = steps.index(next(s for s in steps if s[0] == "write" and s[1][0] == post)) + 1
+    places = sorted(chance.randrange(start, len(steps)) for _ in range(5))
+    wish = [("name", (post, 1, 0)), ("out", (member,)), ("edit", (post, 1, 1))]
+    wish += [("in", (member,)), ("edit", (post, 1, 1))]
+    for moved, (place, step) in enumerate(zip(places, wish, strict=True)):
+        steps.insert(place + moved, step)
     if chance.random() < 0.4:
         steps.insert(chance.randrange(length // 2, len(steps)), ("erase", (chance.randrange(2),)))
     return steps
@@ -447,6 +459,7 @@ class World:
             if post.names:
                 name = self.archive.channel_name(self.ids[post.number][0])
                 self.seen["a thread with" + ("out" if name is None else "") + " its name"] += 1
+                self.seen["a name that a wish hides"] += judge.forbids_name(post, post.names[-1][1])
                 assert name is None or not judge.forbids_name(post, name), self._say(
                     post, f"has a thread whose name still says old words: {name!r}"
                 )
@@ -498,6 +511,7 @@ class World:
         for file in post.versions[-1].files:
             assert self.archive.read_attachment(file) == FILE, self._say(post, "lacks its file")
         self.seen["shown in the end"] += 1
+        self.seen["shown again after a wish"] += post.refused_at is not None
 
     def _say(self, post: Post, what: str) -> str:
         return f"message {post.number} {what}"

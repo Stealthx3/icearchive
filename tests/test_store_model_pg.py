@@ -110,6 +110,8 @@ def test_the_seeds_reach_every_case() -> None:
         "a thread with its name",
         "a thread without its name",
         "shown in the end",
+        "shown again after a wish",
+        "a name that a wish hides",
     ):
         assert _reached[case] >= 20, (case, _reached)
 
@@ -132,6 +134,14 @@ def test_an_older_page_after_an_edit(world: World, sam: Member) -> None:
     world.ask_page(GENERAL)
     world.edit(post, keep_files=False)
     world.deliver()
+    world.settle()
+
+
+def test_an_event_that_waited_while_the_message_was_read(world: World, sam: Member) -> None:
+    post = world.write(sam, GENERAL)
+    world.edit(post)
+    world.edit(post)
+    world.ask_one(post)
     world.settle()
 
 

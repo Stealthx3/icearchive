@@ -8,9 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Capture store (`icearchive.store.archive`): opt-out and erasure checks before anything is stored,
-  per-author keys, sealed messages, edits, deletions, profiles and attachments; migration 0002 (opt-outs);
-  a Discord-neutral data model (`icearchive.model`); the sealed blob store.
+- Capture store (`icearchive.store.archive`): opt-out and erasure checks under a per-member lock,
+  per-author keys, sealed messages, edits, deletions, profiles and attachments; early deletions and
+  edits; queued file clean-up and an orphan sweep; mentions as keyed pseudonyms; a `rights` schema with
+  pepper and KEK check values (`icearchive rights init`); members'-rights defaults in `[capture]`;
+  migration 0002; a Discord-neutral data model (`icearchive.model`); the sealed blob store.
 - Phase 1 IceTome spike (`spikes/icetome/spike.py`, report in `docs/spikes/icetome.md`): upload, replace,
   access control and clean-up proven against the lab's Grimmory 3.6.0.
 - `.icesuite.json` pinning devkit 1.2.0, with the icesuite-lab plug-in.

@@ -16,8 +16,12 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `message_revisions` | Every version of the content; revision 0 is the original, each edit adds one | Sealed |
 | `attachments` | Attachment metadata (sealed name and description), size, type, and the sealed file's path and hash | Sealed |
 | `redactions` | What stands where a message was removed: message ID, channel, original time, reason, when | **Never** |
-| `erasures` | Keyed hashes of erased members, so the bot doesn't capture them again | No ID |
-| `opt_outs` | Keyed hashes of members who asked not to be archived from now on (migration 0002) | No ID |
+| `rights.erasures` | Keyed hashes of erased members, so the bot doesn't capture them again | No ID |
+| `rights.opt_outs` | Keyed hashes of members who asked not to be archived from now on | No ID |
+| `rights.key_checks` | Check values of the pepper and each KEK; capture refuses to start without them or on a mismatch | No |
+| `early_deletions` | Deletions seen before their message was stored: message ID, channel, reason | No |
+| `early_edits` | Edits seen before their message was stored, sealed with the author's key | Sealed |
+| `blob_garbage` | Sealed files whose rows are gone, queued for removal in the same transaction | No |
 | `rights_requests` | Deletion, erasure and download requests: kind, status, counts, keyed hash of the requester | No ID |
 | `retention_runs` | Each retention run: channel, cutoff, how many messages it redacted | No |
 | `capture_cursors` | Backfill progress per channel | No |
@@ -55,29 +59,54 @@ the archive; Phase 3 writes the procedure.
 
 ## How capture writes (`icearchive.store.archive`)
 
-- **Exclusions first.** Before anything is stored, a member's keyed hash is checked against `erasures`
-  and `opt_outs`. An excluded member gets no author row, no key, no message, no profile and no file.
-  Opting out is forward-looking and can be undone; erasure can't.
-- **The check that counts is at write time.** Every write locks the member (a PostgreSQL advisory
-  lock on their keyed hash, shared) inside its transaction and checks both lists under that lock. An
-  opt-out or erasure takes the same lock exclusively. So an opt-out waits for writes already in
-  flight, and a write that starts after it, such as the rest of a backfill page, stores nothing of
-  theirs. Other members' writes aren't held up.
-- **A removed message stays removed.** A message with a redaction record is never stored again, so a
-  later backfill can't bring back something a member deleted.
-- **Keys on first sight.** A member's data key is made with their first stored message and reused
-  after that; it's cached unwrapped in memory only while the process runs.
-- **Edits** become new revisions, once each (an edit seen twice is ignored); an edit claiming another
-  author is refused.
-- **Attachments** are sealed with the author's key and written to the blob volume under the SHA-256 of
-  the ciphertext (temporary file, then rename). A failed database write removes the files it just made;
-  a deletion removes its files after the database commits.
+- **No start without the rights schema.** `icearchive rights init` records check values of the pepper
+  and the KEK once. Capture refuses to start without them, or when the pepper or KEK doesn't match:
+  a changed pepper would otherwise silently empty both exclusion lists.
+- **Exclusions first, checked under a lock.** Every write locks the member (a PostgreSQL advisory lock
+  on their keyed hash, shared) inside its transaction and checks `rights.erasures` and
+  `rights.opt_outs` under that lock. An opt-out or erasure takes the same lock exclusively. An opt-out
+  therefore waits for writes already in flight, and a write that starts after it, such as the rest of
+  a backfill page, stores nothing of that member. Other members' writes aren't held up. An excluded
+  member gets no author row, no key, no message, no profile and no file.
+- **A removed message stays removed.** Each message is locked by ID while it's stored or deleted. A
+  deletion that arrives before its message is stored (a backfill page in flight) leaves an early
+  marker; when the page arrives, the marker becomes the redaction record and nothing is stored. A
+  trigger makes the database itself refuse a message that has a redaction record or an early marker.
+- **An edit that arrives early** is kept sealed with the author's key and applied when its message is
+  stored.
+- **Keys on first sight.** A member's data key is made with their first stored item. Two writers
+  meeting a new member at once settle on one key (the partial unique index). Keys are cached unwrapped
+  in memory only after their transaction commits.
+- **Files follow their rows.** Attachments are sealed with the author's key and written to the blob
+  volume under the SHA-256 of the ciphertext (`ab/cd/<hash>.bin`, temporary file, then rename; any
+  other path is refused). Files whose rows are dropped are queued in `blob_garbage` in the same
+  transaction and removed after the commit; a file that can't be removed stays queued for the next
+  sweep. Files left by a failed write are removed at once, and files left by a crash before commit
+  are swept as orphans once they're older than an hour. Files over the size cap, or not the size
+  Discord reported, keep their metadata only.
+- **Errors say little.** Database errors surface as `StoreError` with only the SQLSTATE, and the data
+  records' `repr` shows IDs only, so no member's words or values reach a log.
+
+## Members' rights defaults (until the owner decides)
+
+Where the plan doesn't settle a members'-rights question, capture uses the most protective option, each
+behind a single setting (`[capture]` in the settings file, `icearchive.policy.CapturePolicy`) or a
+single function, so a different answer changes one place. Chosen by the coordinating session's review,
+31 Dec; the questions are parked for the owner.
+
+| Question | Default now | Where |
+| --- | --- | --- |
+| Edited messages: keep earlier versions? | No: only the latest text is kept | `capture.keep_edit_history` |
+| An attachment removed by an edit | Removed here too, file included | `Archive._record_edit` |
+| An erased member mentioned in others' messages | Mentions are stored as keyed pseudonyms, never the ID or a name, so erasure breaks the link. Quoted words stay an open question | `Keyring.mention`, `Archive._pseudonymize` |
+| Bots and webhooks | Not captured: they can repost an excluded member's words | `capture.capture_bots` |
+| Restoring an old backup | Exclusion lists live in the `rights` schema, backed up apart from the archive; the newest copy always wins; capture never starts without it | *Backups*, `Archive.check_rights` |
 
 ## What an opt-out does
 
 **Settled (built):**
 
-- From the moment the opt-out commits: none of the member's new messages, edits, profile snapshots or
+- From the moment the opt-out commits, none of the member's new messages, edits, profile snapshots or
   files are stored. An edit to one of their earlier messages isn't stored either, so the archive keeps
   the version from before the opt-out.
 - Deletions still apply: a message the member deletes on Discord becomes a redaction record, opted out
@@ -99,13 +128,15 @@ the archive; Phase 3 writes the procedure.
 
 ## Backups
 
-Two backup streams, with different retention. This is what makes erasure reach the backups
+Three backup streams, with different retention. This is what makes erasure reach the backups, and
+what stops an old backup from bringing an excluded member back
 (decided 17 Dec, `by claude`, veto open).
 
 | Stream | Holds | How | Retention [assumption] |
 | --- | --- | --- | --- |
-| Archive | Every schema except `keystore`: ciphertext, metadata, redaction records; plus the blob volume | Logical dump, `pg_dump --exclude-schema=keystore` | Bounded: **35 days** |
+| Archive | Every schema except `keystore` and `rights`: ciphertext, metadata, redaction records; plus the blob volume | Logical dump, `pg_dump --exclude-schema=keystore --exclude-schema=rights` | Bounded: **35 days** |
 | Keystore | Only `keystore` (wrapped data keys) | Logical dump, `pg_dump --schema=keystore` | Short: **7 days** |
+| Rights | Only `rights` (exclusion lists, check values) | Logical dump, `pg_dump --schema=rights`, after every change and daily | Keep the newest; **a restore always uses the newest**, never one matching an older archive |
 
 Rules:
 

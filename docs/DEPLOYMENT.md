@@ -10,8 +10,8 @@ IceArchive runs as Docker containers on its own container host and uploads to Ic
 | `bot` | `icearchive` | Phase 0: `icearchive check` (settings, database, migrations), then exits. Phase 2: the bot. |
 
 Volumes: `pgdata` (the database) and `blobs` (sealed attachments). Backups go to the outside backup
-service (27 Nov) in two streams with different retention: the archive (the database without the
-`keystore` schema, plus `blobs`) and the keystore alone. Use logical dumps only, never copies of
+service (27 Nov) in three streams with different retention: the archive (the database without the
+`keystore` and `rights` schemas, plus `blobs`), the keystore alone, and the rights schema alone. Use logical dumps only, never copies of
 `pgdata`. See [Raw store → Backups](RAW-STORE.md#backups).
 
 ## First start (owner)
@@ -19,8 +19,11 @@ service (27 Nov) in two streams with different retention: the archive (the datab
 1. On the container host, put the repository (or a release) in a deployment folder.
 2. Make the secret files: [Configuration → Making the secret files](CONFIGURATION.md#making-the-secret-files-owner-on-the-container-host).
 3. `cp config/icearchive.example.toml config/icearchive.toml` and set the server and channel IDs.
-4. `docker compose up --build`. Expect `migrate` to print `applied 0001_raw_store`, and `bot` to print
+4. `docker compose up --build`. Expect `migrate` to print each applied migration, and `bot` to print
    `OK database reachable, migrations current`.
+5. Once, after the first migration: `docker compose run --rm migrate rights init`. It records the
+   pepper's and the KEK's check values; capture refuses to start until they're there, and stops if the
+   pepper or KEK ever changes.
 
 ## Hardening already in place
 

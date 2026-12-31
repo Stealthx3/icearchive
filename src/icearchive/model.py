@@ -2,6 +2,9 @@
 
 The capture engine, the store and the tests use these, never discord.py's types, so the bot adapter
 is the only module that knows Discord's library. All IDs are Discord snowflakes.
+
+Their ``repr`` shows IDs only, never names or content, so a record in a log or a traceback reveals
+no member's words.
 """
 
 from __future__ import annotations
@@ -15,9 +18,10 @@ from typing import Any
 class Author:
     id: int
     is_bot: bool = False
-    username: str = ""
-    display_name: str = ""
-    avatar: str | None = None  # Discord's avatar hash, not an image
+    username: str = field(default="", repr=False)
+    display_name: str = field(default="", repr=False)
+    avatar: str | None = field(default=None, repr=False)  # Discord's avatar hash, not an image
+    webhook: bool = False  # posted through a webhook (it can repost anyone's words)
 
     def profile(self) -> dict[str, Any]:
         return {"username": self.username, "display_name": self.display_name, "avatar": self.avatar}
@@ -26,9 +30,9 @@ class Author:
 @dataclass(frozen=True)
 class Attachment:
     id: int
-    filename: str
-    url: str = ""  # where the source fetches it from; never stored
-    description: str | None = None
+    filename: str = field(repr=False)
+    url: str = field(default="", repr=False)  # where the source fetches it from; never stored
+    description: str | None = field(default=None, repr=False)
     content_type: str | None = None
     size: int | None = None
     width: int | None = None
@@ -41,13 +45,13 @@ class Message:
     channel_id: int
     author: Author
     created_at: datetime
-    content: str = ""
+    content: str = field(default="", repr=False)
     kind: str = "default"
     reply_to_id: int | None = None
     pinned: bool = False
     edited_at: datetime | None = None
-    embeds: tuple[dict[str, Any], ...] = ()
-    mentions: tuple[int, ...] = ()
+    embeds: tuple[dict[str, Any], ...] = field(default=(), repr=False)
+    mentions: tuple[int, ...] = field(default=(), repr=False)
     attachments: tuple[Attachment, ...] = field(default=())
 
     def payload(self) -> dict[str, Any]:

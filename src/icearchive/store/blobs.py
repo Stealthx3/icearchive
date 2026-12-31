@@ -1,15 +1,20 @@
 """Sealed attachment files on the blob volume.
 
 Files arrive already sealed with their author's key (``icearchive.crypto``); this module only stores
-ciphertext. Each file is named by the SHA-256 of its ciphertext and written atomically (temporary
-file, then rename), two directory levels deep so no folder grows too large.
+ciphertext. Each file is named by the SHA-256 of its ciphertext (``ab/cd/<64 hex>.bin``) and written
+atomically (temporary file, then rename). Anything else is refused as a path.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path, PurePosixPath
+import re
+import time
+from datetime import timedelta
+from pathlib import Path
+
+_BLOB = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})\.bin$")
 
 
 class BlobError(Exception):
@@ -21,14 +26,10 @@ class BlobStore:
         self.root = root
 
     def _resolve(self, rel: str) -> Path:
-        parts = PurePosixPath(rel).parts
-        if (
-            len(parts) != 3
-            or any(p in ("", ".", "..") for p in parts)
-            or not parts[2].endswith(".bin")
-        ):
-            raise BlobError(f"not a blob path: {rel!r}")
-        return self.root.joinpath(*parts)
+        m = _BLOB.match(rel)
+        if m is None or not m.group(3).startswith(m.group(1) + m.group(2)):
+            raise BlobError("not a blob path")
+        return self.root / m.group(1) / m.group(2) / f"{m.group(3)}.bin"
 
     def put(self, sealed: bytes) -> tuple[str, bytes]:
         """Store a sealed file; return its relative path and the SHA-256 of the ciphertext."""
@@ -38,7 +39,7 @@ class BlobStore:
         path = self._resolve(rel)
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp = path.with_suffix(f".tmp{os.getpid()}")
+            tmp = path.with_name(f"{hexd}.tmp{os.getpid()}")
             with open(tmp, "wb") as fh:
                 fh.write(sealed)
                 fh.flush()
@@ -51,9 +52,29 @@ class BlobStore:
         return self._resolve(rel).read_bytes()
 
     def delete(self, rel: str) -> bool:
-        """Remove a file; return whether it existed. Empty folders are left for a later sweep."""
+        """Remove a file; return whether it existed."""
         try:
             self._resolve(rel).unlink()
         except FileNotFoundError:
             return False
         return True
+
+    def sweep_unreferenced(self, referenced: set[str], grace: timedelta) -> int:
+        """Remove blob and temporary files no row references, once older than ``grace``."""
+        cutoff = time.time() - grace.total_seconds()
+        removed = 0
+        if not self.root.exists():
+            return 0
+        for path in self.root.glob("*/*/*"):
+            rel = path.relative_to(self.root).as_posix()
+            is_blob = _BLOB.match(rel) is not None
+            is_tmp = ".tmp" in path.name
+            if not (is_blob or is_tmp) or (is_blob and rel in referenced):
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except FileNotFoundError:
+                continue
+        return removed

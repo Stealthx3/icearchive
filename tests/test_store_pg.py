@@ -172,7 +172,7 @@ def test_erase_author_destroys_key_and_keeps_others(pg_conn: Conn) -> None:
     assert (
         _count(
             pg_conn,
-            "SELECT count(*) FROM erasures WHERE author_hash = %s",
+            "SELECT count(*) FROM rights.erasures WHERE author_hash = %s",
             author_hash(PEPPER, ALICE),
         )
         == 1

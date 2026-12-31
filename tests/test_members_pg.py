@@ -10,8 +10,7 @@ import pytest
 
 from icearchive import cli
 from icearchive.store.archive import Archive, Keyring
-from tests.conftest import TEST_DSN
-from tests.pg import KEYRING, Conn, blob_files, count
+from tests.pg import KEYRING, TEST_DSN, Conn, blob_files, count
 from tests.synthetic import ALEX, GENERAL, SAM, image, message
 
 pytestmark = pytest.mark.pg

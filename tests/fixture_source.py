@@ -32,6 +32,7 @@ from icearchive.capture.source import (
     MAX_PAGE,
     AttachmentGoneError,
     AttachmentLinkExpiredError,
+    AttachmentTooLargeError,
     ChannelDeleted,
     ChannelGoneError,
     ChannelUnreadableError,
@@ -143,6 +144,10 @@ class FixtureSource:
             del self._channels[cid]
             if thread_events or cid == channel_id:
                 self._emit(ChannelDeleted(cid))
+
+    @property
+    def channel_ids(self) -> set[int]:
+        return set(self._channels)
 
     def current(self, channel_id: int) -> list[Message]:
         """The truth a finished capture must match, oldest first."""
@@ -273,13 +278,15 @@ class FixtureSource:
         if not 1 <= limit <= MAX_PAGE:
             raise ValueError(f"limit is 1 to {MAX_PAGE}")
 
-    async def fetch_attachment(self, attachment: Attachment) -> bytes:
+    async def fetch_attachment(self, attachment: Attachment, max_bytes: int = 1 << 30) -> bytes:
         request = self._ask(f"file {attachment.id}")
         data = self._files.get(attachment.id)
         if data is None:
             raise AttachmentGoneError(attachment.id)
         if attachment.url != self._links[attachment.id]:
             raise AttachmentLinkExpiredError(attachment.id)
+        if len(data) > max_bytes:
+            raise AttachmentTooLargeError(attachment.id)
         await self._on_the_way(request)
         return data
 

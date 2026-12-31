@@ -94,6 +94,14 @@ the archive; Phase 3 writes the procedure.
 - **Time limits.** Waiting for a lock ends after 10 seconds and a whole write after 5 minutes, well
   below the hour after which an unreferenced file counts as an orphan. Early markers and early edits
   are forgotten after 24 hours.
+- **A file that can't be fetched** has a state and a reason from a fixed list. It is asked for again after
+  1 hour, 1 day, 7 days and 30 days, then only when the operator asks (`retry_files`). A deleted file is
+  never asked for again; one over the size cap once the cap is raised.
+- **What is never read later:** messages written during an opt-out, also after opting in again (the periods
+  are kept by keyed hash in `rights`); and what was posted while a channel was off the admin's list, in its
+  threads too, unless the operator asks (`read_passed_over`).
+- **One reader at a time** (`claim_reading`): two could each move the cursor past what the other hasn't
+  stored yet.
 - **The orphan sweep refuses** when no file is recorded but the volume holds some: that looks like the
   wrong database.
 - **Lock order:** member, message, then rows, several messages in ascending ID order. Retention and

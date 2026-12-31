@@ -40,7 +40,13 @@ with the counts.
 A gap in the middle of a check doesn't restart it, or old messages would never be reached. It finishes, and
 one more full check follows.
 
-**How long a deletion can take to arrive** (for the operator's guide), at one request a second*:
+**A member's own request works at once, in every case.** "Stop archiving me" and "erase me" act on the archive
+directly; they wait at most for a write of that member already in progress. (A book already published keeps
+what it has until its next edition.) Only a message deleted **on Discord while capture was stopped** has to
+wait for the check. The operator's guide says it in this order, so nobody reads the table as the time for
+their own request.
+
+**How long such a deletion can take to arrive,** at one request a second*:
 
 | Messages stored | One check |
 | --- | --- |

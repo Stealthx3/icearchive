@@ -271,6 +271,17 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: a.save_profile(SAM, T0),
         lambda a: count(a.conn, "SELECT count(*) FROM author_profiles") == 1,
     ),
+    "relist": (
+        lambda a: a.relist(GENERAL, 500),
+        lambda a: (
+            a.cursor(GENERAL).newest == 500
+            and count(a.conn, "SELECT count(*) FROM capture_gaps") == 1
+        ),
+    ),
+    "unlist": (
+        lambda a: a.unlist(GENERAL),
+        lambda a: not any(c.listed for c in a.stored_channels()),
+    ),
     "expire_early": (
         lambda a: a.expire_early(timedelta(0)),
         lambda a: count(a.conn, "SELECT count(*) FROM early_deletions") == 0,
@@ -287,6 +298,9 @@ def test_every_write_can_be_repeated_after_an_unknown_commit(
     msg, data = with_file(1, 5001)
     archive.save_message(msg, "live", None if name == "attach_file" else data)
     archive.opt_out(ROBIN.id)
+    if name == "relist":
+        archive.advance_cursor(GENERAL, 1, 5)
+        archive.unlist(GENERAL)
     if name == "expire_early":
         archive.delete_message(99, GENERAL)
     if name == "apply_retention":
@@ -655,6 +669,16 @@ def test_an_erasures_redactions_show_only_the_day(archive: Archive, pg_conn: Con
         ).fetchall()
     )
     assert rows == {1: True, 2: False}
+
+
+def test_saving_a_thread_does_not_wait_for_its_readers(archive: Archive, second: Archive) -> None:
+    archive.save_channel(THREAD)
+    archive.conn.execute("SET lock_timeout = '50ms'")
+    with second._write():
+        second.conn.execute(
+            "SELECT 1 FROM channels WHERE channel_id = %s FOR KEY SHARE", (THREAD.id,)
+        )
+        assert archive.save_channel(THREAD) is ChannelSaved.STORED
 
 
 def test_unknown_channels_are_reported(archive: Archive) -> None:

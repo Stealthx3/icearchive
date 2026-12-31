@@ -29,6 +29,15 @@ def is_listed(channel: Channel, listed: frozenset[int]) -> bool:
     return channel.is_thread and channel.private is False and channel.parent_id in listed
 
 
+def is_wanted(
+    channel_id: int, parent_id: int | None, is_thread: bool, listed: Iterable[int]
+) -> bool:
+    """Whether a stored channel the source doesn't show may still be on the list. For a thread that
+    includes its channel's listing, since nobody can say now whether it is private."""
+    wanted = frozenset(listed)
+    return channel_id in wanted or (is_thread and parent_id in wanted)
+
+
 def select(channels: Iterable[Channel], listed: Iterable[int]) -> Selection:
     """Pick the channels to capture from the settings file's ``discord.channels``."""
     wanted = frozenset(listed)

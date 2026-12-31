@@ -104,6 +104,14 @@ class AttachmentLinkExpiredError(SourceError):
         self.attachment_id = attachment_id
 
 
+class AttachmentTooLargeError(SourceError):
+    """The file is larger than asked for; reading stopped there."""
+
+    def __init__(self, attachment_id: int) -> None:
+        super().__init__(f"attachment {_number(attachment_id)} is too large")
+        self.attachment_id = attachment_id
+
+
 @dataclass(frozen=True)
 class MessageCreated:
     message: Message
@@ -176,7 +184,10 @@ class Source(Protocol):
         """Up to ``limit`` messages newer than ``after``, **oldest first**. Empty at the end."""
         ...
 
-    async def fetch_attachment(self, attachment: Attachment) -> bytes: ...
+    async def fetch_attachment(self, attachment: Attachment, max_bytes: int) -> bytes:
+        """The file. Stops reading after ``max_bytes`` with :class:`AttachmentTooLargeError`, so a
+        file whose size nobody knows can't fill the memory."""
+        ...
 
     def events(self) -> AsyncIterator[Event]:
         """Live events, from the moment of the call until the source is closed."""

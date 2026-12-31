@@ -30,16 +30,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Concatenate, ParamSpec, TypeVar
 
 import psycopg
 
-from icearchive.capture.channels import select
+from icearchive.capture.channels import is_wanted, select
 from icearchive.capture.source import (
     AttachmentGoneError,
     AttachmentLinkExpiredError,
+    AttachmentTooLargeError,
     ChannelGoneError,
     ChannelUnreadableError,
     RateLimitedError,
@@ -53,7 +55,10 @@ from icearchive.store.archive import (
     ChannelSaved,
     CommitUnknownError,
     ConnectionLostError,
+    FileProblem,
+    StoredChannel,
     StoreError,
+    snowflake_now,
 )
 
 log = logging.getLogger(__name__)
@@ -62,27 +67,35 @@ T = TypeVar("T")
 
 MAX_TRIES = 8  # in a row, for one request or write; with the waits below, about two minutes
 MARK_TRIES = 10  # for a deletion: over eight minutes, longer than any write may hold it off
+FILE_TRIES = 3  # for one file, which then waits for a later run
 MAX_WAIT = 300.0  # seconds between two tries
 
 
 class Outcome(Enum):
-    FINISHED = "finished"  # everything readable is stored
+    FINISHED = "finished"  # everything readable is stored; see also the report's counts
     DELETED = "deleted"
-    DELETION_NOT_WRITTEN = "deletion not written"  # deleted, but the store couldn't remove it
+    DELETION_BEGUN = "deletion begun"  # takes nothing new, but messages are still stored
+    DELETION_NOT_WRITTEN = "deletion not written"  # deleted, but the store doesn't know yet
     UNREADABLE = "unreadable"  # nothing removed, not finished; the next run tries again
     FAILED = "failed"  # the source or the store kept failing; the next run goes on from here
 
 
 @dataclass
 class Report:
+    """What a run did. It exists from the start, and says so when the run ended early."""
+
     channels: dict[int, Outcome] = field(default_factory=dict)
     missing: tuple[int, ...] = ()  # listed IDs the source doesn't have
     deletions_not_written: tuple[int, ...] = ()  # still in the store; the next run tries again
+    steps_skipped: list[str] = field(default_factory=list)  # tried, failed, gone on without
+    messages_refused: dict[int, int] = field(default_factory=dict)  # channel → how many
+    files_missing: dict[str, int] = field(default_factory=dict)  # state → how many, in the store
+    ended_early: str | None = None  # why the run stopped before it was done
 
 
 class Backfill:
     """``open_archive`` makes an :class:`Archive` on a new connection. The backfill keeps one for
-    the run and asks for another when it breaks."""
+    the run and asks for another when it breaks. Only one can read into a store at a time."""
 
     def __init__(
         self,
@@ -90,58 +103,108 @@ class Backfill:
         open_archive: Callable[[], Archive],
         listed: Sequence[int],
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        now_id: Callable[[], int] = snowflake_now,
     ) -> None:
         self.source = source
         self.listed = tuple(listed)
+        self.report = Report()
         self._open_archive = open_archive
         self._archive: Archive | None = None
         self._sleep = sleep
+        self._now_id = now_id
         self._profiled: set[int] = set()  # members whose profile was looked at in this run
         self._not_written: list[int] = []  # deleted channels the store couldn't remove yet
+        self._deleted: set[int] = set()  # channels found deleted in this run
 
     async def run(self) -> Report:
+        """Never raises for a source or a store that fails: the report says how far it came."""
         try:
-            return await self._run()
+            await self._run()
+        except (SourceError, StoreError) as exc:
+            log.error("the backfill ended early: %s", exc)
+            self.report.ended_early = str(exc)
         finally:
+            self.report.deletions_not_written = tuple(self._not_written)
             if self._archive is not None:
                 self._archive.forget_cached_keys()
+                with suppress(StoreError):  # so the next run needn't wait for the server to notice
+                    self._archive.release_reading()
                 self._archive.conn.close()
+        return self.report
 
-    async def _run(self) -> Report:
+    async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
-        guild = await self._ask(self.source.guild)
-        await self._try_to_store(Archive.ensure_guild, guild.id, guild.name)
-        visible = {c.id: c for c in await self._ask(self.source.channels)}
-        picked = select(visible.values(), self.listed)
-        report = Report(missing=picked.missing)
-
-        chosen = {c.id for c in picked.chosen}
-        for channel_id in await self._try_to_store(Archive.open_channels) or ():
-            if channel_id not in visible:
-                await self._look_for_deleted(channel_id)
-            elif channel_id not in chosen:
-                await self._try_to_store(Archive.save_channel, visible[channel_id], False)
-        for channel in picked.parents:
-            await self._try_to_store(Archive.save_channel, channel, False)
-        for channel in picked.chosen:
-            report.channels[channel.id] = await self._channel(channel)
-
+        failed: SourceError | StoreError | None = None
+        try:
+            await self._read()
+        except (SourceError, StoreError) as exc:
+            failed = exc  # Discord may be out, but writing a deletion down doesn't need it
         again, self._not_written = self._not_written, []
         for channel_id in again:
-            if await self._mark_deleted(channel_id) and channel_id in report.channels:
-                report.channels[channel_id] = Outcome.DELETED
-        report.deletions_not_written = tuple(self._not_written)
+            await self._mark_deleted(channel_id, tries=1)
+        await self._settle_outcomes()
+        if failed is not None:
+            raise failed
+
+    async def _read(self) -> None:
+        report = self.report
+        guild = await self._ask(self.source.guild)
+        await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
+        visible = {c.id: c for c in await self._ask(self.source.channels)}
+        picked = select(visible.values(), self.listed)
+        report.missing = picked.missing
+
+        chosen = {c.id for c in picked.chosen}
+        stored = await self._try_to_store("deleted channels", Archive.stored_channels)
+        for channel in stored or ():
+            if channel.id in chosen or (channel.is_thread and channel.parent_id in self._deleted):
+                continue
+            if channel.id not in visible:
+                await self._look_for_deleted(channel)
+            elif channel.id not in self.listed:  # listed, but its own channel can't be seen
+                await self._try_to_store(
+                    f"unlisting {channel.id}", Archive.save_channel, visible[channel.id], False
+                )
+        for parent in picked.parents:
+            await self._try_to_store(f"channel {parent.id}", Archive.save_channel, parent, False)
+        for chosen_channel in picked.chosen:
+            report.channels[chosen_channel.id] = await self._channel(chosen_channel)
         # A thread's name waits until something of its starter's is stored; it may be now.
-        for channel in picked.chosen:
-            if channel.is_thread and report.channels[channel.id] is Outcome.FINISHED:
-                await self._try_to_store(Archive.save_channel, channel, True)
-        return report
+        for thread in picked.chosen:
+            if thread.is_thread and report.channels[thread.id] is Outcome.FINISHED:
+                await self._try_to_store(
+                    f"name of thread {thread.id}", Archive.save_channel, thread, True
+                )
+        report.files_missing = await self._try_to_store("file counts", Archive.file_counts) or {}
+
+    async def _settle_outcomes(self) -> None:
+        """Say of a deleted channel what is true now, at the end of the run."""
+        found = {
+            c: o
+            for c, o in self.report.channels.items()
+            if o in (Outcome.DELETED, Outcome.DELETION_BEGUN, Outcome.DELETION_NOT_WRITTEN)
+        }
+        if not found:
+            return
+        unknown = await self._try_to_store("deletion states", Archive.open_channels)
+        begun = await self._try_to_store("deletion states", Archive.unfinished_deletions)
+        for channel_id in found:
+            if unknown is None or begun is None or channel_id in unknown:
+                self.report.channels[channel_id] = Outcome.DELETION_NOT_WRITTEN
+            elif channel_id in begun:
+                self.report.channels[channel_id] = Outcome.DELETION_BEGUN
+            else:
+                self.report.channels[channel_id] = Outcome.DELETED
 
     # ---------- one channel ----------
 
     async def _channel(self, channel: Channel) -> Outcome:
+        if channel.is_thread and channel.parent_id in self._deleted:
+            return Outcome.DELETED
         try:
+            if await self._store(Archive.relist, channel.id, self._now_id()):
+                log.info("channel %s is back on the list; captured from now on", channel.id)
             saved = await self._store(Archive.save_channel, channel, True)
             if saved is ChannelSaved.DELETED:
                 return Outcome.DELETED
@@ -154,8 +217,8 @@ class Backfill:
         except ChannelGoneError as gone:
             if not await self._certainly_deleted(channel.id, gone):
                 return Outcome.UNREADABLE
-            written = await self._mark_deleted(channel.id)
-            return Outcome.DELETED if written else Outcome.DELETION_NOT_WRITTEN
+            await self._mark_deleted(channel.id)
+            return Outcome.DELETED  # settled at the end of the run
         except ChannelUnreadableError:
             log.warning("channel %s can't be read; nothing removed", channel.id)
             return Outcome.UNREADABLE
@@ -211,7 +274,16 @@ class Backfill:
         is deleted meanwhile should already be there to be removed."""
         new = []
         for message in page:
-            stored = await self._store(Archive.save_message, message, "backfill")
+            try:
+                stored = await self._store(Archive.save_message, message, "backfill")
+            except StoreError as exc:
+                if not exc.refused:
+                    raise
+                # It would be refused in every run: go on without it, and say so.
+                log.warning("message %s can't be stored: %s", message.id, exc)
+                refused = self.report.messages_refused
+                refused[message.channel_id] = refused.get(message.channel_id, 0) + 1
+                continue
             await self._profile(message, stored)
             if stored:
                 new.append(message)
@@ -238,37 +310,67 @@ class Backfill:
     # ---------- files ----------
 
     async def _file(self, message: Message, attachment: Attachment) -> None:
-        """Fetch and store one file. The message is stored first, so a large file never holds it."""
+        """Fetch and store one file. The message is stored first, so a large file never holds it.
+        What goes wrong here concerns this file only; the store notes when to ask for it again."""
         cap = await self._store(lambda archive: archive.policy.max_attachment_bytes)
         if attachment.size is not None and attachment.size > cap:
-            return
+            return  # noted when the message was stored
         if await self._store(Archive.is_excluded, message.author.id):
             return  # opted out or erased since; don't even ask for it
+        problem = await self._fetch_and_attach(message, attachment, cap)
+        if problem is not None:
+            log.info("file %s isn't stored: %s", attachment.id, problem.value)
+            await self._store(Archive.file_failed, attachment.id, problem)
+
+    async def _fetch_and_attach(
+        self, message: Message, attachment: Attachment, cap: int
+    ) -> FileProblem | None:
+        fetch = self.source.fetch_attachment
         try:
-            data = await self._ask(self.source.fetch_attachment, attachment)
-        except AttachmentLinkExpiredError:
-            renewed = await self._read_again(message.channel_id, message.id)
-            fresh = [a for a in renewed.attachments if a.id == attachment.id] if renewed else []
-            if not fresh:
-                return
             try:
-                data = await self._ask(self.source.fetch_attachment, fresh[0])
-            except (AttachmentGoneError, AttachmentLinkExpiredError):
-                return  # the next run asks again
+                data = await self._asked(FILE_TRIES, fetch, attachment, cap)
+            except AttachmentLinkExpiredError:
+                renewed = await self._read_again(message.channel_id, message.id)
+                if renewed is None:
+                    return FileProblem.UNAVAILABLE
+                fresh = [a for a in renewed.attachments if a.id == attachment.id]
+                if not fresh:
+                    return FileProblem.DELETED  # the message is there, without this file
+                data = await self._asked(FILE_TRIES, fetch, fresh[0], cap)
         except AttachmentGoneError:
-            return
-        await self._store(Archive.attach_file, message.id, attachment.id, data)
+            return FileProblem.DELETED
+        except AttachmentTooLargeError:
+            return FileProblem.TOO_LARGE
+        except (AttachmentLinkExpiredError, SourceUnavailableError):
+            return FileProblem.UNAVAILABLE
+        if attachment.size is not None and len(data) != attachment.size:
+            return FileProblem.WRONG_SIZE
+        try:
+            await self._store(Archive.attach_file, message.id, attachment.id, data)
+        except (ConnectionLostError, CommitUnknownError):
+            raise
+        except StoreError:
+            return FileProblem.NOT_STORED
+        return None
 
     async def _missing_files(self, channel_id: int) -> None:
-        """Files whose message was stored by a run that stopped before fetching them."""
+        """Files from earlier runs that are due: never fetched, or failed a while ago."""
         after = 0
         while missing := await self._store(Archive.files_missing, channel_id, after):
             for message_id, attachment_id in missing:
                 after = attachment_id
+                author = await self._store(Archive.author_of, message_id)
+                if author is None or await self._store(Archive.is_excluded, author):
+                    continue  # not asked for while they are opted out, and not a failed try
                 message = await self._read_again(channel_id, message_id)
-                for attachment in message.attachments if message else ():
-                    if message and attachment.id == attachment_id:
-                        await self._file(message, attachment)
+                if message is None:
+                    await self._store(Archive.file_failed, attachment_id, FileProblem.UNAVAILABLE)
+                    continue
+                found = [a for a in message.attachments if a.id == attachment_id]
+                if found:
+                    await self._file(message, found[0])
+                else:
+                    await self._store(Archive.file_failed, attachment_id, FileProblem.DELETED)
 
     async def _read_again(self, channel_id: int, message_id: int) -> Message | None:
         page = await self._ask(self.source.history_before, channel_id, message_id + 1, 1)
@@ -276,15 +378,21 @@ class Backfill:
 
     # ---------- deletions ----------
 
-    async def _look_for_deleted(self, channel_id: int) -> None:
-        """The source doesn't list a stored channel. Remove it only if that means deleted."""
+    async def _look_for_deleted(self, channel: StoredChannel) -> None:
+        """The source doesn't list a stored channel. Remove it only if that means deleted; if not,
+        see that it is off the list when the admin took it off."""
         try:
-            await self._ask(self.source.history_before, channel_id, None, 1)
+            await self._ask(self.source.history_before, channel.id, None, 1)
         except ChannelGoneError as gone:
-            if await self._certainly_deleted(channel_id, gone):
-                await self._mark_deleted(channel_id)
+            if await self._certainly_deleted(channel.id, gone):
+                await self._mark_deleted(channel.id)
+                return
         except (ChannelUnreadableError, RateLimitedError, SourceUnavailableError):
-            log.warning("stored channel %s isn't listed any more; nothing removed", channel_id)
+            log.warning("stored channel %s isn't listed any more; nothing removed", channel.id)
+        if channel.listed and not is_wanted(
+            channel.id, channel.parent_id, channel.is_thread, self.listed
+        ):
+            await self._try_to_store(f"unlisting {channel.id}", Archive.unlist, channel.id)
 
     async def _certainly_deleted(self, channel_id: int, gone: ChannelGoneError) -> bool:
         """Removing a channel can't be undone, so one answer isn't enough: it must be about this
@@ -301,17 +409,16 @@ class Backfill:
             log.warning("channel %s is said to be gone, but it is still listed", channel_id)
         return not listed
 
-    async def _mark_deleted(self, channel_id: int) -> bool:
-        """Remove a deleted channel; return whether that was written. A write in flight (a large
-        file, say) can hold it off for a while. If it takes too long, or can't work at all, the
-        channel is noted for the end of the run."""
+    async def _mark_deleted(self, channel_id: int, tries: int = MARK_TRIES) -> None:
+        """Remove a deleted channel. A write in flight (a large file, say) can hold it off for a
+        while. If it takes too long, or can't work at all, the channel is noted for one more try at
+        the end of the run."""
+        self._deleted.add(channel_id)
         try:
-            await self._stored(MARK_TRIES, Archive.redact_channel, channel_id)
+            await self._stored(tries, Archive.redact_channel, channel_id)
         except StoreError as exc:
             log.error("channel %s was deleted, but not from the store: %s", channel_id, exc)
             self._not_written.append(channel_id)
-            return False
-        return True
 
     # ---------- asking and storing, with patience ----------
 
@@ -319,6 +426,15 @@ class Backfill:
         self, request: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs
     ) -> T:
         """Ask the source; wait out rate limits, and retry what is temporary."""
+        return await self._asked(MAX_TRIES, request, *args, **kwargs)
+
+    async def _asked(
+        self,
+        tries: int,
+        request: Callable[P, Awaitable[T]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> T:
         failures = 0
         while True:
             try:
@@ -327,7 +443,7 @@ class Backfill:
                 await self._sleep(limit.retry_after)
             except SourceUnavailableError:
                 failures += 1
-                if failures == MAX_TRIES:
+                if failures == tries:
                     raise
                 await self._sleep(_wait(failures))
 
@@ -338,7 +454,18 @@ class Backfill:
                 self._archive = await asyncio.to_thread(self._open_archive)
             except psycopg.Error as exc:  # its text names the host and the user
                 raise StoreError.of(exc) from None
+            await self._claim(self._archive)
         return self._archive
+
+    async def _claim(self, archive: Archive) -> None:
+        """One run at a time: two could each move the cursor past what the other hasn't stored.
+        Worth waiting for: the server may not have noticed yet that the last one is gone."""
+        try:
+            await asyncio.to_thread(archive.claim_reading)
+        except StoreError:
+            archive.conn.close()
+            self._archive = None
+            raise
 
     async def _store(
         self,
@@ -352,6 +479,7 @@ class Backfill:
 
     async def _try_to_store(
         self,
+        step: str,
         call: Callable[Concatenate[Archive, P], T],
         *args: P.args,
         **kwargs: P.kwargs,
@@ -360,7 +488,8 @@ class Backfill:
         try:
             return await self._store(call, *args, **kwargs)
         except StoreError as exc:
-            log.warning("store: %s; going on without it", exc)
+            log.warning("%s skipped: %s", step, exc)
+            self.report.steps_skipped.append(step)
             return None
 
     async def _stored(

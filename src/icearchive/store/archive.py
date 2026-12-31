@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 DISCORD_EPOCH_MS = 1_420_070_400_000
 _MEMBER_LOCK = 0x1CEA_0001
+_READER_LOCK = 0x1CEA_0003  # 0x1CEA_0002 is a message's, in SQL (lock_message)
 LOCK_TIMEOUT = "10s"  # waiting for another writer
 TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
 ORPHAN_GRACE = timedelta(hours=1)
@@ -66,18 +67,36 @@ _USER_MENTION = re.compile(r"<@!?(\d{15,21})>")
 class StoreError(Exception):
     """A database error, reported by SQLSTATE only."""
 
-    def __init__(self, text: str, sqlstate: str | None = None, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        text: str,
+        sqlstate: str | None = None,
+        retryable: bool = False,
+        refused: bool = False,
+    ) -> None:
         super().__init__(text)
         self.sqlstate = sqlstate
         self.retryable = retryable  # nothing was written; the same call may work now, as it is
+        self.refused = refused  # these values can never be stored; others can
 
     @classmethod
     def of(cls, exc: psycopg.Error) -> StoreError:
-        # No SQLSTATE: the connection itself. 08: connection errors. 57P: the server is stopping,
-        # starting, or ended this session.
-        if exc.sqlstate is None or exc.sqlstate.startswith(("08", "57P")):
-            return ConnectionLostError("database connection lost", exc.sqlstate)
-        return cls(f"database error {exc.sqlstate}", exc.sqlstate, exc.sqlstate in _RETRYABLE)
+        # 08: connection errors. 57P: the server is stopping, starting, or ended this session.
+        # Without an SQLSTATE the error is the client's own: about the connection, or about values
+        # it won't even send (a NUL character, for example).
+        state = exc.sqlstate
+        if state is None:
+            if isinstance(exc, psycopg.OperationalError | psycopg.InterfaceError):
+                return ConnectionLostError("database connection lost")
+            return cls("the database client refused the values", refused=True)
+        if state.startswith(("08", "57P")):
+            return ConnectionLostError("database connection lost", state)
+        return cls(
+            f"database error {state}",
+            state,
+            retryable=state in _RETRYABLE,
+            refused=state.startswith(("22", "23")),  # data that doesn't fit, or breaks a rule
+        )
 
 
 class ConnectionLostError(StoreError):
@@ -93,6 +112,10 @@ class CommitUnknownError(StoreError):
 
 class ChannelNotStoredError(StoreError):
     """The message's channel has no row yet: save the channel, then try again. Not a deletion."""
+
+
+class AlreadyReadingError(StoreError):
+    """Another process is reading into this store. Two at once could leave a gap for good."""
 
 
 class SweepRefusedError(StoreError):
@@ -132,6 +155,12 @@ class Keyring:
         return hmac.new(self.pepper, _PEPPER_CHECK, hashlib.sha256).digest()
 
 
+def snowflake_now() -> int:
+    """The highest message ID that can exist by now."""
+    ms = int(datetime.now(UTC).timestamp() * 1000) - DISCORD_EPOCH_MS
+    return ((ms + 1) << 22) - 1
+
+
 def snowflake_time(snowflake: int) -> datetime:
     """When a Discord ID was made (the message's creation time)."""
     return datetime.fromtimestamp(((snowflake >> 22) + DISCORD_EPOCH_MS) / 1000, tz=UTC)
@@ -153,6 +182,28 @@ class ChannelSaved(Enum):
     STORED = "stored"
     DELETED = "deleted"  # the channel, or the thread's channel, was deleted: drop it for good
     PARENT_NOT_STORED = "parent not stored"  # save the thread's channel first, then try again
+
+
+class FileProblem(Enum):
+    """Why a file isn't stored."""
+
+    DELETED = "deleted"  # certainly; never asked for again
+    TOO_LARGE = "too_large"  # asked for again once the cap is raised
+    UNAVAILABLE = "unavailable"
+    WRONG_SIZE = "wrong_size"
+    NOT_STORED = "not_stored"  # fetched, but the file volume or the database refused it
+
+
+# How long to wait after the first, second … failed try; after the last, only when asked to.
+FILE_WAITS = (timedelta(hours=1), timedelta(days=1), timedelta(days=7), timedelta(days=30))
+
+
+@dataclass(frozen=True)
+class StoredChannel:
+    id: int
+    parent_id: int | None
+    is_thread: bool
+    listed: bool
 
 
 @dataclass(frozen=True)
@@ -399,6 +450,14 @@ class Archive:
             self._keys.clear()
             self._erasures_seen = count
 
+    def _written_while_out(self, author_id: int, when: datetime) -> bool:
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM rights.opt_out_periods WHERE author_hash = %s"
+            " AND %s BETWEEN opted_out_at AND opted_in_at)",
+            (self.keyring.author_hash(author_id), when),
+        ).fetchone()
+        return bool(row and row[0])
+
     def opt_out(self, author_id: int) -> None:
         """Stop archiving a member from now on. Waits for their writes already in flight."""
         with self._write():
@@ -410,9 +469,16 @@ class Archive:
         self._keys.pop(author_id, None)
 
     def opt_in(self, author_id: int) -> None:
-        """Archive a member again (an opt-out can be undone; an erasure can't)."""
+        """Archive a member again from now on (an opt-out can be undone; an erasure can't). What
+        they wrote while they were out is never read later."""
         with self._write():
             self._lock_member(author_id, exclusive=True)
+            self._execute(
+                "INSERT INTO rights.opt_out_periods (author_hash, opted_out_at, opted_in_at)"
+                " SELECT author_hash, opted_out_at, now() FROM rights.opt_outs"
+                " WHERE author_hash = %s ON CONFLICT DO NOTHING",
+                (self.keyring.author_hash(author_id),),
+            )
             self._execute(
                 "DELETE FROM rights.opt_outs WHERE author_hash = %s",
                 (self.keyring.author_hash(author_id),),
@@ -429,6 +495,10 @@ class Archive:
                     (author_id, self.keyring.author_hash(author_id)),
                 )
             ]
+            self._execute(
+                "DELETE FROM rights.opt_out_periods WHERE author_hash = %s",
+                (self.keyring.author_hash(author_id),),
+            )
         self._keys.pop(author_id, None)
         return self.sweep(paths)
 
@@ -555,8 +625,9 @@ class Archive:
 
     def _takes(self, msg: Message) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
-        and see whether they still take this message: not once one was deleted, and not when the
-        message is past the retention, because the next run would only remove it again."""
+        and see whether they still take this message. Not once one was deleted; not when the message
+        is past the retention, because the next run would only remove it again; and not when it was
+        posted while the channel was off the list or its author had opted out."""
         row = self._execute(
             "SELECT deleted_at IS NOT NULL, retention_days,"
             " CASE WHEN kind = 'thread' THEN parent_id END"
@@ -574,8 +645,90 @@ class Archive:
             ).fetchone()
         if row[0] or (parent and parent[0]):
             return False
+        gap = self._execute(
+            "SELECT 1 FROM capture_gaps WHERE channel_id = ANY(%s) AND after_id < %s"
+            " AND until_id >= %s LIMIT 1",
+            ([c for c in (msg.channel_id, row[2]) if c is not None], msg.id, msg.id),
+        ).fetchone()
+        if gap is not None or self._written_while_out(msg.author.id, msg.created_at):
+            return False
         cutoff = _cutoff(row[1], parent[1] if parent else None)
         return cutoff is None or msg.created_at >= cutoff
+
+    def stored_channels(self) -> list[StoredChannel]:
+        """Every stored channel and thread that isn't marked deleted."""
+        return [
+            StoredChannel(int(r[0]), r[1], bool(r[2]), bool(r[3]))
+            for r in self._execute(
+                "SELECT channel_id, parent_id, kind = 'thread', archived FROM channels"
+                " WHERE deleted_at IS NULL ORDER BY channel_id"
+            )
+        ]
+
+    def unlist(self, channel_id: int) -> None:
+        """Take a channel off the list by its ID alone, for one that can't be seen any more. A
+        thread's name goes too: nobody can say now whether the thread is private."""
+        with self._write():
+            self._execute(
+                "UPDATE channels SET archived = false, sealed_name = NULL, name_key_id = NULL,"
+                " owner_id = NULL WHERE channel_id = %s",
+                (channel_id,),
+            )
+
+    def relist(self, channel_id: int, now_id: int) -> bool:
+        """Call before a channel is put on the list. If it was read before and taken off, pass over
+        what was posted since: it is captured from ``now_id`` on. Returns whether that was so."""
+        with self._write():
+            row = self._execute(
+                "SELECT c.archived, u.newest_message_id, u.backfill_done FROM channels c"
+                " JOIN capture_cursors u USING (channel_id) WHERE c.channel_id = %s"
+                " FOR NO KEY UPDATE OF c",
+                (channel_id,),
+            ).fetchone()
+            if row is None or row[0] or (row[1] is None and not row[2]):
+                return False
+            after = int(row[1] or 0)
+            if now_id <= after:
+                return False
+            self._execute(
+                "INSERT INTO capture_gaps (channel_id, after_id, until_id) VALUES (%s, %s, %s)"
+                " ON CONFLICT (channel_id, after_id) DO UPDATE"
+                " SET until_id = greatest(capture_gaps.until_id, EXCLUDED.until_id)",
+                (channel_id, after, now_id),
+            )
+            self._execute(
+                "UPDATE capture_cursors SET newest_message_id = %s, updated_at = now()"
+                " WHERE channel_id = %s",
+                (now_id, channel_id),
+            )
+        return True
+
+    def read_passed_over(self, channel_id: int) -> bool:
+        """The operator asks for what was posted while the channel was off the list: the next run
+        reads it. Returns whether there was anything passed over."""
+        with self._write():
+            row = self._execute(
+                "WITH gone AS (DELETE FROM capture_gaps WHERE channel_id = %s RETURNING after_id)"
+                " SELECT min(after_id) FROM gone",
+                (channel_id,),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return False
+            self._execute(
+                "UPDATE capture_cursors SET newest_message_id = least(newest_message_id, %s)"
+                " WHERE channel_id = %s",
+                (row[0], channel_id),
+            )
+        return True
+
+    def claim_reading(self) -> None:
+        """Make this connection the only one that reads into the store, until it closes."""
+        row = self._execute("SELECT pg_try_advisory_lock(%s, 0)", (_READER_LOCK,)).fetchone()
+        if not (row and row[0]):
+            raise AlreadyReadingError("another process is reading into this store", retryable=True)
+
+    def release_reading(self) -> None:
+        self._execute("SELECT pg_advisory_unlock(%s, 0)", (_READER_LOCK,))
 
     def open_channels(self) -> list[int]:
         """Every stored channel and thread that isn't marked deleted, listed or not."""
@@ -983,21 +1136,83 @@ class Archive:
     def _file_fits(self, data: bytes, size: int | None) -> bool:
         return len(data) <= self.policy.max_attachment_bytes and size in (None, len(data))
 
+    def _put(self, sealed: bytes) -> tuple[str, bytes]:
+        try:
+            return self.blobs.put(sealed)
+        except OSError as exc:  # its text can name paths; the number says enough (28: disk full)
+            raise StoreError(f"the file volume refused a file (error {exc.errno})") from None
+
     def files_missing(
         self, channel_id: int, after: int = 0, limit: int = 100
     ) -> list[tuple[int, int]]:
-        """(message ID, attachment ID) of files whose bytes aren't stored and may still be, in
-        attachment order from ``after``. Files over the size cap aren't listed."""
+        """(message ID, attachment ID) of files to ask for now, in attachment order from ``after``:
+        not fetched yet, or due for another try, or too large under a smaller cap than today's."""
+        cap = self.policy.max_attachment_bytes
         return [
             (int(r[0]), int(r[1]))
             for r in self._execute(
                 "SELECT a.message_id, a.attachment_id FROM attachments a"
                 " JOIN messages m USING (message_id)"
-                " WHERE m.channel_id = %s AND a.blob_path IS NULL AND a.attachment_id > %s"
-                " AND coalesce(a.size_bytes, 0) <= %s ORDER BY a.attachment_id LIMIT %s",
-                (channel_id, after, self.policy.max_attachment_bytes, limit),
+                " WHERE m.channel_id = %s AND a.attachment_id > %s"
+                " AND coalesce(a.size_bytes, 0) <= %s"
+                " AND ((a.fetch_state = 'waiting' AND coalesce(a.fetch_next_at, now()) <= now())"
+                " OR (a.fetch_state = 'too_large' AND a.fetch_cap < %s))"
+                " ORDER BY a.attachment_id LIMIT %s",
+                (channel_id, after, cap, cap, limit),
             )
         ]
+
+    def author_of(self, message_id: int) -> int | None:
+        row = self._execute(
+            "SELECT author_id FROM messages WHERE message_id = %s", (message_id,)
+        ).fetchone()
+        return int(row[0]) if row else None
+
+    def file_failed(self, attachment_id: int, problem: FileProblem) -> None:
+        """Note why a file isn't stored, and when to ask again: later each time, then not at all.
+        A deleted file is never asked for again."""
+        with self._write():
+            row = self._execute(
+                "SELECT fetch_tries FROM attachments WHERE attachment_id = %s"
+                " AND fetch_state <> 'stored' FOR UPDATE",
+                (attachment_id,),
+            ).fetchone()
+            if row is None:
+                return
+            tries, wait, cap = int(row[0]) + 1, None, None
+            if problem is FileProblem.DELETED:
+                state = "gone"
+            elif problem is FileProblem.TOO_LARGE:
+                state, cap = "too_large", self.policy.max_attachment_bytes
+            elif tries > len(FILE_WAITS):
+                state = "given_up"
+            else:
+                state, wait = "waiting", FILE_WAITS[tries - 1]
+            self._execute(
+                "UPDATE attachments SET fetch_state = %s, fetch_reason = %s, fetch_tries = %s,"
+                " fetch_next_at = now() + %s, fetch_cap = %s WHERE attachment_id = %s",
+                (state, problem.value, tries, wait, cap, attachment_id),
+            )
+
+    def retry_files(self, channel_id: int) -> int:
+        """The operator asks again for the files that were given up; return how many."""
+        with self._write():
+            return self._execute(
+                "UPDATE attachments a SET fetch_state = 'waiting', fetch_tries = 0,"
+                " fetch_next_at = NULL FROM messages m WHERE m.message_id = a.message_id"
+                " AND m.channel_id = %s AND a.fetch_state IN ('waiting', 'given_up')",
+                (channel_id,),
+            ).rowcount
+
+    def file_counts(self) -> dict[str, int]:
+        """How many files aren't stored, by state."""
+        return {
+            str(r[0]): int(r[1])
+            for r in self._execute(
+                "SELECT fetch_state, count(*) FROM attachments WHERE fetch_state <> 'stored'"
+                " GROUP BY fetch_state ORDER BY fetch_state"
+            )
+        }
 
     def attach_file(self, message_id: int, attachment_id: int, data: bytes) -> bool:
         """Store the bytes of a file whose metadata is stored already; return whether they were.
@@ -1025,13 +1240,14 @@ class Archive:
             if row is None or not self._file_fits(data, row[0]):
                 return False
             key_id, data_key = self._author_key(author)
-            path, digest = self.blobs.put(
+            path, digest = self._put(
                 crypto.seal(data_key, data, f"attachment:{attachment_id}:blob".encode())
             )
             written.append(path)
             self._execute(
                 "UPDATE attachments SET key_id = %s, blob_path = %s, blob_sha256 = %s,"
-                " fetched_at = now() WHERE attachment_id = %s",
+                " fetched_at = now(), fetch_state = 'stored', fetch_reason = NULL,"
+                " fetch_next_at = NULL, fetch_cap = NULL WHERE attachment_id = %s",
                 (key_id, path, digest, attachment_id),
             )
         return True
@@ -1058,17 +1274,20 @@ class Archive:
             ),
             f"attachment:{att.id}:meta".encode(),
         )
+        cap = self.policy.max_attachment_bytes
+        large = att.size is not None and att.size > cap
         path: str | None = None
         digest: bytes | None = None
         if data is not None:
-            path, digest = self.blobs.put(
+            path, digest = self._put(
                 crypto.seal(key[1], data, f"attachment:{att.id}:blob".encode())
             )
             written.append(path)
         row = self._execute(
             "INSERT INTO attachments (attachment_id, message_id, key_id, sealed_meta, content_type,"
-            " size_bytes, width, height, blob_path, blob_sha256, fetched_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " size_bytes, width, height, blob_path, blob_sha256, fetched_at, fetch_state,"
+            " fetch_reason, fetch_cap)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (attachment_id) DO NOTHING RETURNING attachment_id",
             (
                 att.id,
@@ -1082,6 +1301,9 @@ class Archive:
                 path,
                 digest,
                 datetime.now(UTC) if path else None,
+                "stored" if path else "too_large" if large else "waiting",
+                "too_large" if large and not path else None,
+                cap if large and not path else None,
             ),
         ).fetchone()
         if row is None and path is not None:  # already stored: the new file isn't needed

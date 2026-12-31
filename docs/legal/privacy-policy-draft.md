@@ -24,6 +24,10 @@ From the channels the server's admins choose to archive, and only those:
 We don't collect messages from other channels, direct messages, messages posted by bots or webhooks,
 your server membership list, your presence or activity, or anything from other servers.
 
+If you leave the archive and then edit an older message, we don't keep your new words, and your old ones no
+longer appear anywhere. For that the archive notes that this message was changed, not when or how. If you come
+back and edit it once more, the newest version counts. [Owner: this rule is still being decided.]
+
 When someone mentions you, we store the mention as a code that only the archive can link to you, never
 your ID or name. If you erase your data, the archive no longer holds anything that links that code to
 you; only someone with both the archive's secret key and your Discord ID could work it out. Your words that

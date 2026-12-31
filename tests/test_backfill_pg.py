@@ -1012,10 +1012,11 @@ def test_an_edit_made_during_an_opt_out_is_never_stored(
     for msg in (stored, unread):
         server.edit(msg, "words from the opt-out", at=T0 + 90 * minute)
     start(server)
-    assert contents(archive, GENERAL) == {1: "from before"}
+    assert contents(archive, GENERAL) == {1: None}  # withheld: see test_withheld_pg
     new = server.edit(stored, "arrived late", at=T0 + 100 * minute)
     assert new.edited_at is not None
     assert not archive.save_edit(1, SAM, new.edited_at, new.payload(), set())
+    assert count(pg_conn, "SELECT count(*) FROM message_revisions") == 1
 
 
 def test_a_thread_started_during_an_opt_out_has_no_name(
@@ -1144,7 +1145,7 @@ def test_a_member_empties_a_message(archive: Archive, start: Runner) -> None:
     msg = server.post(message(1, attachments=(image(5001),)))
     archive.save_message(msg, "live", {5001: b"P" * 1024})
     server.edit(msg, "", keep=[])
-    start(server)
+    assert start(server).pages_read_twice == 1
     assert contents(archive, GENERAL) == {1: ""}
     assert archive.read_attachment(5001) is None
 

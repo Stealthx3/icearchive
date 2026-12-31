@@ -8,6 +8,10 @@ A member's own request works **at once**: leaving the archive and erasing their 
 wait at most for a write of that member already in progress. A book already published keeps what it has until
 its next edition. (The commands for members come with Phase 3.)
 
+A member who left the archive keeps what was stored before, unless they ask for it to be erased. If they **edit**
+one of those messages on Discord while they are out, the archive doesn't keep the new words and stops showing the
+old ones. After they come back, editing the message once more brings it back.
+
 ## Channels on and off the list
 
 `discord.channels` in the settings file is the list.
@@ -41,3 +45,8 @@ members' real messages aren't read before the check that finds such deletions ex
   nothing is removed.
 - **Discord's time**, which comes with its answers. Without it nothing is read. If it and this machine's clock
   are more than an hour apart, the run stops and says so: check the machine's clock.
+
+## Known limits
+
+- If the message content intent is switched off and on again within the moment in which one page is read, a
+  message may be stored empty. Discord's answers don't show it.

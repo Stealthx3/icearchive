@@ -132,8 +132,15 @@ too ([design](design/live-engine.md)).
   - [x] Nothing is read without the message content intent. A file counts as gone only after its message, read
         again, no longer lists it.
   - [x] If the intent is lost during a run, nothing is stored empty, and no cursor or gap passes it.
-- [ ] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
+- [x] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
       opt-out appears nowhere from then on.
+- [ ] Before any member's real message (its own PR): the archive backups' lifetime becomes a setting (35 days), and
+      a daily job deletes the marks of withheld messages that were removed longer ago than that plus a day.
+      Until then a mark can outlive its member's erasure. The privacy policy draft says how long it can stay.
+- [ ] The rights backup counts a new mark as a change; marks may be collected, for an hour at most.
+- [ ] From the test server: how many pages are read twice because of a blank message (`pages_read_twice` in the
+      report). If system messages such as "joined the server" make it nearly every page, tell by the message
+      type which ones are blank by nature, and ask only for the others.
 - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;
       an early edit of a message in a gap or an opt-out isn't kept.
 - [ ] Later: remember a refused message's ID; read the cursor again after claiming the reader's lock on a new
@@ -165,6 +172,10 @@ up correctly; a restart mid-backfill resumes without duplicates. **Gate:** owner
       their rows). Capture's exclusion check alone doesn't remove them. Capture refuses to start on a restored
       archive until the command has run; today `check_rights` accepts an old archive with the newest
       rights backup.
+  - [ ] Every channel owes a check afterwards. Until it is done, nothing of that channel is shown anywhere:
+        books, search and exports included. The restored rows can hold deleted and replaced words.
+  - [ ] An archive backup from before migration 0004 or 0005, beside a newer rights backup: their tables in
+        `rights` exist already, and the migration must neither fail nor empty them (0006 is written that way).
 - [ ] Backups in three streams (`docs/RAW-STORE.md`, *Backups*): the archive without the `keystore` and
       `rights` schemas (35-day retention), the keystore alone (7-day retention) and the rights schema
       alone (newest always kept); logical dumps only. Erasure
@@ -186,6 +197,7 @@ restore that backup with the newest rights backup. The member's rows and files a
 
 **Goal.** Yearly books from the raw store, with media and volumes, valid under EPUBCheck.
 
+- [ ] A withheld message (`read_message` says so) is shown like a removed one.
 - [ ] Glacier first, then Chat, Paperback, Yearbook, Transcript and Gallery.
 - [ ] Media inside the book; volumes when a year is too large [assumption: size threshold set here].
 - [ ] Redaction records rendered as placeholders, never as content.
@@ -219,6 +231,7 @@ restore that backup with the newest rights backup. The member's rows and files a
 
 **Goal.** Any member can download an available year.
 
+- [ ] A member's own export says which of their messages are withheld, and why.
 - [ ] A command that gives a member a year's book (link or file) once that year is published.
 - [ ] Rate-limited; logged without content.
 

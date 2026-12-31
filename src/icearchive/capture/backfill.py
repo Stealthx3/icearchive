@@ -101,6 +101,8 @@ class Report:
     steps_skipped: list[str] = field(default_factory=list)  # tried, failed, gone on without
     messages_refused: dict[int, int] = field(default_factory=dict)  # channel → how many
     files_missing: dict[str, int] = field(default_factory=dict)  # state → how many, in the store
+    # Pages that were read again because a message in them was blank; three more requests each.
+    pages_read_twice: int = 0
     # Not read, because the channel was off the list then (Discord's time). The operator can ask for
     # it to be read after all; until then every report names it.
     passed_over: list[Gap] = field(default_factory=list)
@@ -314,6 +316,7 @@ class Backfill:
         it: certainly blank, because the intent was there before and after this page was read."""
         page = await self._readable_page(history, channel_id, at)
         if any(m.is_blank for m in page):
+            self.report.pages_read_twice += 1
             await self._need_content()
             page = await self._readable_page(history, channel_id, at)
             if any(m.is_blank for m in page):

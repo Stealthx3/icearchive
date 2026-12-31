@@ -14,7 +14,7 @@ from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive, CommitUnknownError
 from icearchive.store.checks import Checks, CheckState
 from tests.breaking_proxy import BreakingProxy
-from tests.pg import KEYRING, Conn
+from tests.pg import KEYRING, Conn, count
 from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, SAM, T0, image, message
 from tests.test_withheld_pg import LATER, NEW, OLD, edited, marked, minutes, shown
 
@@ -471,3 +471,96 @@ def test_the_migration_owes_a_check_for_what_was_refused_before(
     (path,) = Path(archive_module.__file__).parent.glob("migrations/0009_*.sql")
     pg_conn.execute(path.read_text(encoding="utf-8").encode())
     assert owed(checks) == {GENERAL}
+
+
+# ---------- after a restore ----------
+
+UNCHECKED = {"withheld": True, "until_checked": True}
+
+
+def test_after_a_restore_a_channel_is_hidden_until_it_was_checked(
+    checks: Checks, pictured: Archive
+) -> None:
+    checks.restored()
+    assert owed(checks) == {GENERAL, MEDIA}
+    assert pictured.read_message(5) == pictured.read_message(2) == UNCHECKED
+    assert pictured.read_attachment(5001) is None
+    checks.begin(GENERAL)
+    checks.advance(GENERAL, 5)
+    assert pictured.read_message(5) == UNCHECKED  # not page by page
+    checks.finish(GENERAL)
+    assert shown(pictured, 5) == OLD
+    assert pictured.read_attachment(5001) == b"P" * 1024
+    assert pictured.read_message(2) == UNCHECKED  # each channel for itself
+
+
+def test_a_check_from_the_backup_starts_again(checks: Checks, archive: Archive) -> None:
+    """Going on from its old position would skip the newest messages."""
+    checks.owe([GENERAL])
+    checks.begin(GENERAL)
+    checks.advance(GENERAL, 1)
+    checks.owe([GENERAL])
+    checks.restored()
+    state = checks.state(GENERAL)
+    assert (state.running, state.before_id, state.covered_until) == (False, None, None)
+    assert state.owed_since is not None
+    assert checks.begin(GENERAL).before_id is None
+    assert checks.finish(GENERAL).owed_since is None
+    assert shown(archive) is not None
+
+
+def test_another_gap_does_not_hide_a_checked_channel(checks: Checks, archive: Archive) -> None:
+    """Hidden because of the restore, not because a check is owed."""
+    checks.restored()
+    checks.begin(GENERAL)
+    checks.owe([GENERAL])
+    assert checks.finish(GENERAL).owed_since is not None
+    assert shown(archive) is not None
+
+
+def test_an_unreadable_channel_stays_hidden(checks: Checks, archive: Archive) -> None:
+    checks.restored()
+    checks.unreadable(GENERAL)
+    assert archive.read_message(1) == UNCHECKED
+
+
+def test_a_thread_has_no_name_until_it_was_checked(checks: Checks, archive: Archive) -> None:
+    """Also one without a stored message: its name may have been changed since the backup."""
+    thread = Channel(77, GUILD, "a name", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    archive.save_channel(thread, True)
+    checks.restored()
+    assert archive.channel_name(77) is None
+    assert archive.channel_name(GENERAL) == "general"  # the admin's words, and no member's
+    checks.begin(77)
+    checks.finish(77)
+    assert archive.channel_name(77) == "a name"
+
+
+def test_what_is_stored_meanwhile_is_hidden_too(checks: Checks, archive: Archive) -> None:
+    checks.restored()
+    assert archive.save_message(message(6), "live")
+    assert archive.read_message(6) == UNCHECKED
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert shown(archive, 6) is not None
+
+
+def test_a_check_after_a_restore_lifts_no_mark(
+    checks: Checks, pictured: Archive, pg_conn: Conn
+) -> None:
+    marked(pictured, pg_conn, mid=5)
+    pictured.note_refused(GENERAL, [1], [])
+    checks.restored()
+    checks.begin(GENERAL)
+    checks.finish(GENERAL)
+    assert pictured.read_message(5) == {"withheld": True}
+    assert pictured.read_message(1) == HIDDEN
+
+
+def test_a_restore_is_noted_with_its_time_only(checks: Checks, pg_conn: Conn) -> None:
+    checks.restored()
+    assert count(pg_conn, "SELECT count(*) FROM restores") == 1
+    columns = pg_conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'restores'"
+    ).fetchall()
+    assert columns == [("restored_at",)]

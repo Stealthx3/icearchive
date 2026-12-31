@@ -530,3 +530,77 @@ def test_words_of_a_member_who_is_out_are_not_touched(
     assert not edit_event(stored, edited(NEW, minutes(60)))
     assert not stored.save_message(edited(NEW, minutes(61)), "backfill")
     assert shown(stored) is None
+
+
+# ---------- when a mark ends ----------
+
+
+def marks(conn: Conn) -> list[int]:
+    rows = conn.execute("SELECT message_id FROM rights.withheld ORDER BY 1").fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def removed_days_ago(conn: Conn, days: float) -> None:
+    conn.execute("UPDATE redactions SET redacted_at = now() - %s", (timedelta(days=days),))
+
+
+@pytest.mark.parametrize(("days", "left"), [(0, [1]), (35.9, [1]), (36.1, [])])
+def test_a_mark_ends_after_the_last_backup_with_its_message(
+    stored: Archive, pg_conn: Conn, days: float, left: list[int]
+) -> None:
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, days)
+    assert stored.expire_marks(35) == 1 - len(left)
+    assert marks(pg_conn) == left
+
+
+def test_backups_that_are_kept_longer(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 50)
+    assert stored.expire_marks(60) == 0
+    assert stored.expire_marks(35) == 1
+
+
+def test_the_mark_of_a_stored_message_never_ends(stored: Archive, pg_conn: Conn) -> None:
+    marked(stored, pg_conn)
+    pg_conn.execute("INSERT INTO restores VALUES (now() - interval '400 days')")
+    assert stored.expire_marks(35) == 0
+    assert stored.read_message(1) == {"withheld": True}
+
+
+def test_a_mark_that_outlived_an_erasure_ends(stored: Archive, pg_conn: Conn) -> None:
+    """Deleted first, erased then: nobody knows any more whose mark it is, so only time ends it."""
+    stored.opt_out(SAM.id)
+    edit_event(stored, edited(NEW, minutes(60)))
+    stored.delete_message(1, GENERAL)
+    stored.erase(SAM.id)
+    assert marks(pg_conn) == [1]
+    removed_days_ago(pg_conn, 36.1)
+    assert stored.expire_marks(35) == 1
+
+
+@pytest.mark.parametrize(("restored", "gone"), [(None, 0), (35.9, 0), (36.1, 1)])
+def test_a_mark_without_message_or_record(
+    stored: Archive, pg_conn: Conn, restored: float | None, gone: int
+) -> None:
+    """What a backup from before the message was stored leaves, beside the newest rights."""
+    marked(stored, pg_conn)
+    pg_conn.execute("DELETE FROM messages WHERE message_id = 1")
+    if restored is not None:
+        pg_conn.execute("INSERT INTO restores VALUES (now() - interval '400 days')")
+        pg_conn.execute(
+            "INSERT INTO restores VALUES (now() - %s::interval)", (timedelta(days=restored),)
+        )  # the last one counts
+    assert stored.expire_marks(35) == gone
+
+
+def test_a_threads_name_stays_hidden_after_the_mark(stored: Archive, pg_conn: Conn) -> None:
+    thread = Channel(1, GUILD, "the old words", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    stored.save_channel(thread, True)
+    marked(stored, pg_conn)
+    stored.delete_message(1, GENERAL)
+    removed_days_ago(pg_conn, 40)
+    assert stored.expire_marks(35) == 1
+    assert stored.channel_name(1) is None

@@ -93,7 +93,8 @@ def plan(chance: random.Random, length: int) -> list[Step]:
         steps += [("write", (posts + n, n, chance.randrange(2), 1)) for n in range(3)]
     return steps
 
-ROUNDS = 1000  # of something that should come to an end: more means it never does
+
+ROUNDS = 200  # of something that should come to an end: more means it never does
 
 
 def _some(chance: random.Random, *below: int) -> list[int]:

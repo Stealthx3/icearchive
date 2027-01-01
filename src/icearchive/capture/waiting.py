@@ -183,8 +183,8 @@ class Waiting:
             elif self._hand is task:
                 self._hand = None
 
-    def delete_in_parts(self, event: MessagesDeleted) -> None:
-        """A deletion of many is written like those of dropped events: some at a time."""
+    def only_numbers(self, event: MessagesDeleted | NotUnderstood) -> None:
+        """Write this one like a dropped event: some numbers at a time, before the next event."""
         with self._lock:
             self._give_up(event)
 
@@ -208,11 +208,15 @@ class Waiting:
         self._weight = self._size = 0
 
     def _give_up(self, event: Event) -> None:
-        """Keep the numbers only. If nothing but deletions waited, nothing is lost by that."""
+        """Keep the numbers only. Nothing is lost by that if the event held no more."""
         if isinstance(event, MessagesDeleted):
             for mid in event.message_ids:
                 self._note(self._deleted, mid, event.channel_id)
             self._lost |= event.incomplete
+            return
+        if isinstance(event, NotUnderstood) and event.message_ids:
+            for mid in event.message_ids:
+                self._note(self._changed, mid, event.channel_id or 0, 0)
             return
         self._lost = True
         if isinstance(event, MessageCreated | MessageEdited):
@@ -220,9 +224,6 @@ class Waiting:
         if isinstance(event, MessageEdited):  # a new one comes back with catching up
             m = event.message
             self._note(self._changed, m.id, m.channel_id, m.author.id)
-        elif isinstance(event, NotUnderstood):
-            for mid in event.message_ids:
-                self._note(self._changed, mid, event.channel_id or 0, 0)
 
     def _note(self, numbers: Numbers, *row: int) -> None:
         if not all(0 <= number <= _LARGEST for number in row):

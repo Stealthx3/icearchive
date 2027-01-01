@@ -247,9 +247,8 @@ class Writer:
         try:
             archive = self._ready()
             if self._owe:
-                Checks(archive).owe()
+                self._owe_all(archive)
                 self._owe = False
-                self.for_reader.catch_up = True
         except Exception as exc:
             return self._database_is_gone(exc)
         if retry:
@@ -340,17 +339,21 @@ class Writer:
         elif isinstance(task, Changed):
             self._note(archive, task.rows, Cause.DROPPED)
         elif isinstance(task, Lost):
-            Checks(archive).owe()
-            self.for_reader.catch_up = True
+            self._owe_all(archive)
         else:
             self._event(archive, task.event)
+
+    def _owe_all(self, archive: Archive) -> None:
+        """A channel with nothing in it owes no check, so catching up has to follow."""
+        Checks(archive).owe()
+        self.for_reader.catch_up = True
 
     def _event(self, archive: Archive, event: Event) -> None:
         if isinstance(event, MessageCreated | MessageEdited):
             self._message(archive, event.message)
         elif isinstance(event, MessagesDeleted):
             if len(event.message_ids) > AT_ONCE:
-                self.waiting.delete_in_parts(event)
+                self.waiting.only_numbers(event)
                 return
             for mid in event.message_ids:
                 archive.delete_message(mid, event.channel_id)
@@ -361,8 +364,7 @@ class Writer:
             for at in range(0, max(1, len(ids)), AT_ONCE):
                 self._unclear(archive, event.channel_id, ids[at : at + AT_ONCE])
         elif isinstance(event, Gap):
-            Checks(archive).owe()
-            self.for_reader.catch_up = True
+            self._owe_all(archive)
 
     def _message(self, archive: Archive, message: Message) -> None:
         try:
@@ -423,7 +425,7 @@ class Writer:
     def _give_up(self, archive: Archive, event: Event) -> None:
         """This event fails, the database doesn't."""
         if isinstance(event, MessagesDeleted):
-            self.waiting.delete_in_parts(event)  # one by one, if it must be
+            self.waiting.only_numbers(event)  # one by one, if it must be
         elif isinstance(event, MessageCreated | MessageEdited):
             m = event.message
             try:
@@ -431,9 +433,11 @@ class Writer:
             except StoreError as exc:
                 if not exc.refused:
                     raise
-                Checks(archive).owe()  # the number itself can't be one
-        else:  # it names something the store can't take, so it could be about anything
-            Checks(archive).owe()
+                self._owe_all(archive)  # the number itself can't be one
+        elif isinstance(event, NotUnderstood) and event.message_ids:
+            self.waiting.only_numbers(event)
+        else:
+            self._event(archive, event)  # it names none, so all there is to do is that
 
     def _one_by_one(self, archive: Archive, task: Deleted | Changed) -> float:
         """One of them is bad, not all. Each is written by itself."""

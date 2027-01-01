@@ -131,11 +131,13 @@ Each has a scenario, and a deliberate break that it notices (`tests/breaks.py`).
 
 ## 7. Accepted
 
+- Somebody who left writes while the newest messages of a channel are on their way for the first time. Their placeholder then
+  stands before those messages and not after them, until the channel is caught up or checked.
 - A member who is out deletes an old message on Discord: the placeholder stays until the channel is checked. Nothing tells
   which one it was.
 - A message of theirs is deleted here on request and was the channel's last: the placeholder stays until something newer is
   there and the channel is checked. The same if somebody who left also wrote there while the channel was off the list, as nothing
-  is read from that. At the request, the store can't tell whether somebody else's place is the same one. A check
+  is read from that; also if the placeholder was for a message further up, from when nothing in between was stored. At the request, the store can't tell whether somebody else's place is the same one. A check
   sees who wrote, but keeps a placeholder at the channel's end, because a message newer than Discord's answer could stand
   there. A count or a time would settle it. But a count or a time would say something about the person who left, and a
   placeholder that stands a little too long says nothing about anybody.

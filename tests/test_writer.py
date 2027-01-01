@@ -358,6 +358,31 @@ def test_if_its_number_can_t_be_noted_it_is_the_database(writer: Writer, store: 
     assert store.written() == [noted(1, Cause.NOT_WRITTEN)]
 
 
+def test_if_the_number_itself_is_refused(writer: Writer, store: Store) -> None:
+    """The message may be the first of its channel, which then owes no check."""
+    refused = StoreError("database error 22003", "22003", refused=True)
+    store.fails = {"save 1": refused, "unclear": refused}
+    writer.put(new(1))
+    drain(writer)
+    assert store.written() == ["owe"]
+    assert writer.for_reader.catch_up
+
+
+def test_what_nobody_understood_keeps_its_numbers(writer: Writer, store: Store) -> None:
+    store.fails = {"unclear": [RuntimeError("a mistake")]}
+    writer.put(NotUnderstood(GENERAL, (1, 2), True, "a field"))
+    writer.put(new(1))  # an older event that comes late
+    drain(writer)
+    assert store.written() == ["unclear 1 2 dropped", "save 1"]
+
+
+def test_what_names_nothing_is_tried_again(writer: Writer, store: Store) -> None:
+    store.fails = {"unclear": [RuntimeError("a mistake")]}
+    writer.put(NotUnderstood(GENERAL, (), True, "a field"))
+    drain(writer)
+    assert store.written() == ["unclear not_understood"]
+
+
 @pytest.mark.parametrize("error", [RuntimeError("a mistake"), LOCKED])
 def test_a_deletion_stays_one(writer: Writer, store: Store, clock: Clock, error: Exception) -> None:
     store.fails = {"delete 1": error}

@@ -254,6 +254,8 @@ class Edge:
     # when its author leaves, and what Discord wrote ("joined the server") leaves no placeholder.
     above: int | None = None
     said: int | None = None
+    # No placeholder is taken away after this entry in this reading: it could belong above.
+    keep: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1638,10 +1640,15 @@ class Archive:
 
         A placeholder is only taken away where Discord's answer was sure to know of everything: the
         entry after it is in the answer, too, or is older than it. So not as long as no entry was
-        read above it. And not beside a message nobody understands, which could be theirs."""
+        read above it. And not beside a message nobody understands, which could be theirs.
+
+        Nor if all entries down to it are newer than the question, as when a channel is read for the
+        first time. Somebody may have written since, above them all, and before them that was the
+        only place for it. If somebody who left is found further down, it was theirs."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
+        left = self._left_before_writing(stretch.messages)
         unsure = {*stretch.unclear, *not_taken}
         read = {m.id for m in stretch.messages}
         rows = self._execute(
@@ -1663,6 +1670,11 @@ class Archive:
         )
         if low == 0:
             known.insert(0, (0, True))  # the channel's beginning counts as an entry here
+        keep = edge.keep
+        if at is None and rows and not any(r[1] for r in rows):
+            keep = self._entry_before(channel_id, int(rows[0][0]))
+        if any(m.kind in SAID for m in stretch.messages if m.id in left - not_taken):
+            keep = None
         there: list[int] = []
         not_there: list[int] = []
         for n, (entry, _) in enumerate(known):
@@ -1692,7 +1704,7 @@ class Archive:
                 not_there.append(below)  # it stood there until something older was read
         self._execute(
             "DELETE FROM someone_wrote WHERE channel_id = %s AND after_id = ANY(%s)",
-            (channel_id, not_there),
+            (channel_id, [entry for entry in not_there if entry != keep]),
         )
         self._execute(
             "INSERT INTO someone_wrote SELECT %s::bigint, t.id FROM unnest(%s::bigint[]) AS t(id)"
@@ -1710,7 +1722,7 @@ class Archive:
                 kept.append(i)
         nearest = min(entries, default=edge.above)
         said = min((int(r[0]) for r in rows if r[2]), default=edge.said)
-        return Edge(low, someone_below, unsure_below, nearest, said), kept
+        return Edge(low, someone_below, unsure_below, nearest, said, keep), kept
 
     def _may_be_remembered(self, channel_id: int, messages: Sequence[Message]) -> list[int]:
         """Inside a write: which of these can be the place where reading goes on. Entries, because

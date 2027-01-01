@@ -188,6 +188,7 @@ BREAKS = {
         "SET returned_at = coalesce(%s - interval '1 year', now())",
     ),
     "a restore brings them back": (C, "        a.remove_who_left()\n", ""),
+    "their place goes with the first page": (A, "if entry != keep]", "]"),
     "a thread's name stays": (
         M,
         "    UPDATE channels c SET sealed_name = NULL, name_key_id = NULL\n"
@@ -208,8 +209,8 @@ WRITER_BREAKS = {
     "who left is still there when it writes": (W, "archive.remove_who_left()", "pass"),
     "a gap owes nothing": (
         W,
-        "        elif isinstance(event, Gap):\n            Checks(archive).owe()\n",
-        "        elif isinstance(event, Gap):\n",
+        "        elif isinstance(event, Gap):\n            self._owe_all(archive)\n",
+        "        elif isinstance(event, Gap):\n            pass\n",
     ),
     "a gap before the deletions": (
         Q,
@@ -255,6 +256,18 @@ WRITER_BREAKS = {
         W,
         "            self._give_up(archive, task.event)\n",
         "            pass\n",
+    ),
+    "no catching up where nothing is stored": (
+        W,
+        "        Checks(archive).owe()\n        self.for_reader.catch_up = True\n",
+        "        Checks(archive).owe()\n",
+    ),
+    "nobody understood it, and its number is lost": (
+        W,
+        "        elif isinstance(event, NotUnderstood) and event.message_ids:\n"
+        "            self.waiting.only_numbers(event)\n",
+        "        elif isinstance(event, NotUnderstood) and event.message_ids:\n"
+        "            self._owe_all(archive)\n",
     ),
     "markers end too early": (W, "return not self.waiting.too_old()", "return True"),
     "a text waits for ever": (

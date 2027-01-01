@@ -75,7 +75,7 @@ class Watched(Archive):
     world: WriterWorld
 
     @contextmanager
-    def may_fail(self) -> Iterator[None]:
+    def may_fail(self, noting: Sequence[int] = ()) -> Iterator[None]:
         fault = self.world.faults.pop(0) if self.world.faults else ""
         if fault:
             self.world.note(f"the writer's next write fails: {fault}")
@@ -86,6 +86,7 @@ class Watched(Archive):
         if fault == "locked":
             raise StoreError("database error 55P03", "55P03", retryable=True)
         if fault == "refused":
+            self.world.could_not_note(noting)
             raise StoreError("database error 22P05", "22P05", refused=True)
         if fault == "a mistake":
             raise RuntimeError("a mistake")
@@ -135,7 +136,7 @@ class WatchedChecks(Checks):
     ) -> bool:
         if not isinstance(self._archive, Watched):
             return super().unclear(channel_id, message_ids, cause, more, authors)
-        with self._archive.may_fail():
+        with self._archive.may_fail(message_ids if cause is Cause.NOT_WRITTEN else ()):
             known = super().unclear(channel_id, message_ids, cause, more, authors)
             for mid in message_ids:
                 self._archive.world.was_unclear(mid, cause)
@@ -148,6 +149,7 @@ class WriterWorld(World):
         self.clock = Clock()
         self.put: list[tuple[str, Post, int]] = []  # events the writer was given
         self.saved: set[tuple[int, int]] = set()  # post and version
+        self.by_check_only: set[int] = set()  # channels that must owe a check now
         self._connect = connect
         self._connections: list[Conn] = []
         super().__init__(archive, conn)
@@ -160,6 +162,7 @@ class WriterWorld(World):
     def _new_writer(self) -> Writer:
         self.put.clear()
         self.saved.clear()
+        self.by_check_only.clear()
         return Writer(self._open, Waiting(self.clock, max_events=8), self.clock)
 
     def _open(self) -> Archive:
@@ -244,7 +247,11 @@ class WriterWorld(World):
 
     def _learn_what_is_owed(self) -> None:
         checks = Checks(self.archive)
-        self.needs_check |= {c for c in CHANNELS if checks.state(c).owed_since is not None}
+        owed = {c for c in CHANNELS if checks.state(c).owed_since is not None}
+        for channel in self.by_check_only - owed:
+            assert not self._entries(channel), f"{CHANNELS[channel]} owes no check"
+        self.by_check_only.clear()
+        self.needs_check |= owed
 
     def catch_up_events(self) -> None:
         super().catch_up_events()
@@ -324,13 +331,20 @@ class WriterWorld(World):
         self.note(f"the writer deletes message {post.number}")
         judge.told_deleted(post)
 
+    def could_not_note(self, message_ids: Sequence[int]) -> None:
+        """The database refuses even the number, so the writer owes every check instead."""
+        for post in map(self._post, message_ids):
+            self.by_check_only.add(self.ids[post.number][1])
+            if post.allowed >= 0:
+                self.saved |= {(post.number, v) for _, p, v in self.put if p is post}
+
     def was_unclear(self, message_id: int, cause: Cause) -> None:
         """What the store was told is only that there is something newer: at most the last that came
         here."""
         post = self._post(message_id)
         channel = self.ids[post.number][1]
         came = [(kind, v) for kind, p, v in self.put if p is post]
-        deletion = cause is Cause.NOT_UNDERSTOOD and "malformed deletion" in {k for k, _ in came}
+        deletion = "malformed deletion" in {k for k, _ in came}
         self.note(f"the writer notes message {post.number}: {cause.value}")
         if judge.noted_nowhere(post, channel in self.listed):
             self.needs_check.add(channel)

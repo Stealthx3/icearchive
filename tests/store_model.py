@@ -244,10 +244,12 @@ def places_at_the_end(
     a message there, or was told of it while it took it. And if it can't know that the reason is
     gone: that message was deleted on Discord; or it was deleted here on request, and nothing newer
     stands in the channel, or something from a gap stands beside it, of which reading says nothing.
-    What was posted in a gap is no reason itself."""
+    What was posted in a gap is no reason itself. But beside it a placeholder may also stand for
+    somebody further up, from when nothing was stored in between."""
     must: set[int] = set()
     reason: set[int] = set()
     unknown: set[int] = {max(entries, default=0)}
+    beside_a_gap: set[int] = set()
     for message_id, post in posts:
         if not post.someone:
             continue
@@ -258,4 +260,8 @@ def places_at_the_end(
             reason.add(after)
         if not post.removed_here and (post.passed_over or post.reason):
             unknown.add(after)
-    return must, must | (reason & unknown)
+        if post.passed_over and not post.removed_here:
+            beside_a_gap.add(after)
+    return must, must | (reason & unknown) | {
+        e for e in beside_a_gap if e <= max(reason, default=-1)
+    }

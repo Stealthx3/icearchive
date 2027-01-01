@@ -287,6 +287,61 @@ def test_no_placeholder_for_what_was_posted_in_a_gap(
     assert world.archive.places(GENERAL) == []
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+def test_they_write_while_the_first_page_is_on_its_way(
+    world: World, sam: Member, robin: Member, deleted: bool
+) -> None:
+    """The page doesn't have their message, so it can't tell what the placeholder stands for."""
+    first = world.write(robin, GENERAL)
+    world.events.clear()
+    if deleted:  # what the page brings then is only the record of it
+        world.wait()
+    world.ask_page(GENERAL)
+    if deleted:
+        world.delete(first)
+        world.deliver()
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.settle()
+
+
+def test_they_wrote_before_the_first_page(world: World, sam: Member, robin: Member) -> None:
+    """Then the page has it, and the placeholder moves there at once."""
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    for _ in range(AT_ONCE + 1):
+        world.write(robin, GENERAL)
+    theirs = world.events.popleft()
+    world.events.clear()
+    world.events.append(theirs)
+    world.deliver()
+    world.ask_page(GENERAL)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == [0]
+    world.settle()
+
+
+def test_a_placeholder_for_somebody_further_up(
+    world: World, sam: Member, robin: Member, alex: Member
+) -> None:
+    """Nothing was stored yet between what Robin wrote in the gap and what Sam wrote after it."""
+    world.put_on_list(GENERAL, False)
+    world.write(robin, GENERAL)
+    world.events.clear()
+    world.opt_out(robin)
+    world.put_on_list(GENERAL, True)
+    world.opt_out(sam)
+    between = world.write(alex, GENERAL)
+    world.write(sam, GENERAL)
+    world.events.popleft()
+    world.deliver()
+    world.ask_page(GENERAL)
+    world.catch_up()
+    assert between.taken >= 0
+    world.settle()
+
+
 def test_a_placeholder_beside_what_was_posted_in_a_gap(world: World, sam: Member) -> None:
     """The one it stood for is deleted here on request. What Sam wrote in the gap could be another
     reason, as far as the archive can tell, so it stays."""

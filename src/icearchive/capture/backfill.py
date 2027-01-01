@@ -24,9 +24,9 @@ a run reads. So a page with a blank message counts only if the intent was there 
 it was read. If it is missing, the run ends, and the cursor stays in front of the page.
 
 **One message in an unexpected shape doesn't stop a channel.** It is counted and passed, and its ID
-is stored in the step that moves the cursor; every report names it until it was read properly. If it is
-the newest one, every run reads it again, and it no longer counts for what follows. With
-three on one page, or in a row across pages and channels, Discord's format has rather changed: the
+is stored in the step that moves the cursor; every report names it until it was read properly. If it
+is the newest one, every run reads it again. With three on one page, or three new ones in a row
+across pages and channels, Discord's format has rather changed: the
 channel stops in front of that page, and the next channel goes on.
 
 **Only a certain deletion removes anything:** gone from its own history *and* missing from a fresh

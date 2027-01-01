@@ -216,15 +216,15 @@ class Reader:
         if not stop_at_malformed:
             return page, read_at
         malformed = [m for m in page if isinstance(m, Malformed)]
-        # Passed in an earlier run, but not as a place to go on from, so they come again. They say
-        # nothing new about Discord's format.
+        # One that was noted before may have been passed by an earlier run, but isn't a place to go
+        # on from, so it comes again. In a row across channels it says nothing new.
         known = await self._store(Archive.refused_messages) if malformed else {}
         news = [m for m in page if m.id not in known.get(channel_id, ())]
         longest = 0
         for one in news:
             row = self._malformed_in_a_row + 1 if isinstance(one, Malformed) else 0
             self._malformed_in_a_row, longest = row, max(longest, row)
-        if max(sum(isinstance(m, Malformed) for m in news), longest) > MAX_MALFORMED:
+        if max(len(malformed), longest) > MAX_MALFORMED:
             for message in malformed:
                 self._not_understood(channel_id, message)
             # Reading stops here, but a stored one among them has a newer version all the same.

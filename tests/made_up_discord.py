@@ -431,7 +431,8 @@ class World:
 
     def _save_name(self, post: Post, name: str) -> None:
         message_id, channel = self.ids[post.number]
-        owner = PEOPLE["Robin"].id
+        assert post.owner is not None
+        owner = PEOPLE[post.owner.name].id
         thread = Channel(message_id, GUILD, name, "thread", channel, private=False, owner_id=owner)
         self.note(f"it writes the name of the thread of message {post.number}: {name!r}")
         self.archive.save_channel(thread, archived=True)

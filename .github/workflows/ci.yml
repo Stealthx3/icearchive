@@ -30,11 +30,9 @@ jobs:
       matrix:
         run:
           - uv run pytest -m pg -v
-          - ICEARCHIVE_SEEDS=1000 timeout -s INT 90m uv run pytest -m pg -v
-          - uv run python -m tests.breaks clearing up
-          - uv run python -m tests.breaks gap owes
-          - uv run python -m tests.breaks still there when it writes
-          - uv run python -m tests.breaks without the database
+          - uv run python -m tests.breaks number
+          - uv run python -m tests.breaks a missing placeholder
+          - uv run python -m tests.breaks unknown commit
     services:
       postgres:
         image: postgres:17

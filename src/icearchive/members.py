@@ -13,7 +13,6 @@ import re
 import sys
 import warnings
 from collections.abc import Callable
-from datetime import datetime
 
 from icearchive.store.archive import Archive, CommitUnknownError, MemberState, StoreError
 
@@ -62,10 +61,6 @@ def _number(n: int, what: str) -> str:
     return f"{n} {what}" if n == 1 else f"{n} {what}s"
 
 
-def _time(when: datetime) -> str:
-    return f"{when:%Y-%m-%d %H:%M} UTC"
-
-
 def _show(state: MemberState) -> None:
     """What is stored. If that is nothing, the ID may be a typing error, so ask."""
     if state.messages and state.first and state.last:
@@ -79,20 +74,50 @@ def _show(state: MemberState) -> None:
         raise StoppedError("not confirmed")
 
 
+_WHAT_LEAVING_MEANS = """\
+Everything the archive has from this member is deleted: messages, files, names and profile.
+This can't be undone, not even if they come back later.
+Where they wrote something, now or later, the archive only shows: "Someone wrote something here."
+What can't be removed: their words where others typed or quoted them, their name where somebody
+typed it out, and books or copies that already exist. People who were there may still know or guess
+who wrote something."""
+
+
 def stop(archive: Archive, backup_days: int) -> None:
+    _leave(archive, backup_days, for_good=False)
+
+
+def erase(archive: Archive, backup_days: int) -> None:
+    _leave(archive, backup_days, for_good=True)
+
+
+def _leave(archive: Archive, backup_days: int, for_good: bool) -> None:
+    if not archive.sees_its_files():  # or theirs would be forgotten, and stay on the volume
+        raise StoppedError(
+            "none of the archive's files are here, so the member's couldn't be deleted."
+            " With Docker, use the bot's container; no other one has the file volume"
+        )
     member = _member_id(archive)
-    _again(member, "Once more: ")
     state = archive.member(member)
-    if state.erased:
-        raise StoppedError("this member was erased, so nothing of theirs is archived")
-    if state.out_since:
-        print(f"OK already out, since {_time(state.out_since)}.")
+    if not state.messages and (state.erased or (state.out and not for_good)):
+        archive.sweep()
+        print("OK already erased." if state.erased else "OK already out.")
+        _files_left(archive)
         return
     _show(state)
-    archive.opt_out(member)
-    print("OK nothing new of this member is archived from now on. What is stored stays.")
-    print("If they edit a stored message on Discord, its old words aren't shown any more.")
+    print(_WHAT_LEAVING_MEANS)
+    print("And they can't come back." if for_good else "They can come back: `icearchive start`.")
+    _again(member, "To go on, enter the member's ID once more: ")
+    if for_good:
+        archive.erase(member)
+    else:
+        archive.opt_out(member)
+    print("OK erased." if for_good else "OK this member is out, and everything of theirs is gone.")
+    _files_left(archive)
+    print(f"Archive backups from before now still hold their data, for up to {backup_days} days.")
     print(_RIGHTS_BACKUP)
+    archive.forget_mentions()
+    print("OK where others mentioned them, the archive says someone.")
 
 
 def start(archive: Archive, backup_days: int) -> None:
@@ -101,36 +126,12 @@ def start(archive: Archive, backup_days: int) -> None:
     state = archive.member(member)
     if state.erased:
         raise StoppedError("this member was erased, and that can't be undone")
-    if not state.out_since:
+    if not state.out:
         print("OK this member isn't out, so there was nothing to do.")
         return
     archive.opt_in(member)
     print("OK this member is archived again from now on.")
-    print(f"What they wrote since {_time(state.out_since)} is never read.")
-    print(_RIGHTS_BACKUP)
-
-
-def erase(archive: Archive, backup_days: int) -> None:
-    if not archive.sees_its_files():  # or theirs would be forgotten, and stay on the volume
-        raise StoppedError(
-            "none of the archive's files are here, so the member's couldn't be deleted."
-            " With Docker, use the bot's container; no other one has the file volume"
-        )
-    member = _member_id(archive)
-    state = archive.member(member)
-    if state.erased and not state.messages:
-        archive.sweep()
-        print("OK already erased.")
-        _files_left(archive)
-        return
-    _show(state)
-    print("Erasing removes all of it and stops archiving this member. It can't be undone.")
-    print("Books that are already published keep what they have until their next edition.")
-    _again(member, "To erase, enter the member's ID once more: ")
-    archive.erase(member)
-    print("OK erased.")
-    _files_left(archive)
-    print(f"Archive backups from before now still hold their data, for up to {backup_days} days.")
+    print("What they wrote before stays removed, and is never read again.")
     print(_RIGHTS_BACKUP)
 
 

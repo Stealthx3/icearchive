@@ -8,10 +8,7 @@ from __future__ import annotations
 
 import os
 import random
-import time
 from collections import Counter
-from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,7 +19,7 @@ from icearchive.store.archive import Archive
 from tests.made_up_discord import Step, World, plan, shorten
 from tests.pg import TEST_DSN, Conn, empty_database, new_archive
 from tests.store_model import Member, Post
-from tests.synthetic import GENERAL
+from tests.synthetic import GENERAL, MEDIA, SAM
 
 pytestmark = pytest.mark.pg
 
@@ -47,6 +44,11 @@ def sam(world: World) -> Member:
 @pytest.fixture
 def robin(world: World) -> Member:
     return world.members[1]
+
+
+@pytest.fixture
+def alex(world: World) -> Member:
+    return world.members[2]
 
 
 def play(steps: list[Step], root: Path) -> tuple[str | None, World]:
@@ -90,18 +92,16 @@ def test_the_seeds_reach_every_case() -> None:
         "deleted",
         "deleted before it was stored",
         "not understood",
-        "an edit against a wish",
+        "an event of somebody who left",
+        "a placeholder in the end",
         "hidden",
         "restored",
         "a thread with its name",
         "a thread without its name",
         "shown in the end",
-        "shown again after a wish",
-        "a name that a wish hides",
         "a name beside words nobody understood",
         "a name shown in the end",
         "a name must be gone",
-        "words redacted",
     ):
         assert _reached[case] >= len(SEEDS) / 4, (case, _reached)
 
@@ -175,80 +175,6 @@ def test_an_event_from_before_the_opt_out(world: World, sam: Member) -> None:
     assert world.archive.read_message(world.ids[post.number][0]) is None
 
 
-def test_written_while_out_and_edited_after(world: World, sam: Member, robin: Member) -> None:
-    """Never let in, so no mark. A thread named after it says what Sam wrote as a member again."""
-    world.write(robin, GENERAL)
-    world.opt_out(sam)
-    post = world.write(sam, GENERAL)
-    world.opt_in(sam)
-    world.edit(post)
-    world.catch_up()
-    world.rename(post, post.versions[1].words)
-    world.read_name(post)
-    world.opt_out(sam)
-    world.edit(post)
-    world.settle()
-
-
-def test_a_deletion_before_an_answer_with_an_edit_while_out(
-    world: World, sam: Member, robin: Member
-) -> None:
-    post = world.write(sam, GENERAL)
-    world.write(robin, GENERAL)
-    world.catch_up()
-    world.rename(post, post.versions[0].words)
-    world.read_name(post)
-    world.opt_out(sam)
-    world.edit(post)
-    world.events.clear()
-    world.wait()
-    world.ask_page(GENERAL)
-    world.delete(post)
-    world.deliver()
-    world.settle()
-
-
-def test_an_edit_of_an_erased_member_leaves_no_note(world: World, sam: Member) -> None:
-    post = world.write(sam, GENERAL)
-    world.events.clear()
-    world.wait()
-    world.ask_page(GENERAL)
-    world.erase(sam)
-    world.edit(post)
-    world.catch_up()
-    assert _wishes(world) == world.archive.refused_messages() == {}
-    world.edit(post)
-    world.wait()
-    world.ask_one(post)
-    assert world.archive.refused_messages() == {}
-    world.settle()
-
-
-def test_an_edit_while_out_that_arrives_after_the_opt_in(world: World, sam: Member) -> None:
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.opt_out(sam)
-    world.edit(post)
-    world.opt_in(sam)
-    world.deliver()
-    world.edit(post)
-    world.settle()
-
-
-def test_an_older_edit_that_arrives_after_the_opt_in(world: World, sam: Member) -> None:
-    """Written before the opt-out, so no wish keeps it out. But Sam replaced it, too."""
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.edit(post)
-    world.opt_out(sam)
-    world.edit(post)
-    world.wait()
-    world.ask_one(post)
-    world.opt_in(sam)
-    world.deliver()
-    world.settle()
-
-
 def test_an_erasure_before_the_event_is_written(world: World, sam: Member) -> None:
     post = world.write(sam, GENERAL)
     world.deliver()
@@ -278,51 +204,6 @@ def test_a_restore_of_replaced_and_deleted_words(world: World, sam: Member) -> N
     world.deliver()
     world.restore()
     world.settle()
-
-
-def test_a_thread_named_after_words_that_were_replaced(
-    world: World, sam: Member, robin: Member
-) -> None:
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.write(robin, GENERAL)  # the thread's owner has to be known
-    world.deliver()
-    world.rename(post, post.versions[0].words)
-    world.read_name(post)
-    assert world.archive.channel_name(world.ids[post.number][0]) == post.versions[0].words
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.read_name(post)
-    world.opt_in(sam)
-    world.edit(post)  # the mark goes, but not what the name says
-    world.deliver()
-    world.read_name(post)
-    assert world.archive.channel_name(world.ids[post.number][0]) is None
-    world.rename(post, "something else")
-    world.read_name(post)
-    assert world.archive.channel_name(world.ids[post.number][0]) == "something else"
-
-
-def test_a_restore_of_a_hidden_name_whose_mark_is_gone(
-    world: World, sam: Member, robin: Member
-) -> None:
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.write(robin, GENERAL)
-    world.deliver()
-    world.rename(post, post.versions[0].words)
-    world.read_name(post)
-    world.backup()
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.opt_in(sam)
-    world.edit(post)
-    world.deliver()
-    world.restore()
-    world.settle()
-    world.check_names()
 
 
 def _named(world: World, member: Member, robin: Member) -> Post:
@@ -365,26 +246,7 @@ def test_a_name_after_a_restore(world: World, sam: Member, robin: Member) -> Non
     world.restore()
     assert _name(world, post) is None
     world.settle()
-    assert _name(world, post) == "the last name"
-
-
-def test_a_thread_first_saved_after_the_mark_was_lifted(
-    world: World, sam: Member, robin: Member
-) -> None:
-    """The accepted limit. If this fails, it is gone, and the judge should forget it, too."""
-    post = world.write(sam, GENERAL)
-    world.write(robin, GENERAL)
-    world.catch_up()
-    world.rename(post, post.versions[0].words)
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.opt_in(sam)
-    world.edit(post)
-    world.deliver()
-    world.read_name(post)
     assert _name(world, post) == post.versions[0].words
-    world.settle()
 
 
 def test_what_is_stored_off_the_list(world: World, sam: Member) -> None:
@@ -394,29 +256,6 @@ def test_what_is_stored_off_the_list(world: World, sam: Member) -> None:
     world.put_on_list(GENERAL, False)
     world.edit(kept)
     world.delete(gone)
-    world.settle()
-
-
-def test_an_edit_while_out_and_a_page_on_its_way(world: World, sam: Member) -> None:
-    post = world.write(sam, GENERAL)
-    world.events.clear()
-    world.wait()
-    world.ask_page(GENERAL)
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.opt_in(sam)
-    world.settle()
-
-
-def test_an_edit_while_out_that_is_read_before_the_first_event(world: World, sam: Member) -> None:
-    """Found by the random steps. The reader is told of the edit while the first event waits."""
-    post = world.write(sam, GENERAL)
-    world.opt_out(sam)
-    world.edit(post)
-    world.opt_in(sam)
-    world.wait()
-    world.ask_one(post)
     world.settle()
 
 
@@ -453,53 +292,12 @@ def test_a_deletion_nobody_understands(world: World, sam: Member) -> None:
     world.settle()
 
 
-def test_a_rename_the_archive_had_not_noticed(world: World, sam: Member, robin: Member) -> None:
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.write(robin, GENERAL)
-    world.deliver()
-    world.rename(post, "plan")
-    world.read_name(post)
-    world.rename(post, post.versions[0].words)
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.read_name(post)
-    world.opt_in(sam)
-    world.edit(post)  # the mark goes
-    world.deliver()
-
-
 def test_a_new_message_off_the_list(world: World, sam: Member) -> None:
     world.put_on_list(GENERAL, False)
     post = world.write(sam, GENERAL)
     world.deliver()
     assert world.archive.read_message(world.ids[post.number][0]) is None
     assert world.archive.refused_messages() == {}
-
-
-def test_a_list_of_names_from_before_the_mark(world: World, sam: Member, robin: Member) -> None:
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.write(robin, GENERAL)
-    world.deliver()
-    world.rename(post, "plan")
-    world.read_name(post)
-    world.rename(post, post.versions[0].words)
-    world.ask_names()
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.write_names()
-    assert _name(world, post) is None
-    world.opt_in(sam)
-    world.edit(post)
-    world.deliver()
-    world.read_name(post)
-    assert _name(world, post) is None
-    world.rename(post, "something else")
-    world.read_name(post)
-    assert _name(world, post) == "something else"
 
 
 def test_deleted_on_request_and_restored(world: World, sam: Member, robin: Member) -> None:
@@ -529,185 +327,6 @@ def test_deleted_on_request_before_its_page_is_written(world: World, sam: Member
     world.settle()
 
 
-def _wishes(world: World) -> dict[int, tuple[int, ...]]:
-    rows = world.conn.execute("SELECT message_id FROM kept_out_edits").fetchall()
-    return {int(message_id): () for (message_id,) in rows}
-
-
-def test_a_note_of_a_kept_out_edit_ends(world: World, sam: Member) -> None:
-    """And it is in no backup."""
-    post, gone = world.write(sam, GENERAL), world.write(sam, GENERAL)
-    world.events.clear()
-    world.opt_out(sam)
-    world.edit(post)
-    world.edit(gone)
-    world.catch_up()
-    world.backup()
-    row = world.conn.execute("SELECT count(*) FROM saved.kept_out_edits").fetchone()
-    assert row == (0,)
-    assert set(_wishes(world)) == {world.ids[p.number][0] for p in (post, gone)}
-    world.delete(gone)
-    world.catch_up()
-    assert set(_wishes(world)) == {world.ids[post.number][0]}
-    assert world.archive.expire_early() == 0
-    assert world.archive.expire_early(timedelta(0)) == 2  # the note, and the early deletion
-    assert _wishes(world) == {}
-
-
-# ---------- redacted for good: an edit while its member is out ----------
-
-
-def _redacted(world: World, member: Member) -> Post:
-    post = world.write(member, GENERAL, with_file=True)
-    world.catch_up()
-    world.fetch_files()
-    assert world._count_words(post) == 2
-    world.opt_out(member)
-    world.edit(post)
-    world.deliver()
-    return post
-
-
-def test_old_words_are_removed_and_the_message_stays(world: World, sam: Member) -> None:
-    post = _redacted(world, sam)
-    message_id = world.ids[post.number][0]
-    assert world._count_words(post) == 0
-    assert world.archive.read_message(message_id) == {"withheld": True}
-    assert world.archive.stored_ids(GENERAL) == [message_id]
-    world.opt_in(sam)
-    world.ask_page(GENERAL)
-    world.catch_up()
-    assert world._count_words(post) == 0  # it was written while Sam was out
-    world.edit(post)
-    world.settle()
-    assert world._shown(post) == post.versions[2].words
-
-
-def test_what_replaced_nothing_removes_nothing(world: World, sam: Member) -> None:
-    """Discord tells of link previews, pins and flags too, with the edit time as it was."""
-    plain = world.write(sam, GENERAL, with_file=True)
-    edited = world.write(sam, GENERAL, with_file=True)
-    world.edit(edited)
-    world.catch_up()
-    world.fetch_files()
-    world.opt_out(sam)
-    for event in list(world.delivered):
-        world._deliver(*event)
-    world.wait()
-    world.ask_page(GENERAL)
-    world.catch_up()
-    assert world._count_words(plain) == world._count_words(edited) == 2
-    world.opt_in(sam)
-    world.settle()
-
-
-def test_a_newer_time_with_the_same_words_removes_nothing(world: World, sam: Member) -> None:
-    """Perhaps a moderator switched the link previews off, and Discord counts that as an edit."""
-    post = world.write(sam, GENERAL, with_file=True)
-    world.catch_up()
-    world.fetch_files()
-    world.opt_out(sam)
-    touched = replace(world.message(post, 0), edited_at=world.tick(), embeds=({"title": "x"},))
-    for read_at in (None, world.archive.now()):
-        world.archive.save_message(touched, "live", content_known=True, read_at=read_at)
-    assert world._count_words(post) == 2
-    assert world._shown(post) == post.versions[0].words
-    for other in (
-        replace(touched, content="", attachments=()),  # the bot can't see it, so nobody can tell
-        replace(touched, attachments=()),
-    ):
-        world.archive.save_message(other, "live", content_known=other.content != "")
-        assert world._shown(post) is None
-        assert world._count_words(post) == (0 if other.content else 2)
-
-
-def test_an_edit_nobody_understands_removes_nothing(world: World, sam: Member) -> None:
-    """Perhaps it was none. Discord is asked, and then it counts."""
-    post = world.write(sam, GENERAL)
-    world.deliver()
-    world.opt_out(sam)
-    world.edit(post, understood=False)
-    world.deliver()
-    assert world._shown(post) is None
-    assert world._count_words(post) == 1
-    world.wait()
-    world.ask_one(post)
-    assert world._count_words(post) == 0
-    world.settle()
-
-
-def test_a_file_that_arrives_after_the_words_are_gone(world: World, sam: Member) -> None:
-    post = world.write(sam, GENERAL, with_file=True)
-    world.deliver()
-    world.move_file()
-    assert world.download is not None
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.move_file()
-    assert world._count_words(post) == 0
-    assert world.seen["a file came too late"] == 1
-    world.settle()
-
-
-def test_a_restore_of_redacted_words(world: World, sam: Member) -> None:
-    post = world.write(sam, GENERAL, with_file=True)
-    world.catch_up()
-    world.fetch_files()
-    world.backup()
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.restore()
-    assert world._count_words(post) == 0
-    world.settle()
-    world.opt_in(sam)
-    world.settle()
-    assert world._count_words(post) == 0
-
-
-def test_a_restore_beside_older_rights(world: World, sam: Member) -> None:
-    """The archive's backup knows of the redaction; the one of the exclusion lists doesn't yet."""
-    post = _redacted(world, sam)
-    world.backup()
-    world.conn.execute("DELETE FROM rights.withheld")
-    world.restore()
-    world.opt_in(sam)
-    world.settle()
-    assert world._shown(post) is None
-
-
-def test_out_and_in_a_second_time(world: World, sam: Member) -> None:
-    """What was written in between was let in, and no wish concerns it any more."""
-    post = _redacted(world, sam)
-    world.opt_in(sam)
-    world.edit(post)
-    world.catch_up()
-    world.opt_out(sam)
-    world.opt_in(sam)
-    world.settle()
-    assert world._shown(post) == post.versions[2].words
-
-
-@pytest.mark.parametrize("ahead", [-0.4, 0.4])
-def test_discords_clock_is_another_one(archive: Archive, pg_conn: Conn, ahead: float) -> None:
-    """Whether words were replaced is decided by Discord's times alone. Only when the member was
-    out is told by the database's clock, so around the opt-in an edit can be kept out too long."""
-    world = World(archive, pg_conn, ahead=ahead)
-    sam = world.members[0]
-    post = _redacted(world, sam)
-    assert world._count_words(post) == 0
-    kept = world.write(world.members[1], GENERAL)
-    world.edit(kept)
-    world.catch_up()
-    assert world._shown(kept) == kept.versions[1].words
-    world.opt_in(sam)
-    time.sleep(abs(ahead))
-    world.edit(post)
-    world.deliver()
-    assert world._shown(post) == post.versions[2].words
-
-
 def test_events_twice_and_out_of_order(world: World, sam: Member) -> None:
     post, gone = world.write(sam, GENERAL), world.write(sam, GENERAL)
     world.edit(post)
@@ -720,47 +339,353 @@ def test_events_twice_and_out_of_order(world: World, sam: Member) -> None:
     world.settle()
 
 
+# ---------- leaving: everything goes, and a placeholder stands there ----------
+
+
+def _at(world: World, *posts: Post | None) -> list[int]:
+    """After these messages; None: at the channel's beginning."""
+    return [0 if p is None else world.ids[p.number][0] for p in posts]
+
+
+def _read(world: World, channel: int = GENERAL) -> None:
+    world.wait()
+    world.ask_page(channel)
+    while world.page is not None:
+        world.write_row()
+
+
+def _rows(world: World, *tables: str) -> int:
+    return sum(
+        int(row[0])
+        for table in tables
+        for row in world.conn.execute(f"SELECT count(*) FROM {table}").fetchall()  # noqa: S608
+    )
+
+
+@pytest.mark.parametrize("for_good", [True, False])
+def test_leaving_removes_everything(
+    world: World, sam: Member, alex: Member, for_good: bool
+) -> None:
+    before = world.write(alex, GENERAL)
+    world.write(sam, GENERAL, with_file=True)
+    world.edit(world.write(sam, GENERAL))
+    after = world.write(alex, GENERAL)
+    world.catch_up()
+    world.fetch_files()
+    if for_good:
+        world.erase(sam)
+    else:
+        world.opt_out(sam)
+    assert world.archive.places(GENERAL) == _at(world, before)  # two in a row are one
+    assert world.archive.stored_ids(GENERAL) == _at(world, before, after)
+    assert _rows(world, "message_revisions") == 2
+    assert _rows(world, "attachments", "redactions", "blob_garbage") == 0
+    world.settle()
+    assert world.archive.places(GENERAL) == _at(world, before)
+
+
+def test_written_after_leaving(world: World, sam: Member, alex: Member) -> None:
+    """The conversation has no holes, and nothing else is kept."""
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == [0]
+    first = world.write(alex, GENERAL)
+    world.edit(world.write(sam, GENERAL))
+    world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == _at(world, None, first)
+    world.settle()
+
+
+def test_coming_back_restores_nothing(world: World, sam: Member, alex: Member) -> None:
+    first = world.write(alex, GENERAL)
+    old = world.write(sam, GENERAL)
+    world.catch_up()
+    world.opt_out(sam)
+    meanwhile = world.write(sam, GENERAL)
+    world.opt_in(sam)
+    world.edit(old)
+    world.edit(meanwhile)
+    new = world.write(sam, GENERAL)
+    world.settle()
+    assert world._shown(old) is world._shown(meanwhile) is None
+    assert world._shown(new) == new.versions[0].words
+    assert world.archive.places(GENERAL) == _at(world, first)
+
+
+def test_out_and_in_a_second_time(world: World, sam: Member) -> None:
+    world.opt_out(sam)
+    world.opt_in(sam)
+    between = world.write(sam, GENERAL)
+    world.catch_up()
+    world.opt_out(sam)
+    world.opt_in(sam)
+    world.settle()
+    assert world._shown(between) is None
+    assert world.archive.places(GENERAL) == [0]
+
+
+def test_no_way_back_after_an_erasure(world: World, sam: Member) -> None:
+    world.erase(sam)
+    world.archive.opt_in(SAM.id)
+    world.write(sam, GENERAL)
+    world.settle()
+
+
+def test_what_a_placeholder_hangs_on_leaves_too(
+    world: World, sam: Member, robin: Member, alex: Member
+) -> None:
+    first = world.write(alex, GENERAL)
+    world.write(robin, GENERAL)
+    world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    world.catch_up()
+    world.opt_out(sam)
+    assert world.archive.places(GENERAL) != _at(world, first)
+    world.opt_out(robin)
+    assert world.archive.places(GENERAL) == _at(world, first)
+    world.settle()
+
+
+@pytest.mark.parametrize("how", ["on Discord", "here"])
+def test_what_a_placeholder_hangs_on_is_deleted(
+    world: World, sam: Member, alex: Member, how: str
+) -> None:
+    """Its record stays, and so does the place."""
+    first = world.write(alex, GENERAL)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.opt_out(sam)
+    if how == "here":
+        world.remove_here(first)
+    else:
+        world.delete(first)
+        world.deliver()
+    assert world.archive.places(GENERAL) == _at(world, first)
+    world.settle()
+
+
+@pytest.mark.parametrize("sam_was_first", [True, False])
+def test_a_message_that_comes_late_beside_a_placeholder(
+    world: World, sam: Member, alex: Member, sam_was_first: bool
+) -> None:
+    """Nothing stored says on which side of the placeholder it belongs. Discord does."""
+    first = world.write(alex, GENERAL)
+    world.opt_out(sam)
+    if sam_was_first:
+        world.write(sam, GENERAL)
+        late = world.write(alex, GENERAL)
+    else:
+        late = world.write(alex, GENERAL)
+        world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    waiting = next(e for e in world.events if e[1] is late)
+    world.events.remove(waiting)
+    world.catch_up()
+    world.events.append(waiting)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == _at(world, first)
+    _read(world)
+    assert world.archive.places(GENERAL) == _at(world, first if sam_was_first else late)
+    world.settle()
+
+
+def test_late_on_both_sides(world: World, sam: Member, alex: Member) -> None:
+    """One placeholder becomes two, where a message comes in between."""
+    first = world.write(alex, GENERAL)
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    late = world.write(alex, GENERAL)
+    world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    world.events.remove(next(e for e in world.events if e[1] is late))
+    world.catch_up()
+    assert world.archive.places(GENERAL) == _at(world, first)
+    _read(world)
+    assert world.archive.places(GENERAL) == _at(world, first, late)
+
+
+def test_the_first_reading_goes_backwards(world: World, sam: Member, alex: Member) -> None:
+    """Below what was read, nobody knows yet what it comes after. It stands at the beginning, and
+    moves on. If reading stops for good there, it stays: no message's number was kept."""
+    world.write(alex, GENERAL)
+    second = world.write(alex, GENERAL)
+    for _ in range(4):
+        world.write(sam, GENERAL)
+    last = world.write(alex, GENERAL)
+    world.events.clear()
+    world.opt_out(sam)
+    world.wait()
+    world.ask_page(GENERAL)
+    for _ in range(3):
+        world.write_row()
+    assert world.archive.places(GENERAL) == [0]
+    assert world.archive.cursor(GENERAL).oldest == world.ids[last.number][0]
+    for _ in range(3):
+        world.write_row()
+    assert world.archive.places(GENERAL) == _at(world, second)
+    world.settle()
+
+
+def test_leaving_between_two_pages(world: World, sam: Member, alex: Member) -> None:
+    """The message where reading goes on is removed meanwhile."""
+    world.write(alex, GENERAL)
+    second = world.write(alex, GENERAL)
+    world.write(sam, GENERAL)
+    for _ in range(2):
+        world.write(alex, GENERAL)
+    world.events.clear()
+    world.wait()
+    world.ask_page(GENERAL)
+    for _ in range(3):
+        world.write_row()
+    world.opt_out(sam)
+    assert world.archive.places(GENERAL) == [0]
+    world.write_row()
+    world.write_row()
+    assert world.archive.places(GENERAL) == _at(world, second)
+    world.settle()
+
+
+def test_an_answer_from_before_a_placeholder_takes_nothing_away(
+    world: World, sam: Member, alex: Member
+) -> None:
+    first = world.write(alex, GENERAL)
+    world.catch_up()
+    world.opt_out(sam)
+    world.wait()
+    world.ask_page(GENERAL)
+    world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == _at(world, first)
+    world.settle()
+
+
+def test_deleted_on_discord_after_leaving(world: World, sam: Member, alex: Member) -> None:
+    """Nothing tells which placeholder it was, until the channel is read again."""
+    first = world.write(alex, GENERAL)
+    post = world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    world.catch_up()
+    world.opt_out(sam)
+    world.delete(post)
+    world.deliver()
+    assert world.archive.places(GENERAL) == _at(world, first)
+    _read(world)
+    assert world.archive.places(GENERAL) == []
+    world.settle()
+
+
+def test_placeholders_tell_nobody_apart(
+    world: World, sam: Member, robin: Member, alex: Member
+) -> None:
+    """The same story with the two swapped gives the same rows."""
+    told = []
+    for channel, (one, two) in ((GENERAL, (sam, robin)), (MEDIA, (robin, sam))):
+        posts = [world.write(w, channel) for w in (alex, one, two, alex, one, alex, two, two)]
+        told.append((channel, [None, *posts]))
+    world.catch_up()
+    world.opt_out(sam)
+    world.erase(robin)
+    world.settle()
+    numbers = [
+        [_at(world, *posts).index(after) for after in world.archive.places(channel)]
+        for channel, posts in told
+    ]
+    assert numbers == [[1, 4, 6], [1, 4, 6]]
+    row = world.conn.execute("SELECT * FROM someone_wrote").description
+    assert row is not None
+    assert [c.name for c in row] == ["channel_id", "after_id"]
+
+
+def test_a_restore_after_leaving(world: World, sam: Member, robin: Member, alex: Member) -> None:
+    first = world.write(alex, GENERAL)
+    old = world.write(sam, GENERAL, with_file=True)
+    world.write(robin, GENERAL)
+    world.catch_up()
+    world.fetch_files()
+    world.backup()
+    world.opt_out(sam)
+    world.opt_in(sam)
+    world.opt_out(robin)
+    new = world.write(sam, GENERAL)
+    world.catch_up()
+    world.restore()
+    assert world.archive.places(GENERAL) == _at(world, first)
+    assert _rows(world, "attachments") == 0
+    world.settle()
+    assert world._shown(old) is None
+    assert world._shown(new) == new.versions[0].words
+
+
+def test_a_file_that_arrives_after_leaving(world: World, sam: Member) -> None:
+    world.write(sam, GENERAL, with_file=True)
+    world.deliver()
+    world.move_file()
+    assert world.download is not None
+    world.opt_out(sam)
+    world.move_file()
+    assert world.seen["a file came too late"] == 1
+    world.settle()
+
+
+@pytest.mark.parametrize("ahead", [-0.4, 0.4])
+def test_discords_clock_is_another_one(archive: Archive, pg_conn: Conn, ahead: float) -> None:
+    """The return is timed by Discord's clock, like the messages."""
+    world = World(archive, pg_conn, ahead=ahead)
+    sam = world.members[0]
+    world.opt_out(sam)
+    old = world.write(sam, GENERAL)
+    world.opt_in(sam)
+    new = world.write(sam, GENERAL)
+    world.settle()
+    assert world._shown(old) is None
+    assert world._shown(new) == new.versions[0].words
+
+
 # ---------- the name of a thread, whoever started it ----------
 
 
-def test_no_name_while_the_words_are_redacted(world: World, sam: Member, robin: Member) -> None:
-    """Not even a new one: it may say what Sam wrote in between."""
+def test_a_list_of_names_from_before_leaving(world: World, sam: Member, robin: Member) -> None:
     post = _named(world, sam, robin)
+    world.ask_names()
     world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.rename(post, post.versions[1].words)
+    world.opt_in(sam)
+    world.write_names()
+    assert not world._has_name(post)
+
+
+def test_whoever_started_the_thread_comes_back(world: World, sam: Member, robin: Member) -> None:
+    post = _named(world, sam, robin)
+    world.opt_out(robin)
+    assert not world._has_name(post)
+    world.opt_in(robin)
+    world.write(robin, GENERAL)
+    world.catch_up()
     world.read_name(post)
     assert not world._has_name(post)
-    world.edit(post)
+
+
+def test_a_thread_whose_first_message_is_not_there(
+    world: World, sam: Member, robin: Member
+) -> None:
+    """Nobody can tell it from a thread without one, so it has no name until it is there."""
+    world.write(robin, GENERAL)
     world.catch_up()
-    world.opt_in(sam)
-    world.edit(post)
-    world.deliver()
-    world.read_name(post)
-    assert _name(world, post) is None
+    post = world.write(sam, GENERAL)
+    world.events.clear()
     world.rename(post, "plan")
+    world.read_name(post)
+    assert not world._has_name(post)
+    _read(world)
     world.read_name(post)
     assert _name(world, post) == "plan"
 
 
-def test_a_list_of_names_from_before_the_return(world: World, sam: Member, robin: Member) -> None:
-    """Otherwise it would count as the first name after it, and the one Discord has as a new one."""
-    post = _named(world, sam, robin)
-    world.opt_out(sam)
-    world.edit(post)
-    world.deliver()
-    world.ask_names()
-    world.rename(post, post.versions[1].words)
-    world.opt_in(sam)
-    world.edit(post)
-    world.deliver()
-    world.write_names()
-    world.read_name(post)
-    assert _name(world, post) is None
-
-
-@pytest.mark.parametrize("how", ["deleted", "not understood", "here", "erased"])
+@pytest.mark.parametrize("how", ["deleted", "not understood", "here", "erased", "out"])
 def test_a_name_goes_with_the_first_message(
     world: World, sam: Member, robin: Member, how: str
 ) -> None:
@@ -771,6 +696,8 @@ def test_a_name_goes_with_the_first_message(
         world.remove_here(post)
     elif how == "erased":
         world.erase(sam)
+    elif how == "out":
+        world.opt_out(sam)
     else:
         world.delete(post, understood=how == "deleted")
         world.deliver()

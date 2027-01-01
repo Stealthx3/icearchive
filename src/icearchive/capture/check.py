@@ -25,11 +25,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from typing import Concatenate, ParamSpec, TypeVar
 
 from icearchive.capture.channels import is_listed
-from icearchive.capture.reader import MAX_MALFORMED, Outcome, Page, Reader
+from icearchive.capture.reader import MAX_MALFORMED, Outcome, Page, Reader, stretch
 from icearchive.capture.source import (
     ChannelGoneError,
     ChannelUnreadableError,
@@ -41,7 +42,7 @@ from icearchive.capture.source import (
     UnexpectedDataError,
 )
 from icearchive.model import Channel, Message
-from icearchive.store.archive import Archive, ChannelSaved, StoredChannel, StoreError
+from icearchive.store.archive import Archive, ChannelSaved, Edge, StoredChannel, StoreError
 from icearchive.store.checks import Checks, CheckState
 
 log = logging.getLogger(__name__)
@@ -63,17 +64,17 @@ class Check(Reader):
     async def _run(self) -> None:
         # Whatever happened since the last run was missed. First of all, so a stop can't lose it.
         await self._checks(Checks.owe)
+        await self._store(Archive.remove_who_left)
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
         await self._take_off_the_list()
         try:
             await self._need_content()
-            hidings = await self._store(Archive.name_hidings)
             listing = await self._ask(self.source.channels)
             self._note_nameless(listing)
             visible = {c.id: c for c in listing.channels}
             stored = {c.id: c for c in await self._store(Archive.stored_channels)}
-            named, not_saved = await self._save_names(stored, visible, hidings)
+            named, not_saved = await self._save_names(stored, visible)
             for state in await self._checks(Checks.due):
                 channel = stored.get(state.channel_id)
                 if channel is None:
@@ -102,6 +103,7 @@ class Check(Reader):
                 await self._mark_deleted(channel_id, tries=1)
             await self._settle_outcomes()
             await self._name_refused()
+            await self._try_to_store("mentions of who left", Archive.forget_mentions)
 
     def _is_listed(self, channel: Channel | StoredChannel) -> bool:
         return is_listed(channel, frozenset(self.listed))
@@ -110,12 +112,8 @@ class Check(Reader):
         self,
         stored: dict[int, StoredChannel],
         visible: dict[int, Channel],
-        hidings: dict[int, int],
     ) -> tuple[set[int], set[int]]:
-        """Store the current names, before the first message is compared. If a message is found to
-        be withheld, the name of its thread is hidden; a newer one stored after that would count as
-        a rename and be shown, although it may be the very words. Off the list, too: there the
-        backfill would store it later.
+        """Store the current names, off the list, too: there the backfill would store them later.
 
         Returns whose name is stored, and what mustn't be compared in this pass: threads whose
         name the store refused, and the channels their messages are in."""
@@ -131,8 +129,6 @@ class Check(Reader):
                 Archive.save_channel,
                 seen,
                 None if wanted else False,
-                None,
-                hidings.get(channel.id, 0),
             )
             if saved is None and channel.is_thread:
                 not_saved.add(channel.id)
@@ -191,6 +187,7 @@ class Check(Reader):
         that stops the backfill: more than two on one page, or in a row."""
         row, understood = 0, True
         before = (await self._checks(Checks.begin, channel_id)).before_id
+        edge = Edge(before)
         cursor = await self._store(Archive.cursor, channel_id)
         unreadable = state.unreadable_since is not None
         while True:
@@ -207,6 +204,8 @@ class Check(Reader):
                 break
             # Off the list, what is newer than the newest known message isn't even asked for.
             at = before if wanted else max(known) + 1
+            if at != edge.before:
+                edge = Edge(at)
             page, read_at = await self._read_page(
                 self.source.history_before, channel_id, at, stop_at_malformed=False
             )
@@ -219,6 +218,7 @@ class Check(Reader):
             if len(stored) == STORED_AT_ONCE:  # there may be more that wasn't read before asking
                 lowest = max(lowest, min(stored))
             present = {m.id for m in page}
+            read = replace(stretch([m for m in page if m.id >= lowest], edge, read_at), low=lowest)
             page = [m for m in page if m.id >= lowest and (wanted or m.id in stored)]
             if sum(isinstance(m, Malformed) for m in page) > MAX_MALFORMED:
                 understood = False
@@ -229,10 +229,10 @@ class Check(Reader):
             missing = [mid for mid in known - present if mid >= lowest]
             for mid in await self._checks(Checks.could_be_deleted, missing, read_at):
                 await self._missing(channel_id, mid, stored, wanted)
+            edge = await self._checks(Checks.advance, channel_id, read)
             if lowest == 0:
                 break
             before = lowest
-            await self._checks(Checks.advance, channel_id, before)
         await self._checks(Checks.finish, channel_id, name_seen=named)
         return understood
 

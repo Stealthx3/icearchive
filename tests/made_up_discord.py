@@ -12,23 +12,24 @@ import re
 import time
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import LiteralString
 
 from psycopg import sql
 
 from icearchive.model import Author, Channel, Message
-from icearchive.store.archive import Archive, snowflake_at, snowflake_time
+from icearchive.store.archive import Archive, Edge, Stretch, snowflake_at, snowflake_time
 from icearchive.store.checks import Checks
 from tests import store_model as judge
 from tests.pg import Conn
 from tests.store_model import Member, Post, Version
-from tests.synthetic import GENERAL, GUILD, MEDIA, ROBIN, SAM, image
+from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, ROBIN, SAM, image
 
 FILE = b"x" * 1024
 CHANNELS = {GENERAL: "general", MEDIA: "media"}
-PEOPLE = {"Sam": SAM, "Robin": ROBIN}
+PEOPLE = {"Sam": SAM, "Robin": ROBIN, "Alex": ALEX}  # Alex never leaves
+AT_ONCE = 3  # so many messages are read backwards before the store settles what was there
 
 Step = tuple[str, tuple[int, ...]]  # what kind, and its numbers
 KINDS = {
@@ -61,7 +62,7 @@ def plan(chance: random.Random, length: int) -> list[Step]:
     writers = []
     for kind in chance.choices(list(KINDS), list(KINDS.values()), k=length):
         if kind == "write":
-            writers.append(chance.randrange(2))
+            writers.append(chance.randrange(3))
             steps.append((kind, (posts, writers[-1], *_some(chance, 2, 2))))
             posts += 1
         elif kind in ("edit", "delete", "name", "ask", "remove"):
@@ -74,19 +75,22 @@ def plan(chance: random.Random, length: int) -> list[Step]:
         else:
             steps.append((kind, (chance.randrange(2),)))
     # What chance alone almost never brings about, in this order between the other steps: a thread
-    # with the message's words as its name, an edit while its member is out, and one after that.
-    post = chance.randrange(min(posts, 3))
-    member = writers[post]
-    start = steps.index(next(s for s in steps if s[0] == "write" and s[1][0] == post)) + 1
-    places = sorted(chance.randrange(start, len(steps)) for _ in range(5))
-    wish = [("name", (post, 1, 0)), ("out", (member,)), ("edit", (post, 1, 1))]
-    wish += [("in", (member,)), ("edit", (post, 1, 1))]
-    for moved, (place, step) in enumerate(zip(places, wish, strict=True)):
-        steps.insert(place + moved, step)
+    # with the message's words as its name, its member leaves, edits it, comes back, edits it again.
+    mine = [n for n in range(min(posts, 3)) if writers[n] < 2]
+    if mine:
+        post = mine[0]
+        member = writers[post]
+        start = steps.index(next(s for s in steps if s[0] == "write" and s[1][0] == post)) + 1
+        places = sorted(chance.randrange(start, len(steps)) for _ in range(5))
+        wish = [("name", (post, 1, 0)), ("out", (member,)), ("edit", (post, 1, 1))]
+        wish += [("in", (member,)), ("edit", (post, 1, 1))]
+        for moved, (place, step) in enumerate(zip(places, wish, strict=True)):
+            steps.insert(place + moved, step)
     if chance.random() < 0.4:
         steps.insert(chance.randrange(length // 2, len(steps)), ("erase", (chance.randrange(2),)))
     if chance.random() < 0.7:  # or most of it would stay hidden in the end, and prove little
-        steps += [("in", (0,)), ("in", (1,)), ("edit", (post, 1, 1))]
+        steps += [("in", (0,)), ("in", (1,))]
+        steps += [("write", (posts + n, n, chance.randrange(2), 1)) for n in range(3)]
     return steps
 
 
@@ -124,8 +128,10 @@ class Page:
 
     channel: int
     read_at: datetime
-    rows: deque[tuple[Post, int]]
+    rows: deque[tuple[Post, int]]  # the newest first
     ids: list[int]
+    edge: Edge = field(default_factory=Edge)
+    read: list[tuple[Post, int]] = field(default_factory=list)  # written, but not settled
 
 
 class World:
@@ -144,13 +150,12 @@ class World:
         self.listed = set(CHANNELS)  # the admins' list
         self.download: tuple[int, int] | None = None  # a file on its way: message and file ID
         self.page: Page | None = None
-        # A list of channels that isn't written yet: the count of hidings before, and the names.
-        self.listing: tuple[dict[int, int], list[tuple[Post, str]]] | None = None
+        self.listing: list[tuple[Post, str]] | None = None  # names that were read, not yet written
         self.has_backup = False
         self.needs_check = False  # events were lost, so only a check brings everything back
         self.log: list[str] = []
         self.seen: Counter[str] = Counter()  # which situations came up
-        self._was_kept_out: set[int] = set()
+        self._columns: list[tuple[str, str, str]] = []
         self._file = 5000
 
     # ---------- steps ----------
@@ -239,10 +244,10 @@ class World:
         message_id = snowflake_at(self.tick() + self.ahead) + 1
         self._file += with_file
         files = frozenset({self._file} if with_file else ())
-        first = Version(snowflake_time(message_id), f"words {number}.0", files, member.out)
-        post = Post(number, member, [first])
+        first = Version(snowflake_time(message_id), f"words {number}.0", files)
+        post = Post(number, member, [first], someone=member.out)
         post.owner = self.members[1]
-        post.owner_was_out = post.owner.out
+        post.owner_left = post.owner.out
         self.posts[number] = post
         self.ids[number] = (message_id, channel)
         self.events.append(("version", post, 0))
@@ -254,7 +259,7 @@ class World:
         new = len(post.versions)
         files = post.versions[-1].files if keep_files else frozenset()
         words = f"words {post.number}.{new}"
-        post.versions.append(Version(self.tick() + self.ahead, words, files, post.member.out))
+        post.versions.append(Version(self.tick() + self.ahead, words, files))
         self.events.append(("version" if understood else "malformed", post, new))
         self.note(
             f"{post.member.name} edits message {post.number}: version {new}"
@@ -293,6 +298,8 @@ class World:
         self.note(f"the archive gets the event: {kind} of message {post.number}")
         if kind == "version":
             self._save(post, version, "live", None)
+            if post.someone:
+                self.seen["an event of somebody who left"] += 1
         elif kind == "deletion":
             stored = self.archive.delete_message(message_id, channel)
             self.seen["deleted" if stored else "deleted before it was stored"] += 1
@@ -345,11 +352,36 @@ class World:
             post, version = page.rows.popleft()
             self.note(f"it writes from that page: message {post.number}, version {version}")
             self._save(post, version, "backfill", page.read_at)
-        else:
-            self.page = None
-            self.archive.note_refused(page.channel, [], page.ids, page.read_at)
-            self.note("that page is done")
+            page.read.append((post, version))
+        if len(page.read) == AT_ONCE or not page.rows:
+            self._settle_page(page, low=None)
+            if not page.rows:
+                self._settle_page(page, low=0)
+                self.page = None
+                self.note("that page is done")
         self.look()
+
+    def _settle_page(self, page: Page, low: int | None) -> None:
+        """As the reader moves past a page. ``low`` 0: an empty one, so this is the beginning."""
+        if low is None and not page.read:
+            return
+        ids = [self.ids[p.number][0] for p, _ in page.read]
+        done = self.archive.cursor(page.channel).backfill_done
+        page.edge = self.archive.advance_cursor(
+            page.channel,
+            backfill_done=low == 0,
+            understood=ids,
+            read_at=page.read_at,
+            stretch=Stretch(
+                [self.message(p, v) for p, v in page.read],
+                edge=page.edge,
+                low=min(ids) if low is None else low,
+                read_at=page.read_at,
+                first_time=not done,
+            ),
+        ).edge
+        page.read.clear()
+        self.note("the archive settles who wrote there")
 
     def ask_one(self, post: Post) -> None:
         """One message, read by itself and written at once."""
@@ -363,6 +395,7 @@ class World:
             self._save(post, version, "backfill", read_at)
             self.look()
             self.archive.note_refused(channel, [], [message_id], read_at)
+            self.archive.place_someone(channel, [self.message(post, version)])
         elif Checks(self.archive).could_be_deleted([message_id], read_at):
             self.note("Discord doesn't know it, so it is removed")
             self.archive.delete_message(message_id, channel)
@@ -382,27 +415,24 @@ class World:
     def read_name(self, post: Post) -> None:
         """The list of channels, with this thread in it, written at once."""
         assert self.listing is None, "there is one reader"
-        self._save_name(post, post.names[-1][1], self.archive.name_hidings())
+        self._save_name(post, post.names[-1][1])
 
     def ask_names(self) -> None:
-        hidings = self.archive.name_hidings()
-        names = [(p, p.names[-1][1]) for p in self.posts.values() if p.names]
-        self.listing = hidings, names
+        self.listing = [(p, p.names[-1][1]) for p in self.posts.values() if p.names]
         self.note("the archive asks for the names of all threads")
 
     def write_names(self) -> None:
         assert self.listing is not None
-        hidings, names = self.listing
-        self.listing = None
+        names, self.listing = self.listing, None
         for post, name in names:
-            self._save_name(post, name, hidings)
+            self._save_name(post, name)
 
-    def _save_name(self, post: Post, name: str, hidings: dict[int, int]) -> None:
+    def _save_name(self, post: Post, name: str) -> None:
         message_id, channel = self.ids[post.number]
         owner = PEOPLE["Robin"].id
         thread = Channel(message_id, GUILD, name, "thread", channel, private=False, owner_id=owner)
         self.note(f"it writes the name of the thread of message {post.number}: {name!r}")
-        self.archive.save_channel(thread, archived=True, hidings=hidings.get(message_id, 0))
+        self.archive.save_channel(thread, archived=True)
         judge.told_name(post)
         self.look()
 
@@ -426,11 +456,7 @@ class World:
         message = self.message(post, version)
         # Its files are fetched later, as the file worker does.
         self.archive.save_message(message, source, content_known=True, read_at=read_at)
-        before = post.kept_out
-        judge.told_version(post, version, self.archive.now(), channel in self.listed)
-        if post.kept_out and not before:
-            self.seen["an edit against a wish"] += 1
-            self._was_kept_out.add(post.number)
+        judge.told_version(post, version, channel in self.listed, event=read_at is None)
 
     def move_file(self) -> None:
         """The file worker asks for a file, or writes the one it asked for. In between, anything can
@@ -471,14 +497,22 @@ class World:
         self.tick()
         self.archive.opt_out(PEOPLE[member.name].id)
         self.tick()
-        member.out = True
+        self._left(member)
         self.note(f"{member.name} opts out")
         self.look()
 
+    def _left(self, member: Member) -> None:
+        member.out = True
+        for post in self.posts.values():
+            if post.member is member:
+                judge.told_left(post)
+            if post.owner is member:
+                post.owner_left = True
+
     def opt_in(self, member: Member) -> None:
         self.tick()
-        self.archive.opt_in(PEOPLE[member.name].id)
-        member.last_in = self.tick()
+        self.archive.opt_in(PEOPLE[member.name].id, self.tick() + self.ahead)
+        self.tick()
         member.out = False
         self.note(f"{member.name} opts in")
         self.look()
@@ -486,9 +520,7 @@ class World:
     def erase(self, member: Member) -> None:
         self.archive.erase(PEOPLE[member.name].id)
         member.erased = True
-        for post in self.posts.values():
-            if post.member is member:
-                judge.told_erased(post)
+        self._left(member)
         self.note(f"{member.name} is erased")
         self.look()
 
@@ -511,7 +543,6 @@ class World:
         self._run("CREATE SCHEMA saved")
         for table in self._tables():
             self._run("CREATE TABLE saved.{0} AS TABLE public.{0}", table)
-        self._run("TRUNCATE saved.{0}", "kept_out_edits")  # left out of it
         self.has_backup = True
         self.note("a backup is made")
 
@@ -536,9 +567,6 @@ class World:
         self.seen["restored"] += 1
         self.note("the backup is restored; events on their way are lost")
         self.look()
-        for member in self.members:
-            if member.erased:
-                self.erase(member)
         for channel in CHANNELS:  # the backup's list can be another one, so the admins' counts
             self.put_on_list(channel, True)
 
@@ -581,6 +609,8 @@ class World:
 
     def look(self) -> None:
         """After every write: nothing is shown that mustn't be."""
+        self._look_for_traces()
+        self._look_at_places()
         for post in self.posts.values():
             shown = self._shown(post)
             files: frozenset[int] = frozenset()
@@ -589,9 +619,6 @@ class World:
                 why = judge.forbids(post, version)
                 assert why is None, self._say(post, f"shows version {version}, but {why}")
                 files = post.versions[version].files
-            if judge.words_must_be_gone(post):
-                self.seen["words redacted"] += 1
-                assert self._count_words(post) == 0, self._say(post, "still has its old words")
             for file in frozenset().union(*(v.files for v in post.versions)) - files:
                 assert self.archive.read_attachment(file) is None, self._say(
                     post, "still shows a file"
@@ -602,22 +629,67 @@ class World:
                     assert not self._has_name(post), self._say(post, "has a thread with a name")
                 name = self.archive.channel_name(self.ids[post.number][0])
                 self.seen["a thread with" + ("out" if name is None else "") + " its name"] += 1
-                self.seen["a name that a wish hides"] += judge.forbids_name(post, post.names[-1][1])
                 self.seen["a name beside words nobody understood"] += post.not_understood
-                assert name is None or not judge.forbids_name(post, name), self._say(
-                    post,
-                    f"has a thread whose name still says old words, or may not be shown: {name!r}",
+                assert name is None or not judge.forbids_name(post), self._say(
+                    post, f"has a thread whose name may not be shown: {name!r}"
                 )
 
-    def _count_words(self, post: Post) -> int:
-        """Texts and files stored of it, shown or not."""
-        row = self.conn.execute(
-            "SELECT (SELECT count(*) FROM message_revisions WHERE message_id = %(id)s)"
-            " + (SELECT count(*) FROM attachments WHERE message_id = %(id)s)",
-            {"id": self.ids[post.number][0]},
-        ).fetchone()
-        assert row is not None
-        return int(row[0])
+    def _look_for_traces(self) -> None:
+        """No table holds the ID of a message whose member left, nor that of a member who is out.
+        Except: a thread has the ID of the message it was started from; and a note of a deletion, or
+        of an event nobody understood, doesn't say whose message it was, and soon goes."""
+        ids = [self.ids[p.number][0] for p in self.posts.values() if judge.no_trace_allowed(p)]
+        ids += [PEOPLE[m.name].id for m in self.members if m.out]
+        if not ids:
+            return
+        if not self._columns:
+            rows = self.conn.execute(
+                "SELECT table_schema, table_name, column_name FROM information_schema.columns"
+                " WHERE table_schema IN ('public', 'rights', 'keystore') AND data_type = 'bigint'"
+                " AND NOT (column_name = 'channel_id' AND table_name IN ('channels',"
+                " 'capture_checks', 'capture_cursors', 'messages', 'redactions', 'someone_wrote'))"
+                " AND table_name NOT IN ('early_deletions', 'refused_messages')"
+            ).fetchall()
+            self._columns = [(str(a), str(b), str(c)) for a, b, c in rows]
+        parts = [
+            sql.SQL("SELECT {} FROM {} WHERE {} = ANY(%(ids)s)").format(
+                sql.Literal(f"{schema}.{table}.{column}"),
+                sql.Identifier(schema, table),
+                sql.Identifier(column),
+            )
+            for schema, table, column in self._columns
+        ]
+        found = self.conn.execute(sql.SQL(" UNION ALL ").join(parts), {"ids": ids}).fetchall()
+        assert not found, f"an ID of somebody who left is still in {found[0][0]}"
+
+    def _entries(self, channel: int) -> list[int]:
+        rows = self.conn.execute(
+            "SELECT message_id FROM messages WHERE channel_id = %(c)s"
+            " UNION SELECT message_id FROM redactions WHERE channel_id = %(c)s",
+            {"c": channel},
+        ).fetchall()
+        return [int(r[0]) for r in rows]
+
+    def _look_at_places(self) -> None:
+        """A placeholder never hangs on nothing, and doesn't vanish."""
+        for channel in CHANNELS:
+            places, entries = self.archive.places(channel), self._entries(channel)
+            assert set(places) <= {0, *entries}, "a placeholder hangs on nothing"
+            for post in self.posts.values():
+                if self.ids[post.number][1] == channel and judge.must_have_a_place(post):
+                    assert places, self._say(post, "has lost its placeholder")
+
+    def _look_at_places_at_the_end(self, channel: int) -> None:
+        posts = [(self.ids[p.number][0], p) for p in self.posts.values()]
+        posts = [(i, p) for i, p in posts if self.ids[p.number][1] == channel]
+        entries, places = self._entries(channel), set(self.archive.places(channel))
+        must, may = judge.places_at_the_end(posts, entries)
+        names = {i: f"message {p.number}" for i, p in posts} | {0: "the beginning"}
+        for wrong, what in ((must - places, "lacks"), (places - may, "has a wrong")):
+            assert not wrong, (
+                f"{CHANNELS[channel]} {what} placeholder after {names[min(wrong)]} in the end"
+            )
+        self.seen["a placeholder in the end"] += len(must)
 
     def _has_name(self, post: Post) -> bool:
         row = self.conn.execute(
@@ -664,6 +736,8 @@ class World:
         assert not left, self._say(left[0], "is noted for ever")
         for post in self.posts.values():
             self._look_at_the_end(post)
+        for channel in CHANNELS:
+            self._look_at_places_at_the_end(channel)
         if self.needs_check:
             self.check_names()
         self._name_threads_anew()
@@ -676,17 +750,15 @@ class World:
             self.wait()
 
     def _name_threads_anew(self) -> None:
-        """A name that stays hidden for ever is a mistake, too."""
+        """A name that is missing for ever is a mistake, too."""
         known = {p.member.name for p in self.posts.values() if judge.must_be_shown(p)}
         for post in self.posts.values():
             if not post.names or post.owner is None or post.owner.name not in known:
                 continue  # the archive keeps no name of somebody it doesn't know
             if judge.name_must_be_shown(post):
                 self.read_name(post)
-                self.rename(post, "the last name")
-                self.read_name(post)
                 name = self.archive.channel_name(self.ids[post.number][0])
-                assert name == "the last name", self._say(post, "has a thread hidden for ever")
+                assert name == post.names[-1][1], self._say(post, "has a thread without its name")
                 self.seen["a name shown in the end"] += 1
 
     def _noted(self) -> list[Post]:
@@ -706,7 +778,6 @@ class World:
         for file in post.versions[-1].files:
             assert self.archive.read_attachment(file) == FILE, self._say(post, "lacks its file")
         self.seen["shown in the end"] += 1
-        self.seen["shown again after a wish"] += post.number in self._was_kept_out
 
     def _say(self, post: Post, what: str) -> str:
         return f"message {post.number} {what}"

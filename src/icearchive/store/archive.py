@@ -3,13 +3,13 @@
 Every write goes through :class:`Archive`:
 
 * **Exclusions first, checked under a lock.** Each write locks the member (shared) inside its
-  transaction and checks the erasure and opt-out lists there; an opt-out or erasure takes the lock
-  exclusively. A write that starts after an opt-out stores nothing of that member.
+  transaction and checks there whether they left; leaving takes the lock exclusively. A write that
+  starts after that stores nothing of that member, only a placeholder: somebody wrote something
+  here (migration 0012).
 * **A removed message stays removed.** Each message is locked by ID while it is stored or deleted. A
   deletion that arrives before its message is stored leaves a content-free early marker, and a
   database trigger refuses to store a message with a redaction record or an early marker.
-* **An edit is stored like a message.** If a wish keeps it out before its message is stored, the ID
-  is noted: an older page may still bring the words it replaced.
+* **An edit is stored like a message.**
 * **Everything a member wrote is sealed** with that member's data key before it reaches the database
   or the blob volume. The data key is kept only wrapped by the key-encryption key (KEK).
 * **Files follow their rows.** Files whose rows are dropped are queued for deletion in the same
@@ -36,7 +36,7 @@ import re
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, LiteralString, cast
@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 import psycopg
 
 from icearchive import crypto
-from icearchive.model import Attachment, Author, Channel, Message
+from icearchive.model import SAID, Attachment, Author, Channel, Message
 from icearchive.policy import CapturePolicy
 from icearchive.store.blobs import BlobStore
 
@@ -62,15 +62,13 @@ EARLY_KEPT = timedelta(hours=24)  # far longer than a history page or an event c
 # until the test server says how long.
 ANSWERS_LAG = timedelta(seconds=5)
 MANY_QUESTIONS = 20  # more messages of one channel to ask for one by one: check it instead
-# How much longer than the backups a mark stays. A day each for: a redaction record that holds only
-# the day (after an erasure); a backup service that cleans up once a day; the time a dump and its
-# upload take, because a backup shows the data as it was when the dump began.
-BACKUP_MARGIN = timedelta(days=3)
 _BATCH = 500  # messages removed per transaction; each costs a lock
 _RETRYABLE = {"55P03", "40P01", "40001"}  # lock timeout, deadlock, conflict
 _PEPPER_CHECK = b"icearchive:pepper-check:v1"
 _RESTORE_RIGHTS = "restore the newest rights backup (the `rights` schema) before capture"
 _USER_MENTION = re.compile(r"<@!?(\d{15,21})>")
+_KEPT_MENTION = re.compile(r"<@~([0-9a-f]{32})>")
+SOMEONE = "someone"  # what is left of a mention of somebody who left: "<@someone>" in a text
 
 
 class StoreError(Exception):
@@ -125,7 +123,6 @@ class Cause(Enum):
     NOT_UNDERSTOOD = "not_understood"
     DROPPED = "dropped"
     NOT_WRITTEN = "not_written"
-    WISH = "wish"
 
 
 class ChannelNotStoredError(StoreError):
@@ -163,11 +160,12 @@ class Keyring:
         return crypto.author_hash(self.pepper, author_id)
 
     def mention(self, author_id: int) -> str:
-        """A keyed pseudonym for a mentioned member, unlike the exclusion-list hash. Once the
-        member is erased, nothing in the store maps it back to a person."""
-        return hmac.new(
-            self.pepper, b"mention:" + str(author_id).encode("ascii"), hashlib.sha256
-        ).hexdigest()[:32]
+        """A keyed pseudonym for a mentioned member, unlike the hash in ``rights.leavers``. Without
+        the pepper nobody can tell that the two belong together."""
+        return self.mention_of(self.author_hash(author_id))
+
+    def mention_of(self, author_hash: bytes) -> str:
+        return hmac.new(self.pepper, b"mention:" + author_hash, hashlib.sha256).hexdigest()[:32]
 
     def pepper_check(self) -> bytes:
         return hmac.new(self.pepper, _PEPPER_CHECK, hashlib.sha256).digest()
@@ -245,12 +243,35 @@ class Gap:
 
 
 @dataclass(frozen=True)
+class Edge:
+    """How far reading backwards has come: everything from ``before`` up was read."""
+
+    before: int | None = None  # None: nothing yet
+    someone: bool = False  # somebody who left wrote between there and the next entry above
+    entry: bool = False  # ``before`` is an entry of the archive
+
+
+@dataclass(frozen=True)
+class Stretch:
+    """What was read from Discord in one go: all there is between two places of a channel."""
+
+    messages: Sequence[Message] = ()
+    unclear: Sequence[int] = ()  # IDs of messages nobody understands: perhaps of somebody who left
+    edge: Edge = Edge()  # where it was read from, backwards
+    low: int = 0  # the lowest ID read; 0: the channel's beginning was reached
+    read_at: datetime | None = None
+    first_time: bool = False  # what lies below was never read
+
+
+@dataclass(frozen=True)
 class Cursor:
-    """How far a channel's capture has come. IDs of messages seen, not necessarily stored."""
+    """How far a channel's capture has come. IDs of messages seen, not necessarily stored; never of
+    somebody who left."""
 
     oldest: int | None = None  # the backfill continues before this one
     newest: int | None = None  # catching up after a gap starts after this one
     backfill_done: bool = False
+    edge: Edge = field(default=Edge(), compare=False)  # where the run that reads goes on
 
 
 def pseudonymize_text(keyring: Keyring, text: str) -> str:
@@ -279,6 +300,46 @@ def pseudonymize(keyring: Keyring, payload: dict[str, Any]) -> dict[str, Any]:
     return {**{k: clean(v) for k, v in payload.items()}, "mentions": mentions}
 
 
+def _forget(text: str, leavers: dict[str, datetime | None], when: datetime) -> str:
+    """Replace the pseudonyms of people who left, in a sealed text written at ``when``. Of those who
+    came back, only what is older than that. The pseudonyms are 32 hex digits of a keyed hash, so
+    nothing else can look like one."""
+    for pseudonym, back in leavers.items():
+        if pseudonym in text and (back is None or when <= back):
+            text = text.replace(f"<@~{pseudonym}>", f"<@{SOMEONE}>").replace(pseudonym, SOMEONE)
+    return text
+
+
+# Every sealed text that can hold a mention: how to read on after a place, in order; how to replace
+# one; and what it is bound to.
+_SEALED_TEXTS: tuple[tuple[LiteralString, LiteralString, str], ...] = (
+    (
+        "SELECT r.message_id, r.revision, m.created_at, k.key_id::text, k.wrapped_key, r.sealed"
+        " FROM message_revisions r JOIN messages m USING (message_id)"
+        " JOIN keystore.author_keys k USING (key_id) WHERE (r.message_id, r.revision) > (%s, %s)"
+        " ORDER BY r.message_id, r.revision LIMIT %s FOR UPDATE OF r",
+        "UPDATE message_revisions SET sealed = %s WHERE message_id = %s AND revision = %s",
+        "message:{0}:{1}",
+    ),
+    (
+        "SELECT a.attachment_id, 0, m.created_at, k.key_id::text, k.wrapped_key, a.sealed_meta"
+        " FROM attachments a JOIN messages m USING (message_id)"
+        " JOIN keystore.author_keys k USING (key_id) WHERE (a.attachment_id, 0) > (%s, %s)"
+        " ORDER BY a.attachment_id LIMIT %s FOR UPDATE OF a",
+        "UPDATE attachments SET sealed_meta = %s WHERE attachment_id = %s AND %s = 0",
+        "attachment:{0}:meta",
+    ),
+    (
+        "SELECT c.channel_id, 0, to_timestamp(((c.channel_id >> 22) + 1420070400000) / 1000.0),"
+        " k.key_id::text, k.wrapped_key, c.sealed_name"
+        " FROM channels c JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
+        " WHERE (c.channel_id, 0) > (%s, %s) ORDER BY c.channel_id LIMIT %s FOR UPDATE OF c",
+        "UPDATE channels SET sealed_name = %s WHERE channel_id = %s AND %s = 0",
+        "channel:{0}:name",
+    ),
+)
+
+
 def _int32(value: int) -> int:
     v = (value ^ (value >> 32)) & 0xFFFFFFFF
     return v - (1 << 32) if v >= 1 << 31 else v
@@ -292,7 +353,7 @@ def _ad_time(when: datetime) -> str:
 @dataclass(frozen=True)
 class MemberState:
     erased: bool
-    out_since: datetime | None  # in UTC, without a zone; None: not opted out
+    out: bool  # they left, for good or not
     messages: int
     first: date | None  # the days (UTC) of the first and last stored message
     last: date | None
@@ -320,7 +381,7 @@ class Archive:
         self.policy = policy or CapturePolicy()
         self._keys: dict[int, tuple[str, bytes]] = {}  # author_id → (key_id, data key), committed
         self._txn_keys: dict[int, tuple[str, bytes]] = {}  # made in the open transaction
-        self._erasures_seen: int | None = None
+        self._destroyed_seen: int | None = None
         self._commit_sent = False
         self.check_rights()
         self._execute(
@@ -336,7 +397,7 @@ class Archive:
         """Record the pepper's and the KEK's check values once (``icearchive rights init``).
 
         Returns True if it recorded them now, False if they were there and match. Refuses when the
-        check values are missing but the store isn't new: the exclusion lists hold entries, or the
+        check values are missing but the store isn't new: the list of who left holds entries, or the
         archive holds data (restored without its rights backup). Starting then would capture erased
         and opted-out members again.
         """
@@ -357,17 +418,14 @@ class Archive:
             if rows:
                 Archive._verify(rows, keyring)
                 return False
-            listed = conn.execute(
-                "SELECT (SELECT count(*) FROM rights.erasures)"
-                " + (SELECT count(*) FROM rights.opt_outs)"
-            ).fetchone()
+            listed = conn.execute("SELECT count(*) FROM rights.leavers").fetchone()
             if listed and listed[0]:
                 raise RightsNotReadyError(
                     f"exclusion lists exist without check values; {_RESTORE_RIGHTS}"
                 )
             used = conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM authors) OR EXISTS (SELECT 1 FROM messages)"
-                " OR EXISTS (SELECT 1 FROM redactions)"
+                " OR EXISTS (SELECT 1 FROM redactions) OR EXISTS (SELECT 1 FROM someone_wrote)"
             ).fetchone()
             if used and used[0]:
                 raise RightsNotReadyError(
@@ -485,66 +543,173 @@ class Archive:
     # ---------- members' choices ----------
 
     def is_excluded(self, author_id: int) -> bool:
-        """True if the member was erased or opted out."""
-        h = self.keyring.author_hash(author_id)
+        """True if the member left and isn't back."""
         row = self._execute(
-            "SELECT EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s)"
-            " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s),"
-            " (SELECT count(*) FROM rights.erasures)",
-            (h, h),
+            "SELECT EXISTS (SELECT 1 FROM rights.leavers WHERE author_hash = %s"
+            " AND returned_at IS NULL),"
+            " (SELECT count(*) FROM keystore.author_keys WHERE destroyed_at IS NOT NULL)",
+            (self.keyring.author_hash(author_id),),
         ).fetchone()
         assert row is not None  # noqa: S101 (a SELECT without FROM always has a row)
-        self._notice_erasures(int(row[1]))
+        self._notice_leaving(int(row[1]))
         return bool(row[0])
 
-    def _notice_erasures(self, count: int) -> None:
-        """Forget every cached key once anyone was erased, here or by another process."""
-        if count != self._erasures_seen:
+    def _notice_leaving(self, destroyed: int) -> None:
+        """Forget every cached key once any was destroyed, here or by another process."""
+        if destroyed != self._destroyed_seen:
             self._keys.clear()
-            self._erasures_seen = count
+            self._destroyed_seen = destroyed
 
-    def _written_while_out(self, author_id: int, *times: datetime | None) -> bool:
-        """Whether any of these times lies in an opt-out of the member that has ended."""
+    def _left_before_writing(self, messages: Sequence[Message]) -> set[int]:
+        """Which of these are of somebody who was out when they wrote them, or is out now, or left
+        and came back since. An opt-out takes everything older along, for good; when a message was
+        edited makes no difference."""
+        hashes = {m.author.id: self.keyring.author_hash(m.author.id) for m in messages}
+        back = {
+            bytes(r[0]): r[1]
+            for r in self._execute(
+                "SELECT author_hash, returned_at FROM rights.leavers WHERE author_hash = ANY(%s)",
+                (list(hashes.values()),),
+            )
+        }
+        return {
+            m.id
+            for m in messages
+            if hashes[m.author.id] in back
+            and not self._is_unwanted_bot(m.author)
+            and (
+                (since := back[hashes[m.author.id]]) is None  # still out
+                or m.created_at <= since
+            )
+        }
+
+    def _written_before_return(self, author_id: int, when: datetime) -> bool:
         row = self._execute(
-            "SELECT EXISTS (SELECT 1 FROM rights.opt_out_periods,"
-            " unnest(%s::timestamptz[]) AS t(at) WHERE author_hash = %s"
-            " AND t.at BETWEEN opted_out_at AND opted_in_at)",
-            ([t for t in times if t is not None], self.keyring.author_hash(author_id)),
+            "SELECT 1 FROM rights.leavers WHERE author_hash = %s AND %s <= returned_at",
+            (self.keyring.author_hash(author_id), when),
         ).fetchone()
-        return bool(row and row[0])
+        return row is not None
 
-    def opt_out(self, author_id: int) -> None:
-        """Stop archiving a member from now on. Waits for their writes already in flight."""
+    def opt_out(self, author_id: int) -> int:
+        """A member leaves the archive, and may come back. Everything of theirs is removed, for
+        good: see :meth:`_leave`. Returns the files removed."""
+        return self._leave(author_id, for_good=False)
+
+    def erase(self, author_id: int) -> int:
+        """As :meth:`opt_out`, but there is no way back."""
+        return self._leave(author_id, for_good=True)
+
+    def _leave(self, author_id: int, for_good: bool) -> int:
+        """One step: their messages, files, names and key go, and placeholders stand where they
+        wrote (``remove_member``, migration 0012). Waits for their writes already in flight. Others'
+        mentions of them are read as "someone" from now on, and overwritten by
+        :meth:`forget_mentions`."""
         with self._write():
             self._lock_member(author_id, exclusive=True)
             self._execute(
-                "INSERT INTO rights.opt_outs (author_hash) VALUES (%s) ON CONFLICT DO NOTHING",
-                (self.keyring.author_hash(author_id),),
+                "INSERT INTO rights.leavers AS l (author_hash, for_good) VALUES (%s, %s)"
+                " ON CONFLICT (author_hash) DO UPDATE SET returned_at = NULL,"
+                " for_good = l.for_good OR EXCLUDED.for_good,"
+                " mentions_gone = l.returned_at IS NULL AND l.mentions_gone",
+                (self.keyring.author_hash(author_id), for_good),
             )
+            paths = self._remove_member(author_id)
         self._keys.pop(author_id, None)
+        return self.sweep(paths)
 
-    def opt_in(self, author_id: int) -> None:
-        """Archive a member again from now on (an opt-out can be undone; an erasure can't). What
-        they wrote while they were out is never read later."""
+    def _remove_member(self, author_id: int, until: datetime | None = None) -> list[str]:
+        return [
+            str(r[0])
+            for r in self._execute(
+                "SELECT * FROM remove_member(%s, %s, %s)", (author_id, sorted(SAID), until)
+            )
+        ]
+
+    def remove_who_left(self) -> int:
+        """Remove again what is stored of people who left: a restored backup can hold it. Returns
+        how many members that concerned."""
+        known = [int(r[0]) for r in self._execute("SELECT author_id FROM authors")]
+        listed = {
+            bytes(r[0]) for r in self._execute("SELECT author_hash FROM rights.leavers").fetchall()
+        }
+        paths: list[str] = []
+        found = [a for a in known if self.keyring.author_hash(a) in listed]
+        for author_id in found:
+            with self._write():
+                self._lock_member(author_id, exclusive=True)
+                row = self._execute(
+                    "SELECT returned_at FROM rights.leavers WHERE author_hash = %s",
+                    (self.keyring.author_hash(author_id),),
+                ).fetchone()
+                if row is not None:
+                    paths += self._remove_member(author_id, row[0])
+            self._keys.pop(author_id, None)
+        self.sweep(paths)
+        return len(found)
+
+    def opt_in(self, author_id: int, at: datetime | None = None) -> None:
+        """Archive a member again, from now on. What is older stays removed and is never read
+        again. ``at``: the time by Discord's clock, which times the messages; None: by this one."""
         with self._write():
             self._lock_member(author_id, exclusive=True)
             self._execute(
-                "INSERT INTO rights.opt_out_periods (author_hash, opted_out_at, opted_in_at)"
-                " SELECT author_hash, opted_out_at, now() FROM rights.opt_outs"
-                " WHERE author_hash = %s ON CONFLICT DO NOTHING",
-                (self.keyring.author_hash(author_id),),
+                "UPDATE rights.leavers SET returned_at = coalesce(%s, now())"
+                " WHERE author_hash = %s AND NOT for_good AND returned_at IS NULL",
+                (at, self.keyring.author_hash(author_id)),
             )
+
+    # ---------- mentions of people who left ----------
+
+    def _leavers(self) -> dict[str, datetime | None]:
+        """The pseudonym of everybody who left, and when they came back."""
+        return {
+            self.keyring.mention_of(bytes(r[0])): r[1]
+            for r in self._execute("SELECT author_hash, returned_at FROM rights.leavers")
+        }
+
+    def forget_mentions(self, batch: int = _BATCH) -> int:
+        """Overwrite the pseudonyms of people who left in what others wrote: messages, the names of
+        files, and the names of threads. A job for every day; until it ran, they are replaced when
+        the text is read. Returns how many texts were changed. Interrupted, it begins again."""
+        with self._write():
+            # If one of them leaves again meanwhile, that sets it back, and it is done again.
+            todo = self._execute(
+                "UPDATE rights.leavers SET mentions_gone = NULL WHERE mentions_gone IS NOT TRUE"
+            ).rowcount
+        if not todo:
+            return 0
+        leavers, changed = self._leavers(), 0
+        for select, update, label in _SEALED_TEXTS:
+            last = (0, -1)
+            while True:
+                with self._write():
+                    rows = self._execute(select, (*last, batch)).fetchall()
+                    for first, second, when, key_id, wrapped, sealed in rows:
+                        last, ad = (int(first), int(second)), label.format(first, second).encode()
+                        try:
+                            key = self._open(str(key_id), wrapped)
+                            old = crypto.open_sealed(key, bytes(sealed), ad)
+                        except crypto.CryptoError:
+                            continue  # nobody can read it, so it says nothing
+                        new = _forget(old.decode(), leavers, when).encode()
+                        if new != old:
+                            self._execute(update, (crypto.seal(key, new, ad), first, second))
+                            changed += 1
+                if len(rows) < batch:
+                    break
+        with self._write():
             self._execute(
-                "DELETE FROM rights.opt_outs WHERE author_hash = %s",
-                (self.keyring.author_hash(author_id),),
+                "UPDATE rights.leavers SET mentions_gone = true WHERE mentions_gone IS NULL"
             )
+        return changed
 
     def member(self, author_id: int) -> MemberState:
         """What the operator needs to see before acting on a member's request."""
         digest = self.keyring.author_hash(author_id)
         row = self._execute(
-            "SELECT EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s),"
-            " (SELECT opted_out_at AT TIME ZONE 'UTC' FROM rights.opt_outs WHERE author_hash = %s),"
+            "SELECT EXISTS (SELECT 1 FROM rights.leavers WHERE author_hash = %s AND for_good),"
+            " EXISTS (SELECT 1 FROM rights.leavers WHERE author_hash = %s"
+            " AND returned_at IS NULL),"
             " count(*), (min(created_at) AT TIME ZONE 'UTC')::date,"
             " (max(created_at) AT TIME ZONE 'UTC')::date,"
             " (SELECT count(*) FROM attachments a JOIN messages m USING (message_id)"
@@ -554,7 +719,7 @@ class Archive:
         ).fetchone()
         if row is None:  # can't be: a count always answers
             raise StoreError("the database gave no answer")
-        return MemberState(bool(row[0]), row[1], int(row[2]), row[3], row[4], int(row[5]))
+        return MemberState(bool(row[0]), bool(row[1]), int(row[2]), row[3], row[4], int(row[5]))
 
     def is_other_id(self, some_id: int) -> bool:
         """Whether this is the ID of a message, a channel or the server that the archive knows."""
@@ -580,29 +745,6 @@ class Archive:
         row = self._execute("SELECT count(*) FROM blob_garbage").fetchone()
         return int(row[0]) if row else 0
 
-    def erase(self, author_id: int) -> int:
-        """Erase a member (``erase_author``), serialized with their writes; return files removed."""
-        with self._write():
-            self._lock_member(author_id, exclusive=True)
-            self._execute(
-                "DELETE FROM rights.withheld w USING messages m"
-                " WHERE m.message_id = w.message_id AND m.author_id = %s",
-                (author_id,),
-            )
-            paths = [
-                str(r[0])
-                for r in self._execute(
-                    "SELECT * FROM erase_author(%s, %s)",
-                    (author_id, self.keyring.author_hash(author_id)),
-                )
-            ]
-            self._execute(
-                "DELETE FROM rights.opt_out_periods WHERE author_hash = %s",
-                (self.keyring.author_hash(author_id),),
-            )
-        self._keys.pop(author_id, None)
-        return self.sweep(paths)
-
     # ---------- the server ----------
 
     def ensure_guild(self, guild_id: int, name: str) -> None:
@@ -618,7 +760,6 @@ class Archive:
         channel: Channel,
         archived: bool | None = None,
         listing: Listing | None = None,
-        hidings: int | None = None,
     ) -> ChannelSaved:
         """Record a channel or thread; return what was done. ``archived`` (on the admin's list)
         changes only when given; a new one starts unlisted.
@@ -627,24 +768,20 @@ class Archive:
         been off the list since an earlier run, the time in between becomes a :class:`Gap`, in this
         same transaction: a stop can't leave the one without the other.
 
-        ``hidings``: what :meth:`name_hidings` said of this thread (0 if nothing) **before** Discord
-        was asked for the list. If its name was hidden since, the list may hold the very words, so
-        the name is ignored. None: the name was read just now.
-
         Nothing is stored for a deleted channel, nor for a thread whose channel is deleted or isn't
         stored: save the channel first.
 
         A thread's name is its starter's words: it is sealed with their key, and left out when
 
+        * the message it was started from isn't stored: a thread often has that message's words as
+          its name, and nobody can tell a thread without one (``may_have_name``, migration 0012). A
+          post's title in a forum is a text of its own;
         * they aren't known as a person yet: a bot's thread can be named after a member ("help-…"),
           and nothing would remove that with the member's data. Save the thread again once
           something of theirs is stored;
-        * they were erased or opted out;
-        * the words of the message it was started from were redacted, or that message was deleted,
-          or its member erased: a thread often has the message's words as its name;
+        * they left, or started it before they came back;
         * the thread is private, or not known to be public, and isn't listed;
-        * it was renamed since they opted out;
-        * it was started during an opt-out of theirs, or in a gap: it is what they wrote then;
+        * it was started in a gap;
         * the thread is older than its channel's retention.
 
         Books show a thread without a name under a neutral one.
@@ -658,12 +795,15 @@ class Archive:
                 return self._store_channel(channel, channel.name, archived, listing=listing)
             author = self._thread_owner(channel.owner_id)  # locks the member before any row
             # A thread has the ID of the message it was started from. That message must not be
-            # marked just now: one of the two would miss the other.
+            # removed just now: its name would be stored behind the removal's back.
             self._lock_message(channel.id)
+            self._execute(
+                "SELECT 1 FROM messages WHERE message_id = %s FOR KEY SHARE", (channel.id,)
+            )
             parent = self._execute(
-                "SELECT deleted_at IS NOT NULL, retention_days FROM channels"
-                " WHERE channel_id = %s FOR KEY SHARE",
-                (channel.parent_id,),
+                "SELECT deleted_at IS NOT NULL, retention_days, may_have_name(%s, channel_id)"
+                " FROM channels WHERE channel_id = %s FOR KEY SHARE",
+                (channel.id, channel.parent_id),
             ).fetchone()
             if parent is None:
                 return ChannelSaved.PARENT_NOT_STORED
@@ -676,38 +816,16 @@ class Archive:
                 " WHERE channel_id = %s FOR NO KEY UPDATE",
                 (channel.id,),
             ).fetchone()
-            nameless = self._execute(
-                "SELECT is_nameless(%s, %s)", (channel.id, channel.parent_id)
-            ).fetchone()
-            if nameless and nameless[0]:
-                return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
             itself = listing.itself if listing else bool(stored and stored[2])
             started = snowflake_time(channel.id)
             listed = archived if archived is not None else bool(stored and stored[0])
             cutoff = _cutoff(parent[1], stored[1] if stored else None)
             expired = cutoff is not None and started < cutoff
-            renamed = self._is_renamed(channel)
-            late = hidings is not None and self._hidings(channel.id) > hidings
-            # Like an edit: the new name isn't kept, and the old one goes. Saving the thread after
-            # the opt-in brings the new one. (A stored name that can't be read goes as well.)
-            while_out = (
-                renamed is not False
-                and channel.owner_id is not None
-                and self.is_excluded(channel.owner_id)
-            )
-            if expired or while_out or (channel.private is not False and not listed):
-                return self._store_channel(
-                    channel,
-                    None,
-                    archived,
-                    drop_name=True,
-                    renamed=bool(renamed) and not late,
-                    listing=listing,
-                )
+            if not parent[2] or expired or (channel.private is not False and not listed):
+                return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
             if (
-                late
-                or author is None
-                or self._written_while_out(author.id, started)
+                author is None
+                or self._written_before_return(author.id, started)
                 or self._in_gap(channel.id, None if itself else channel.parent_id, started)
             ):
                 return self._store_channel(channel, None, archived, listing=listing)
@@ -715,69 +833,11 @@ class Archive:
                 key_id, data_key = self._author_key(author)
             except crypto.CryptoError:  # a damaged key costs the name, not the thread
                 return self._store_channel(channel, None, archived, listing=listing)
-            sealed = crypto.seal(
-                data_key,
-                pseudonymize_text(self.keyring, channel.name).encode(),
-                f"channel:{channel.id}:name".encode(),
-            )
+            name = _forget(pseudonymize_text(self.keyring, channel.name), self._leavers(), started)
+            sealed = crypto.seal(data_key, name.encode(), f"channel:{channel.id}:name".encode())
             return self._store_channel(
-                channel,
-                None,
-                archived,
-                (author.id, key_id, sealed),
-                renamed=bool(renamed),
-                listing=listing,
+                channel, None, archived, (author.id, key_id, sealed), listing=listing
             )
-
-    def name_hidings(self) -> dict[int, int]:
-        """How often each thread's name was hidden, for :meth:`save_channel`. The archive and the
-        rights schema can come from different backups, so the higher count."""
-        return {
-            int(r[0]): int(r[1])
-            for r in self._execute(
-                "SELECT thread_id, max(hidings) FROM (SELECT thread_id, hidings"
-                " FROM rights.hidden_names UNION ALL SELECT channel_id, name_hidings FROM channels"
-                " WHERE name_hidings > 0) AS known GROUP BY thread_id"
-            )
-        }
-
-    def _hidings(self, thread_id: int) -> int:
-        row = self._execute(
-            "SELECT greatest(0, (SELECT hidings FROM rights.hidden_names WHERE thread_id = %s),"
-            " (SELECT name_hidings FROM channels WHERE channel_id = %s))",
-            (thread_id, thread_id),
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-    def _hide_thread_name(self, message_id: int) -> None:
-        """Inside a write, with the message locked: its words were redacted, or it was deleted, so
-        the thread started from it loses its name (migration 0012). Not a post in a forum: its title
-        is a text of its own."""
-        self._execute(
-            "UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1"
-            " WHERE c.channel_id = %s AND c.kind = 'thread' AND NOT EXISTS (SELECT 1"
-            " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')",
-            (message_id,),
-        )
-
-    def _is_renamed(self, thread: Channel) -> bool | None:
-        """Whether the thread's stored name is another one; None if it can't be read. Hidden or not
-        makes no difference here. Without a stored name nobody can tell, so that is no rename."""
-        row = self._execute(
-            "SELECT c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
-            " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
-            " WHERE c.channel_id = %s AND c.sealed_name IS NOT NULL",
-            (thread.id,),
-        ).fetchone()
-        if row is None:
-            return False
-        if row[1] is None:
-            return None
-        try:
-            name = self._open_name(thread.id, row[0], row[1], row[2])
-        except crypto.CryptoError:
-            return None
-        return name != pseudonymize_text(self.keyring, thread.name)
 
     def _open_name(self, channel_id: int, sealed: bytes, key_id: str, wrapped: bytes) -> str:
         return crypto.open_sealed(
@@ -791,23 +851,14 @@ class Archive:
         archived: bool | None,
         sealed_name: tuple[int, str, bytes] | None = None,
         drop_name: bool = False,
-        renamed: bool = False,
         listing: Listing | None = None,
     ) -> ChannelSaved:
-        """Write the row. A sealed name already stored stays unless ``drop_name``.
-
-        A thread that may have no name (``is_nameless``) gets none, and the one it will have after
-        that begins hidden; so does one whose name was hidden before a restore from a backup that
-        doesn't hold it. The trigger drops the name from the new row only, so an update takes it
-        from the parameters.
-        ``renamed``: the stored name was another one and goes now, so nothing is left to hide."""
+        """Write the row. A sealed name already stored stays unless ``drop_name``."""
         owner, key_id, sealed = sealed_name or (None, None, None)
         row = self._execute(
             "INSERT INTO channels AS c (channel_id, guild_id, parent_id, kind, name, archived,"
-            " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private, name_hidden)"
-            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s,"
-            " %s AND (EXISTS (SELECT 1 FROM rights.hidden_names WHERE thread_id = %s)"
-            " OR is_nameless(%s, %s)))"
+            " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private)"
+            " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
             " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
@@ -815,11 +866,9 @@ class Archive:
             " private = coalesce(EXCLUDED.private, c.private),"
             " owner_id = CASE WHEN %s THEN NULL ELSE coalesce(EXCLUDED.owner_id, c.owner_id) END,"
             " name_key_id = CASE WHEN %s THEN NULL"
-            " ELSE coalesce(%s::uuid, c.name_key_id) END,"
+            " ELSE coalesce(EXCLUDED.name_key_id, c.name_key_id) END,"
             " sealed_name = CASE WHEN %s THEN NULL"
-            " ELSE coalesce(%s::bytea, c.sealed_name) END,"
-            " name_hidden = c.name_hidden AND NOT %s"
-            " OR c.kind = 'thread' AND is_nameless(c.channel_id, EXCLUDED.parent_id)"
+            " ELSE coalesce(EXCLUDED.sealed_name, c.sealed_name) END"
             " WHERE c.deleted_at IS NULL RETURNING 1",
             (
                 channel.id,
@@ -834,18 +883,11 @@ class Archive:
                 listing.at if listing else None,
                 bool(listing and listing.itself),
                 channel.private if channel.is_thread else None,
-                channel.is_thread,
-                channel.id,
-                channel.id,
-                channel.parent_id,
                 archived,
                 listing.itself if listing else None,
                 drop_name,
                 drop_name,
-                key_id,
                 drop_name,
-                sealed,
-                renamed,
             ),
         ).fetchone()
         return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
@@ -950,23 +992,21 @@ class Archive:
     def channel_name(self, channel_id: int) -> str | None:
         """A channel's name, or a thread's opened with its owner's key; None if there is none.
 
-        A thread started from a message has the message's ID, and often its words as a name. None
-        while those are redacted, and after that until the thread is renamed: the name stays as it
-        is when the message is edited (``name_hidden``, migration 0007). None for good once that
-        message was deleted or its member erased. None, too, while the message has a newer version
-        nobody understands, but no longer; and after a restore, until the thread was checked.
+        A thread started from a message has the message's ID, and often its words as a name. So its
+        name isn't shown while the message isn't: while it has a newer version nobody understands,
+        and after a restore, until the thread was checked.
         """
         row = self._execute(
             "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
             " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
-            " AND NOT c.name_hidden AND NOT is_hidden(c.channel_id)"
-            " AND NOT is_nameless(c.channel_id, c.parent_id)"
+            " AND may_have_name(c.channel_id, c.parent_id) AND NOT is_hidden(c.channel_id)"
             " AND NOT is_unchecked(c.channel_id) WHERE c.channel_id = %s",
             (channel_id,),
         ).fetchone()
         if row is None or row[2] is None:
             return None if row is None else row[0]
-        return self._open_name(channel_id, row[1], str(row[2]), row[3])
+        name = self._open_name(channel_id, row[1], str(row[2]), row[3])
+        return _forget(name, self._leavers(), snowflake_time(channel_id))
 
     def _takes(self, channel_id: int, message_id: int, created_at: datetime) -> bool:
         """Inside a write: hold off a deletion of the message's channel, or of its thread's parent,
@@ -1202,14 +1242,29 @@ class Archive:
         refused: Sequence[int] = (),
         understood: Sequence[int] = (),
         read_at: datetime | None = None,
+        stretch: Stretch | None = None,
+        ahead: Sequence[Message] = (),
     ) -> Cursor:
         """Widen what was seen. It never narrows, and a finished backfill stays finished, so
         repeating or reordering calls does no harm. Call it after the messages are stored.
 
         ``refused``, ``understood`` and ``read_at`` as in :meth:`note_refused`. In the same
-        transaction: a stop can't leave a message behind the cursor that nobody knows of."""
+        transaction: a stop can't leave a message behind the cursor that nobody knows of.
+
+        ``stretch``: what was read, backwards. It settles the placeholders there, and ``oldest`` and
+        ``newest`` needn't be given: the cursor never keeps the ID of somebody who left. So it can
+        stay behind what was read; the returned ``edge`` says where to go on.
+        ``ahead``: what was read forwards, up to ``newest``."""
+        edge = Edge()
         with self._write():
+            left = sorted(self._left_before_writing(ahead))
+            if left:
+                self._execute("SELECT lock_replies(%s)", (left,))
             many = self._note_refused(channel_id, refused, understood, read_at)
+            if stretch is not None:
+                edge, kept = self._settle(channel_id, stretch)
+                oldest, newest = min(kept, default=None), max(kept, default=None)
+            self._place(channel_id, ahead)
             self._execute(
                 "INSERT INTO capture_cursors AS c"
                 " (channel_id, oldest_message_id, newest_message_id, backfill_done)"
@@ -1219,9 +1274,12 @@ class Archive:
                 " backfill_done = c.backfill_done OR EXCLUDED.backfill_done, updated_at = now()",
                 (channel_id, oldest, newest, backfill_done),
             )
+            if left:
+                self._execute("SELECT lock_places()")
+                self._execute("SELECT forget_ids(%s)", (left,))
             if many:
                 self._owe([channel_id])
-        return self.cursor(channel_id)
+        return replace(self.cursor(channel_id), edge=edge)
 
     def note_refused(
         self,
@@ -1320,18 +1378,10 @@ class Archive:
                 "DELETE FROM refused_messages WHERE message_id = ANY(%s) AND refused_at < %s",
                 (list(message_ids), self._certain(read_at)),
             )
-            self._execute(
-                "DELETE FROM kept_out_edits WHERE message_id = ANY(%s) AND noted_at < %s",
-                (list(message_ids), self._certain(read_at)),
-            )
 
     def _ask_if_refused(self, channel_id: int, message_id: int) -> None:
-        """At the end of a write that stored a version of the message. If it is still refused, or a
-        wish kept an edit of it out, that version may be the older one: the message stays hidden,
-        and Discord is asked for it."""
-        kept_out = self._execute("DELETE FROM kept_out_edits WHERE message_id = %s", (message_id,))
-        if kept_out.rowcount > 0:
-            self._refuse(channel_id, message_id, Cause.WISH, None)
+        """At the end of a write that stored a version of the message. If it is still refused, that
+        version may be the older one: the message stays hidden, and Discord is asked for it."""
         self._execute(
             "UPDATE refused_messages SET asked_at = NULL WHERE message_id = %s", (message_id,)
         )
@@ -1356,33 +1406,8 @@ class Archive:
         )
         return True
 
-    def _note_wish(self, msg: Message) -> None:
-        """Inside a write that keeps this edit out for its member's wish. If the message isn't
-        stored, an older version may still be on its way, and be written once the member is back in.
-        Then it has to be hidden. Only if the message itself was written outside every opt-out, or
-        it would never be stored; and nothing is noted for an erased member."""
-        if msg.edited_at is None or self._is_stored(msg.id) or self._removed(msg.id):
-            return
-        digest = self.keyring.author_hash(msg.author.id)
-        never = self._execute(
-            "SELECT 1 WHERE EXISTS (SELECT 1 FROM rights.erasures WHERE author_hash = %s)"
-            " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s"
-            " AND opted_out_at <= %s)"
-            " OR NOT EXISTS (SELECT 1 FROM channels WHERE channel_id = %s)",
-            (digest, digest, msg.created_at, msg.channel_id),
-        ).fetchone()
-        if never is not None or self._written_while_out(msg.author.id, msg.created_at):
-            return
-        if self._takes(msg.channel_id, msg.id, msg.created_at):
-            self._execute(
-                "INSERT INTO kept_out_edits (message_id) VALUES (%s)"
-                " ON CONFLICT (message_id) DO UPDATE SET noted_at = now()",
-                (msg.id,),
-            )
-
     def refused_messages(self) -> dict[int, tuple[int, ...]]:
-        """Channel → IDs of messages that were read and passed, but never stored. Not those that a
-        member's wish keeps out (``kept_out_edits``): they aren't missing."""
+        """Channel → IDs of messages that were read and passed, but never stored."""
         return self._refused_where(stored=False)
 
     def outdated_messages(self) -> dict[int, tuple[int, ...]]:
@@ -1517,8 +1542,7 @@ class Archive:
             "SELECT max(revision) FROM message_revisions WHERE message_id = %s", (message_id,)
         ).fetchone()
         revision = int(top[0]) + 1 if top and top[0] is not None else 1
-        # (Words that were redacted are gone already, and are no history either.)
-        if self._lift_mark(message_id) or not self.policy.keep_edit_history:
+        if not self.policy.keep_edit_history:
             self._execute("DELETE FROM message_revisions WHERE message_id = %s", (message_id,))
         self._seal_revision(message_id, revision, edited_at, key, payload)
         self._execute(
@@ -1537,99 +1561,135 @@ class Archive:
                 (message_id, keep),
             )
 
-    # ---------- words a member replaced ----------
+    # ---------- placeholders: somebody who left wrote here ----------
     #
-    # A member edited a stored message, and the new words may not be kept because they had opted
-    # out. The old ones may be exactly what they wanted gone, so they are **removed for good** (the
-    # owner's decision), files and link previews included. The message's row stays, and its number
-    # in `rights.withheld` says why it has no words: "[text removed: edited by the member]". Only
-    # an edit from after the latest opt-in brings new ones. An edit that left nothing counts, too.
-    #
-    # This can't be undone, so two things must be true of a version that was understood: Discord's
-    # edit time is later than that of the stored one, and the words or the files really differ.
-    # Discord also tells of link previews, pins and flags, and perhaps with a new edit time; a
-    # moderator can switch off the previews of somebody else's message. So previews don't count. The
-    # new words are compared in memory, and nothing is stored about that. If nobody can tell,
-    # because the bot couldn't see the content, the message is only hidden until Discord was asked.
-    #
-    # The mark outlives its message, so an old archive backup doesn't bring the words back: until
-    # `Checks.restored` has removed them again, `is_withheld` (migration 0006) hides them. Whatever
-    # shows content asks `is_hidden`, which adds the messages with a newer version nobody
-    # understands (0009), and after a restore every channel that wasn't checked yet (0010). It asks
-    # **in the same query** as the content: between two queries the mark could go, and the old words
-    # would slip through. For the same reason the function must stay STABLE (0007 says why).
+    # A placeholder holds the channel and the entry it comes after, nothing else (migration 0012).
+    # So where a message arrives late, next to a placeholder, nothing stored says on which side of
+    # it it belongs. Discord does: whoever reads a channel backwards sees both, and
+    # :meth:`_settle` makes the placeholders there exactly what Discord shows. An event, or reading
+    # forwards, only adds the one that is missing. Until the next check a placeholder can therefore
+    # stand on the wrong side of a message that came late, or remain after its message was deleted;
+    # never elsewhere.
 
-    def _redact_if_replaced(
-        self, msg: Message, content_known: bool, read_at: datetime | None, gone: list[str]
-    ) -> None:
-        """Inside a write that can't keep this version because its member is or was out: if the
-        message is stored, theirs, older than this version, and says something else, remove its
-        words and note the ID. Neither that it was compared nor when it was edited is noted. Never
-        for a bot: that one isn't captured is the operator's choice.
+    def _someone_wrote(
+        self, channel_id: int, messages: Sequence[Message]
+    ) -> tuple[set[int], set[int]]:
+        """Inside a write: which of these get a placeholder, and which don't because the channel
+        doesn't take them. Neither: a message that was deleted, or that Discord wrote itself."""
+        left = self._left_before_writing(messages)
+        theirs = [
+            m for m in messages if m.id in left and m.kind in SAID and not self._removed(m.id)
+        ]
+        placed = {m.id for m in theirs if self._takes(channel_id, m.id, m.created_at)}
+        return placed, {m.id for m in theirs} - placed
 
-        A thread started from the message loses its name (``is_nameless``, migration 0012)."""
-        if msg.edited_at is None or msg.author.is_bot or msg.author.webhook:
-            return
-        older = self._execute(
-            "SELECT 1 FROM messages WHERE message_id = %s AND author_id = %s"
-            " AND (edited_at IS NULL OR edited_at < %s) FOR UPDATE",
-            (msg.id, msg.author.id, msg.edited_at),
-        ).fetchone()
-        if older is None:
-            return
-        differs = self._differs(msg, content_known)
-        if differs is None:
-            self._refuse(msg.channel_id, msg.id, Cause.NOT_UNDERSTOOD, read_at)
-        if not differs:
-            return
-        gone += [str(r[0]) for r in self._execute("SELECT * FROM redact_words(%s)", (msg.id,))]
-        new = self._execute(
-            "INSERT INTO rights.withheld (message_id) VALUES (%s) ON CONFLICT DO NOTHING",
-            (msg.id,),
-        )
-        if new.rowcount > 0:
-            self._hide_thread_name(msg.id)
+    def place_someone(self, channel_id: int, messages: Sequence[Message]) -> None:
+        """Add what is missing, for messages that weren't read backwards, page by page."""
+        with self._write():
+            self._place(channel_id, messages)
 
-    def _differs(self, msg: Message, content_known: bool) -> bool | None:
-        """Whether the text or the files of this version are others than the stored ones, link
-        previews aside. None if nobody can tell. False if the stored words are gone already."""
-        row = self._execute(
-            "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key FROM message_revisions r"
-            " JOIN keystore.author_keys k USING (key_id) WHERE r.message_id = %s"
-            " ORDER BY r.revision DESC LIMIT 1",
-            (msg.id,),
-        ).fetchone()
-        if row is None:
-            return False
-        if msg.is_blank and not content_known:
-            return None
-        try:
-            key = self._open(str(row[2]), row[3])
-            old = json.loads(
-                crypto.open_sealed(key, bytes(row[1]), f"message:{msg.id}:{row[0]}".encode())
+    def _place(self, channel_id: int, messages: Sequence[Message]) -> None:
+        found, _ = self._someone_wrote(channel_id, messages)
+        if found:
+            self._execute("SELECT lock_places()")
+            self._execute(
+                "INSERT INTO someone_wrote SELECT DISTINCT %s::bigint, entry_before(%s, t.id)"
+                " FROM unnest(%s::bigint[]) AS t(id) ON CONFLICT DO NOTHING",
+                (channel_id, channel_id, sorted(found)),
             )
-            old_files = {
-                int(file): json.loads(
-                    crypto.open_sealed(
-                        self._open(str(key_id), wrapped),
-                        bytes(meta),
-                        f"attachment:{file}:meta".encode(),
-                    )
-                )
-                for file, meta, key_id, wrapped in self._execute(
-                    "SELECT a.attachment_id, a.sealed_meta, k.key_id::text, k.wrapped_key"
-                    " FROM attachments a JOIN keystore.author_keys k USING (key_id)"
-                    " WHERE a.message_id = %s",
-                    (msg.id,),
-                ).fetchall()
-            }
-        except crypto.CryptoError:
-            return None
-        new = pseudonymize(self.keyring, msg.payload())
-        return (
-            any(old.get(part) != new.get(part) for part in ("content", "left_out"))
-            or {a.id: self._file_meta(a) for a in msg.attachments} != old_files
+
+    def settle_places(self, channel_id: int, stretch: Stretch) -> Edge:
+        """Make the placeholders of a stretch that was read backwards what Discord shows. Returns
+        where to go on."""
+        with self._write():
+            return self._settle(channel_id, stretch)[0]
+
+    def _settle(self, channel_id: int, stretch: Stretch) -> tuple[Edge, list[int]]:
+        """Inside a write, after the messages were stored. Also returns the IDs that may be
+        remembered as a place to go on from: none of somebody who left, and none that would leave
+        out somebody above it.
+
+        A placeholder is only taken away where Discord's answer was sure to know of everything: the
+        entry after it is in the answer, too, or is older than it. And not beside a message nobody
+        understands, which could be theirs."""
+        self._execute("SELECT lock_places()")
+        edge, low, at = stretch.edge, stretch.low, stretch.edge.before
+        theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
+        unsure = {*stretch.unclear, *not_taken}
+        read = {m.id for m in stretch.messages}
+        rows = self._execute(
+            "SELECT message_id, coalesce(at < %s, false) FROM ("
+            " SELECT message_id, captured_at AS at FROM messages WHERE channel_id = %s"
+            " UNION ALL SELECT message_id, redacted_at FROM redactions WHERE channel_id = %s) AS e"
+            " WHERE message_id >= %s AND (%s::bigint IS NULL OR message_id < %s::bigint)"
+            " ORDER BY message_id",
+            (self._certain(stretch.read_at), channel_id, channel_id, low, at, at),
+        ).fetchall()
+        known = [(int(r[0]), bool(r[1]) or int(r[0]) in read) for r in rows]
+        someone_above = edge.someone or (edge.entry and not self._is_entry(channel_id, at))
+        if low == 0:
+            known.insert(0, (0, True))  # the channel's beginning counts as an entry here
+        there: list[int] = []
+        not_there: list[int] = []
+        for n, (entry, _) in enumerate(known):
+            last = n == len(known) - 1
+            end = None if last else known[n + 1][0]
+            inside = {i for i in theirs | unsure if i > entry and (end is None or i < end)}
+            if inside & theirs or (last and someone_above):
+                there.append(entry)
+            elif not inside and (at is not None if last else known[n + 1][1]):
+                not_there.append(entry)
+        first = known[0][0] if known else None
+        someone_below = any(first is None or i < first for i in theirs) or (
+            first is None and someone_above
         )
+        if low > 0:
+            below = self._entry_before(channel_id, low)
+            if someone_below:
+                there.append(below)
+            elif stretch.first_time and someone_above and known:
+                not_there.append(below)  # it stood there until something older was read
+        self._execute(
+            "DELETE FROM someone_wrote WHERE channel_id = %s AND after_id = ANY(%s)",
+            (channel_id, not_there),
+        )
+        self._execute(
+            "INSERT INTO someone_wrote SELECT %s::bigint, t.id FROM unnest(%s::bigint[]) AS t(id)"
+            " ON CONFLICT DO NOTHING",
+            (channel_id, there),
+        )
+        entries = {i for i, _ in known if i > 0}
+        kept = []
+        for i in {*read, *stretch.unclear} - self._left_before_writing(stretch.messages):
+            end = min((e for e in entries if e > i), default=None)
+            above = someone_above if end is None else False
+            if i in entries or not (
+                above or any(i < t and (end is None or t < end) for t in theirs)
+            ):
+                kept.append(i)
+        return Edge(low, someone_below, low in entries), kept
+
+    def _is_entry(self, channel_id: int, message_id: int | None) -> bool:
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE channel_id = %s AND message_id = %s)"
+            " OR EXISTS (SELECT 1 FROM redactions WHERE channel_id = %s AND message_id = %s)",
+            (channel_id, message_id, channel_id, message_id),
+        ).fetchone()
+        return bool(row and row[0])
+
+    def _entry_before(self, channel_id: int, message_id: int) -> int:
+        row = self._execute("SELECT entry_before(%s, %s)", (channel_id, message_id)).fetchone()
+        return int(row[0]) if row else 0
+
+    def places(self, channel_id: int) -> list[int]:
+        """After which entries somebody who left wrote something; 0: before the first one."""
+        return [
+            int(r[0])
+            for r in self._execute(
+                "SELECT after_id FROM someone_wrote WHERE channel_id = %s ORDER BY after_id",
+                (channel_id,),
+            )
+        ]
 
     def _file_meta(self, att: Attachment) -> dict[str, str | None]:
         """What is sealed of a file's description: both can be the member's words."""
@@ -1639,26 +1699,6 @@ class Archive:
             if att.description is None
             else pseudonymize_text(self.keyring, att.description),
         }
-
-    def _stays_withheld(self, message_id: int, author_id: int, edited_at: datetime | None) -> bool:
-        """Inside a write: whether the message is marked and this version isn't from after the
-        member's latest opt-in. Then it may be a version they replaced while they were out."""
-        row = self._execute(
-            "SELECT is_withheld(%s) AND NOT coalesce(%s::timestamptz > (SELECT max(opted_in_at)"
-            " FROM rights.opt_out_periods WHERE author_hash = %s), false)",
-            (message_id, edited_at, self.keyring.author_hash(author_id)),
-        ).fetchone()
-        return bool(row and row[0])
-
-    def _lift_mark(self, message_id: int) -> bool:
-        """Newer words are being stored, and :meth:`_stays_withheld` was asked. The thread may have
-        a name again, but the one it has now can still say the old words. So this counts as one more
-        hiding: a name asked for before it isn't taken, the first one after it is kept but not
-        shown, and the next one that differs is shown."""
-        lifted = self._execute("DELETE FROM rights.withheld WHERE message_id = %s", (message_id,))
-        if lifted.rowcount > 0:
-            self._hide_thread_name(message_id)
-        return lifted.rowcount > 0
 
     # ---------- messages ----------
 
@@ -1681,10 +1721,13 @@ class Archive:
     ) -> bool:
         """Store a message with its attachments; return whether anything was stored.
 
-        Not stored: bots and webhooks (by default), excluded members, removed messages (including
-        a deletion seen early), messages of a deleted channel or past its retention, new ones in a
-        channel off the list, and versions no newer than the one in the store. A newer version
-        replaces the text, so an edit is stored with this, too.
+        Not stored: bots and webhooks (by default), removed messages (including a deletion seen
+        early), messages of a deleted channel or past its retention, new ones in a channel off the
+        list, and versions no newer than the one in the store. A newer version replaces the text, so
+        an edit is stored with this, too.
+
+        Nor messages of a member who left, or wrote them before they came back. From an event, a
+        placeholder is stored instead; whoever reads pages settles the placeholders page by page.
 
         ``content_known``: the caller made sure that the bot could see the content when it got this
         version. Without that a blank message isn't stored, and replaces nothing.
@@ -1699,14 +1742,8 @@ class Archive:
             raise ValueError("source is 'backfill' or 'live'")
         if self._is_unwanted_bot(msg.author):
             return False
-        gone: list[str] = []
         with self._write_files() as written:
-            stored = self._save_message(
-                msg, source, attachment_data, content_known, read_at, written, gone
-            )
-        if gone:
-            self.sweep(gone)
-        return stored
+            return self._save_message(msg, source, attachment_data, content_known, read_at, written)
 
     def _save_message(
         self,
@@ -1716,15 +1753,24 @@ class Archive:
         content_known: bool,
         read_at: datetime | None,
         written: list[str],
-        gone: list[str],
     ) -> bool:
-        """Inside the write. ``written`` takes the files put on the volume, ``gone`` the ones to
-        delete there after the commit."""
+        """Inside the write. ``written`` takes the files put on the volume."""
+        # Whoever it answers can't leave meanwhile: the reply would keep the ID of their message.
+        # Both locks in one order, as every write takes them.
+        answered = msg.reply_to_author_id
+        if answered is None and msg.reply_to_id is not None:
+            answered = self.author_of(msg.reply_to_id)
+        for member in sorted({msg.author.id} | ({answered} if answered else set())):
+            self._lock_member(member, exclusive=False)
         admitted = self._admit(msg.author)
         self._lock_message(msg.id)
-        if not admitted or self._written_while_out(msg.author.id, msg.created_at, msg.edited_at):
-            self._redact_if_replaced(msg, content_known, read_at, gone)
-            self._note_wish(msg)
+        if not admitted or self._written_before_return(msg.author.id, msg.created_at):
+            if self._is_known_channel(msg.channel_id):
+                self._execute("SELECT lock_replies(%s)", ([msg.id],))
+                if read_at is None:
+                    self._place(msg.channel_id, [msg])
+                self._execute("SELECT lock_places()")
+                self._execute("SELECT forget_ids(%s)", ([msg.id],))
             return False
         if self._removed(msg.id):
             self._settle_early_deletion(msg)
@@ -1736,9 +1782,7 @@ class Archive:
             return False
         if unseen:
             return False
-        if self._stays_withheld(msg.id, msg.author.id, msg.edited_at):
-            return False
-        payload = pseudonymize(self.keyring, msg.payload())
+        payload = self._payload(msg)
         key = self._author_key(msg.author)
         row = self._execute(
             "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
@@ -1751,7 +1795,7 @@ class Archive:
                 msg.author.id,
                 msg.created_at,
                 msg.kind,
-                msg.reply_to_id,
+                self._reply_to(msg),
                 msg.pinned,
                 source,
                 msg.edited_at,
@@ -1763,7 +1807,6 @@ class Archive:
                 self._understood([msg.id], read_at)
                 self._ask_if_refused(msg.channel_id, msg.id)
             return newer
-        self._lift_mark(msg.id)
         self._seal_revision(msg.id, 0, None, key, payload)
         for att in msg.attachments:
             data = (attachment_data or {}).get(att.id)
@@ -1771,6 +1814,35 @@ class Archive:
         self._understood([msg.id], read_at)
         self._ask_if_refused(msg.channel_id, msg.id)
         return True
+
+    def _is_known_channel(self, channel_id: int) -> bool:
+        row = self._execute(
+            "SELECT 1 FROM channels WHERE channel_id = %s", (channel_id,)
+        ).fetchone()
+        return row is not None
+
+    def _payload(self, msg: Message) -> dict[str, Any]:
+        """What is sealed: others only by pseudonym, and those who left not at all."""
+        payload = pseudonymize(self.keyring, msg.payload())
+        text = json.dumps(payload, ensure_ascii=False)
+        if not payload["mentions"] and not _KEPT_MENTION.search(text):
+            return payload
+        return dict(json.loads(_forget(text, self._leavers(), msg.created_at)))
+
+    def _reply_to(self, msg: Message) -> int | None:
+        """The ID of the message this one answers, unless that is of somebody who left. If Discord
+        didn't say whose it is, only if the archive has it."""
+        if msg.reply_to_id is None:
+            return None
+        if msg.reply_to_author_id is None:
+            return msg.reply_to_id if self._is_entry(msg.channel_id, msg.reply_to_id) else None
+        answered = replace(
+            msg,
+            id=msg.reply_to_id,
+            author=Author(msg.reply_to_author_id),
+            created_at=snowflake_time(msg.reply_to_id),
+        )
+        return None if self._left_before_writing([answered]) else msg.reply_to_id
 
     def _hide_if_replaced(self, msg: Message, read_at: datetime | None) -> None:
         """This version isn't stored, because the message is past its retention or its channel was
@@ -1904,7 +1976,7 @@ class Archive:
             ).rowcount
 
     def file_counts(self) -> dict[str, int]:
-        """How many files aren't stored, by state. Those of withheld messages aren't asked for."""
+        """How many files aren't stored, by state. Those of outdated messages aren't asked for."""
         return {
             str(r[0]): int(r[1])
             for r in self._execute(
@@ -1917,7 +1989,7 @@ class Archive:
     def attach_file(self, message_id: int, attachment_id: int, data: bytes) -> bool:
         """Store the bytes of a file whose metadata is stored already; return whether they were.
 
-        Refused for excluded members, removed or withheld messages, a file that is removed or stored
+        Refused for excluded members, removed or outdated messages, a file that is removed or stored
         already, and bytes that are too large or not the size Discord reported.
         """
         found = self._execute(
@@ -2010,8 +2082,8 @@ class Archive:
         """Replace a message with a content-free redaction record and remove its files.
 
         A message not stored yet gets an early marker instead, so a backfill page in flight can't
-        store it afterwards. Either way the thread started from it loses its name. Returns whether a
-        stored message was removed.
+        store it afterwards. The thread started from it loses its name, as with every way a message
+        goes. Returns whether a stored message was removed.
         """
         with self._write():
             self._lock_message(message_id)
@@ -2031,13 +2103,6 @@ class Archive:
                     " ON CONFLICT DO NOTHING",
                     (message_id, channel_id, reason, message_id),
                 )
-                # Removed by retention before: now it is a wish, too, and its thread's name goes.
-                self._execute(
-                    "UPDATE redactions SET reason = %s"
-                    " WHERE message_id = %s AND reason = 'retention'",
-                    (reason, message_id),
-                )
-            self._hide_thread_name(message_id)
         self.sweep(paths)
         return was_stored
 
@@ -2058,7 +2123,6 @@ class Archive:
                 str(r[0])
                 for r in self._execute("SELECT * FROM redact_message(%s, %s)", (message_id, reason))
             ]
-            self._hide_thread_name(message_id)
             self._execute("DELETE FROM refused_messages WHERE message_id = %s", (message_id,))
         self.sweep(paths)
         return stored
@@ -2098,9 +2162,11 @@ class Archive:
         """
         if paths is not None and not paths:
             return 0
-        if paths is None:  # the periodic run: an idle writer notices erasures made elsewhere
-            seen = self._execute("SELECT count(*) FROM rights.erasures").fetchone()
-            self._notice_erasures(int(seen[0]) if seen else 0)
+        if paths is None:  # the periodic run: an idle writer notices who left elsewhere
+            seen = self._execute(
+                "SELECT count(*) FROM keystore.author_keys WHERE destroyed_at IS NOT NULL"
+            ).fetchone()
+            self._notice_leaving(int(seen[0]) if seen else 0)
         rows = self._execute(
             "SELECT g.blob_path FROM blob_garbage g"
             " WHERE (%s::text[] IS NULL OR g.blob_path = ANY(%s::text[]))"
@@ -2133,50 +2199,12 @@ class Archive:
         return self.blobs.sweep_unreferenced(referenced | queued, grace)
 
     def expire_early(self, kept: timedelta = EARLY_KEPT) -> int:
-        """Forget early markers whose message never came, and edits that a wish kept out; return how
-        many. Only between two pages, and with no event older than ``kept`` waiting: either could
-        still bring the message."""
+        """Forget early markers whose message never came; return how many. Only between two pages,
+        and with no event older than ``kept`` waiting: either could still bring the message."""
         with self._write():
-            gone = self._execute(
-                "WITH d AS (DELETE FROM early_deletions WHERE message_id IN (SELECT message_id"
-                " FROM early_deletions WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)"
-                " RETURNING 1),"
-                " e AS (DELETE FROM kept_out_edits WHERE message_id IN (SELECT message_id"
-                " FROM kept_out_edits WHERE noted_at < now() - %s ORDER BY message_id FOR UPDATE)"
-                " RETURNING 1)"
-                " SELECT (SELECT count(*) FROM d) + (SELECT count(*) FROM e)",
-                (kept, kept),
-            ).fetchone()
-        return int(gone[0]) if gone else 0
-
-    def expire_marks(self, backup_days: int) -> int:
-        """Forget the marks of redacted messages that no archive backup can bring back any more;
-        return how many. ``backup_days``: the age of the oldest backup that could still be restored.
-
-        Never the mark of a stored message. For a removed one, a backup that holds it is older than
-        its redaction record, or than the last restore: that may have brought the message back, and
-        a second one the old record. So the later of the two counts, plus :data:`BACKUP_MARGIN`.
-        With neither, the mark stays.
-
-        What is remembered about hidden thread names (migration 0011) ends likewise, counted from
-        the day the name was hidden: every later backup knows that itself. It isn't in the
-        result."""
-        if backup_days < 1:
-            raise ValueError("backups are kept for at least 1 day")
-        kept = timedelta(days=backup_days) + BACKUP_MARGIN
-        with self._write():
-            self._execute(
-                "DELETE FROM rights.hidden_names WHERE"
-                " greatest(hidden_on::timestamp AT TIME ZONE 'UTC',"
-                " (SELECT max(restored_at) FROM restores)) < now() - %s",
-                (kept,),
-            )
             return self._execute(
-                "DELETE FROM rights.withheld w"
-                " WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = w.message_id)"
-                " AND greatest("  # it ignores a missing one
-                "(SELECT r.redacted_at FROM redactions r WHERE r.message_id = w.message_id),"
-                " (SELECT max(restored_at) FROM restores)) < now() - %s",
+                "DELETE FROM early_deletions WHERE message_id IN (SELECT message_id"
+                " FROM early_deletions WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)",
                 (kept,),
             ).rowcount
 
@@ -2185,33 +2213,32 @@ class Archive:
     def read_message(self, message_id: int) -> dict[str, Any] | None:
         """The latest revision's content, opened with the author's key; None if the message is gone.
 
-        Of a message whose member edited it while out it returns only ``{"withheld": True}``. Its
-        words are gone for good, and a book shows "[text removed: edited by the member]".
-        ``until_understood`` is added if only a newer version nobody understands hides it, and
-        ``until_checked`` if only a restore does (:meth:`icearchive.store.checks.Checks.restored`).
+        ``{"withheld": True}`` and the reason if it mustn't be shown now: ``until_understood`` if it
+        has a newer version nobody understands, and ``until_checked`` if it was restored from a
+        backup and not compared with Discord since
+        (:meth:`icearchive.store.checks.Checks.restored`).
         """
         row = self._execute(
             "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key,"
-            " is_withheld(m.message_id), is_outdated(m.message_id), is_hidden(m.message_id)"
-            " FROM messages m LEFT JOIN message_revisions r USING (message_id)"
-            " LEFT JOIN keystore.author_keys k USING (key_id)"
+            " is_outdated(m.message_id), is_hidden(m.message_id), m.created_at"
+            " FROM messages m JOIN message_revisions r USING (message_id)"
+            " JOIN keystore.author_keys k USING (key_id)"
             " WHERE m.message_id = %s ORDER BY r.revision DESC LIMIT 1",
             (message_id,),
         ).fetchone()
         if row is None:
             return None
-        if row[4] or row[1] is None:
-            return {"withheld": True}
-        if row[5]:
+        if row[4]:
             return {"withheld": True, "until_understood": True}
-        if row[6]:
+        if row[5]:
             return {"withheld": True, "until_checked": True}
         opened = crypto.open_sealed(
             self._open(str(row[2]), row[3]),
             bytes(row[1]),
             f"message:{message_id}:{row[0]}".encode(),
         )
-        return dict(json.loads(opened), revision=row[0])
+        text = _forget(opened.decode(), self._leavers(), row[6])
+        return dict(json.loads(text), revision=row[0])
 
     def revisions(self, message_id: int) -> int:
         row = self._execute(

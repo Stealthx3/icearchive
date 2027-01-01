@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from icearchive.store.archive import Cause
 
 if TYPE_CHECKING:
-    from icearchive.store.archive import Archive
+    from icearchive.store.archive import Archive, Edge, Stretch
 
 ROUTINE = timedelta(days=7)
 
@@ -157,8 +157,9 @@ class Checks:
         messages, and that is where the newest deletions are.
 
         What was deleted here on request is removed again at once: it is still on Discord, so no
-        check would find it. So are the words of messages that their members edited while out."""
+        check would find it. So is everything of people who left."""
         a = self._archive
+        a.remove_who_left()
         paths: list[str] = []
         with a._write():
             for mid, reason in a._execute(
@@ -170,47 +171,8 @@ class Checks:
                     str(r[0])
                     for r in a._execute("SELECT * FROM redact_message(%s, %s)", (mid, reason))
                 ]
-            # And back: a stored message without words is a redacted one. The archive can be newer
-            # than the rights backup.
-            a._execute(
-                "INSERT INTO rights.withheld SELECT message_id FROM messages m WHERE NOT EXISTS"
-                " (SELECT 1 FROM message_revisions r WHERE r.message_id = m.message_id)"
-                " ORDER BY message_id ON CONFLICT DO NOTHING"
-            )
-            paths += [
-                str(r[0])
-                for r in a._execute(
-                    "SELECT redact_words(message_id) FROM rights.withheld"
-                    " JOIN messages USING (message_id)"
-                )
-            ]
-            a._execute("INSERT INTO restores VALUES (now()) ON CONFLICT DO NOTHING")
-            # Names that were hidden after the backup was made. The stored one goes as well: it may
-            # be older than the hidden one, and then that would look like a rename and be shown.
-            # First, as in migration 0007, by the mark: for a row that was never counted.
-            a._execute(
-                "UPDATE channels c SET name_hidden = true, sealed_name = NULL, name_key_id = NULL"
-                " WHERE c.kind = 'thread' AND c.name_hidings = 0"
-                " AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
-                " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
-            )
-            # Then by the count, with or without a mark. A row with the full count is from after,
-            # and right: the thread may have been renamed since. This counts as a hiding, too, or a
-            # second restore could find a row with the same count.
-            a._execute(
-                "UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1"
-                " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
-                " AND c.name_hidings < h.hidings"
-            )
-            # And back: the archive can be newer than the rights backup.
-            a._execute(
-                "INSERT INTO rights.hidden_names AS h"
-                " SELECT channel_id, name_hidings, (now() AT TIME ZONE 'UTC')::date"
-                " FROM channels WHERE name_hidings > 0 ORDER BY channel_id"
-                " ON CONFLICT (thread_id) DO UPDATE SET hidings = EXCLUDED.hidings,"
-                " hidden_on = greatest(h.hidden_on, EXCLUDED.hidden_on)"
-                " WHERE h.hidings < EXCLUDED.hidings"
-            )
+            # The backup names them still, in what others wrote.
+            a._execute("UPDATE rights.leavers SET mentions_gone = false")
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"
                 " SELECT channel_id, CASE WHEN deleted_at IS NULL THEN now() END, now()"
@@ -235,30 +197,34 @@ class Checks:
             )
         return self.state(channel_id)
 
-    def advance(self, channel_id: int, before_id: int) -> None:
-        """Everything from ``before_id`` up was compared. It never moves up again."""
+    def advance(self, channel_id: int, stretch: Stretch) -> Edge:
+        """This was compared. Settles where somebody who left wrote, and returns where to go on.
+        The stored position never moves up again, and never is the ID of somebody who left."""
         a = self._archive
         with a._write():
-            a._execute(
-                "UPDATE capture_checks SET before_id = least(before_id, %s)"
-                " WHERE channel_id = %s AND started_at IS NOT NULL",
-                (before_id, channel_id),
-            )
+            edge, kept = a._settle(channel_id, stretch)
+            if stretch.low > 0 and kept:
+                a._execute(
+                    "UPDATE capture_checks SET before_id = least(before_id, %s)"
+                    " WHERE channel_id = %s AND started_at IS NOT NULL",
+                    (min(kept), channel_id),
+                )
+        return edge
 
     def finish(self, channel_id: int, name_seen: bool) -> CheckState:
         """The running check reached the channel's first message. If there was another gap
         meanwhile, a check stays owed, since that gap. What a restore hid is shown again.
 
         ``name_seen``: whether the channel's current name was stored in this pass. After a restore
-        the stored name of a thread may be an old one, and then it stays hidden until the thread
-        is renamed."""
+        the stored name of a thread may be an old one, and then it is dropped."""
         a = self._archive
         with a._write():
             if not name_seen:
                 a._execute(
-                    "UPDATE channels c SET name_hidden = true FROM capture_checks k"
+                    "UPDATE channels c SET sealed_name = NULL, name_key_id = NULL"
+                    " FROM capture_checks k"
                     " WHERE c.channel_id = %s AND k.channel_id = c.channel_id"
-                    " AND c.kind = 'thread' AND NOT c.name_hidden"
+                    " AND c.kind = 'thread'"
                     " AND k.started_at IS NOT NULL AND k.restored_at IS NOT NULL",
                     (channel_id,),
                 )

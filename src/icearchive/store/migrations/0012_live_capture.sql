@@ -1,36 +1,21 @@
--- 0012_live_capture: what the store needs before events arrive while pages are read
--- (docs/design/live-capture.md, sections 1 to 3, 5 and 6).
+-- 0012_live_capture: what the store needs before events arrive while pages are read (docs/design/live-capture.md), and
+-- what leaving the archive means (docs/design/leaving.md): everything of the member goes, and "Someone wrote something
+-- here" stands where they wrote.
 
 -- 1. A refused message is asked for by itself, once per event, instead of checking its whole channel.
 ALTER TABLE refused_messages
     ADD COLUMN cause text NOT NULL DEFAULT 'not_understood' CHECK (cause IN
         ('not_understood',      -- an event or a message in an unknown shape
          'dropped',             -- too much was waiting, so the text was let go
-         'not_written',         -- the database refused it, or would remove it again
-         'wish')),              -- an older version was stored after an edit that its member's opt-out kept out
+         'not_written')),       -- the database refused it, or would remove it again
     ADD COLUMN asked_at timestamptz NULL;       -- Discord has answered since, or needn't be asked; NULL: ask
 -- What was refused before was read, not told by an event: a check looks at it again.
 UPDATE refused_messages SET asked_at = refused_at;
 CREATE INDEX refused_messages_to_ask_idx ON refused_messages (channel_id, refused_at) WHERE asked_at IS NULL;
 
--- An edit that its member's opt-out keeps out, of a message that isn't stored: an older version may still be on its way.
--- If one is stored, it becomes a refusal like the others. A table of its own, because these notes are left out of the
--- archive's backup (docs/RAW-STORE.md): they concern somebody who wants nothing kept. Forgotten after 24 hours.
-CREATE TABLE kept_out_edits (
-    message_id      bigint      PRIMARY KEY CHECK (message_id > 0),
-    noted_at        timestamptz NOT NULL DEFAULT now()
-);
-CREATE OR REPLACE FUNCTION forget_refused_message() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    DELETE FROM refused_messages WHERE message_id = NEW.message_id;
-    DELETE FROM kept_out_edits WHERE message_id = NEW.message_id;
-    RETURN NULL;
-END;
-$$;
-
 -- 2. Messages deleted here on request while they are still on Discord. Neither a restore nor a later backfill may
--- bring them back. In the rights schema, whose newest copy wins. The day only, as in rights.hidden_names.
--- IF NOT EXISTS: a newer rights backup already has it.
+-- bring them back. In the rights schema, whose newest copy wins. The day only.
+-- IF NOT EXISTS, here and below: a newer rights backup already has it.
 CREATE TABLE IF NOT EXISTS rights.deleted_messages (
     message_id      bigint      PRIMARY KEY CHECK (message_id > 0),
     reason          text        NOT NULL CHECK (reason IN ('member_request', 'moderator')),
@@ -54,119 +39,184 @@ BEGIN
 END;
 $$;
 
--- 3. A member who is out changes the words or files of a stored message: the old ones go for good (the owner's decision), with the link
--- previews and files, because nobody can say what of them the edit took away. The message's row stays, and its number
--- in rights.withheld says why it has no words: "[text removed: edited by the member]". Returns the files to delete.
-CREATE FUNCTION redact_words(p_message_id bigint)
+-- 3. Everybody who left, for good or not, by keyed hash. One table instead of erasures, opt_outs and opt_out_periods.
+CREATE TABLE IF NOT EXISTS rights.leavers (
+    author_hash     bytea       PRIMARY KEY CHECK (length(author_hash) = 32),
+    for_good        boolean     NOT NULL,       -- they asked to be erased: no way back
+    returned_at     timestamptz NULL,           -- what they wrote after this is archived; NULL: still out
+    mentions_gone   boolean     NULL DEFAULT false,  -- others' stored words name them no more; NULL: being done
+    CHECK (NOT (for_good AND returned_at IS NOT NULL))
+);
+DO $$
+BEGIN
+    IF to_regclass('rights.erasures') IS NOT NULL THEN
+        INSERT INTO rights.leavers (author_hash, for_good)
+            SELECT author_hash, true FROM rights.erasures ON CONFLICT DO NOTHING;
+        INSERT INTO rights.leavers (author_hash, for_good)
+            SELECT author_hash, false FROM rights.opt_outs ON CONFLICT DO NOTHING;
+        INSERT INTO rights.leavers (author_hash, for_good, returned_at)
+            SELECT author_hash, false, max(opted_in_at) FROM rights.opt_out_periods GROUP BY author_hash
+            ON CONFLICT DO NOTHING;
+    END IF;
+END;
+$$;
+DROP TABLE IF EXISTS rights.erasures, rights.opt_outs, rights.opt_out_periods;
+
+-- 4. Where somebody who left wrote: after which entry, and nothing else. An entry is a stored message or a redaction
+-- record; 0 is the channel's beginning. Several in a row are one, so the row doesn't say how many or whether it was one
+-- person. No ID, time or number of theirs.
+CREATE TABLE someone_wrote (
+    channel_id      bigint      NOT NULL REFERENCES channels ON DELETE CASCADE,
+    after_id        bigint      NOT NULL CHECK (after_id >= 0),
+    PRIMARY KEY (channel_id, after_id)
+);
+CREATE INDEX redactions_channel_id_idx ON redactions (channel_id, message_id);
+
+CREATE FUNCTION entry_before(p_channel_id bigint, p_id bigint) RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT greatest(0,
+        (SELECT max(message_id) FROM messages WHERE channel_id = p_channel_id AND message_id < p_id),
+        (SELECT max(message_id) FROM redactions WHERE channel_id = p_channel_id AND message_id < p_id))
+$$;
+CREATE FUNCTION entry_after(p_channel_id bigint, p_id bigint) RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT least(
+        (SELECT min(message_id) FROM messages WHERE channel_id = p_channel_id AND message_id > p_id),
+        (SELECT min(message_id) FROM redactions WHERE channel_id = p_channel_id AND message_id > p_id))
+$$;
+
+-- Whoever changes placeholders, or removes what they hang on, holds this lock: otherwise one could be hung on an entry
+-- that is just going. Taken after the member's, the messages' and the refusals', before cursors and checks.
+CREATE FUNCTION lock_places() RETURNS void LANGUAGE sql AS $$
+    SELECT pg_advisory_xact_lock(485097476, 0);
+$$;
+
+-- These messages are of people who left, so nothing may keep their IDs: not as what a reply answers, and not as the
+-- place where reading goes on. That moves to an entry nearby, and a little is read twice.
+CREATE FUNCTION forget_ids(p_ids bigint[]) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE messages SET reply_to_id = NULL WHERE reply_to_id = ANY(p_ids);
+    UPDATE capture_cursors SET oldest_message_id = entry_after(channel_id, oldest_message_id)
+        WHERE oldest_message_id = ANY(p_ids);
+    UPDATE capture_cursors SET newest_message_id = nullif(entry_before(channel_id, newest_message_id), 0)
+        WHERE newest_message_id = ANY(p_ids);
+    UPDATE capture_checks SET before_id = entry_after(channel_id, before_id) WHERE before_id = ANY(p_ids);
+END;
+$$;
+CREATE INDEX messages_reply_idx ON messages (reply_to_id) WHERE reply_to_id IS NOT NULL;
+
+-- Before lock_places(), by whoever calls forget_ids() after it: message rows are locked before the places everywhere,
+-- or two writes could wait for each other.
+CREATE FUNCTION lock_replies(p_ids bigint[]) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM 1 FROM messages WHERE reply_to_id = ANY(p_ids) ORDER BY message_id FOR UPDATE;
+END;
+$$;
+
+-- 5. Remove everything of a member, or what they wrote up to p_until. The caller holds the member's lock and has them
+-- on the list. p_written: the kinds of messages that people write; what Discord wrote about them leaves no placeholder.
+-- Returns the files to delete.
+CREATE FUNCTION remove_member(p_author_id bigint, p_written text[], p_until timestamptz DEFAULT NULL)
 RETURNS SETOF text
 LANGUAGE plpgsql AS $$
-BEGIN
-    INSERT INTO blob_garbage (blob_path)
-        SELECT blob_path FROM attachments WHERE message_id = p_message_id AND blob_path IS NOT NULL
-        ON CONFLICT DO NOTHING;
-    RETURN QUERY DELETE FROM attachments WHERE message_id = p_message_id AND blob_path IS NOT NULL
-        RETURNING blob_path;
-    DELETE FROM attachments WHERE message_id = p_message_id;
-    DELETE FROM message_revisions WHERE message_id = p_message_id;
-END;
-$$;
-SELECT count(*) FROM (SELECT redact_words(w.message_id) FROM rights.withheld w JOIN messages USING (message_id)) AS gone;
-
--- 4. Whether a thread may have a name at all. Started from a message, it often has that message's words as one. Not
--- while they are redacted, and never again once the message was deleted or its member erased. A removal by retention
--- is nobody's wish, and a post's title in a forum is a text of its own. Ask it in the same query as the name; it must
--- stay STABLE, for the reason given at is_withheld.
-CREATE FUNCTION is_nameless(p_thread_id bigint, p_parent_id bigint) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT (is_withheld(p_thread_id)
-            OR EXISTS (SELECT 1 FROM redactions r WHERE r.message_id = p_thread_id AND r.reason <> 'retention')
-            OR EXISTS (SELECT 1 FROM early_deletions e WHERE e.message_id = p_thread_id)
-            OR EXISTS (SELECT 1 FROM rights.deleted_messages d WHERE d.message_id = p_thread_id))
-        AND NOT EXISTS (SELECT 1 FROM channels p WHERE p.channel_id = p_parent_id AND p.kind = 'forum')
-$$;
-
--- 5. Every hiding of a thread's name counts, also of one that is hidden already, and takes the stored name along:
--- it may be older than the hidden one, and then that would look like a rename and be shown. To hide a hidden name
--- again, raise name_hidings; the trigger sets it to the right count.
-CREATE OR REPLACE FUNCTION note_hidden_name() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-    counted integer := 0;
+    ids bigint[];
+    places bigint[];
+    said boolean[];
 BEGIN
-    IF NOT NEW.name_hidden THEN
-        RETURN NEW;
+    -- Theirs and the replies to them, in one order.
+    PERFORM 1 FROM messages WHERE message_id IN (
+            SELECT message_id FROM messages
+                WHERE author_id = p_author_id AND (p_until IS NULL OR created_at <= p_until)
+            UNION SELECT r.message_id FROM messages r JOIN messages m ON m.message_id = r.reply_to_id
+                WHERE m.author_id = p_author_id AND (p_until IS NULL OR m.created_at <= p_until))
+        ORDER BY message_id FOR UPDATE;
+    SELECT coalesce(array_agg(message_id ORDER BY message_id), '{}'),
+           coalesce(array_agg(channel_id ORDER BY message_id), '{}'),
+           coalesce(array_agg(kind = ANY(p_written) ORDER BY message_id), '{}')
+        INTO ids, places, said
+        FROM messages WHERE author_id = p_author_id AND (p_until IS NULL OR created_at <= p_until);
+    INSERT INTO blob_garbage (blob_path)
+        SELECT blob_path FROM attachments WHERE message_id = ANY(ids) AND blob_path IS NOT NULL
+        ON CONFLICT DO NOTHING;
+    RETURN QUERY SELECT blob_path FROM attachments WHERE message_id = ANY(ids) AND blob_path IS NOT NULL;
+    DELETE FROM refused_messages WHERE message_id = ANY(ids);
+    PERFORM lock_places();
+    DELETE FROM messages WHERE message_id = ANY(ids);
+    -- A placeholder that hung on one of them hangs on the entry before it now, and becomes one with theirs.
+    INSERT INTO someone_wrote
+        SELECT DISTINCT g.channel_id, entry_before(g.channel_id, g.message_id)
+        FROM unnest(ids, places, said) AS g(message_id, channel_id, said)
+        WHERE g.said OR EXISTS (SELECT 1 FROM someone_wrote w
+                                WHERE w.channel_id = g.channel_id AND w.after_id = g.message_id)
+        ON CONFLICT DO NOTHING;
+    DELETE FROM someone_wrote w USING unnest(ids, places) AS g(message_id, channel_id)
+        WHERE w.channel_id = g.channel_id AND w.after_id = g.message_id;
+    PERFORM forget_ids(ids);
+    -- The names of threads they started are their words. (The thread's ID holds the time it was started.)
+    UPDATE channels SET sealed_name = NULL, name_key_id = NULL, owner_id = NULL
+        WHERE owner_id = p_author_id AND (p_until IS NULL
+            OR to_timestamp(((channel_id >> 22) + 1420070400000) / 1000.0) <= p_until);
+    DELETE FROM author_profiles WHERE author_id = p_author_id AND (p_until IS NULL OR captured_at <= p_until);
+    IF p_until IS NULL THEN
+        UPDATE keystore.author_keys SET wrapped_key = NULL, destroyed_at = now()
+            WHERE author_id = p_author_id AND destroyed_at IS NULL;
+        DELETE FROM authors WHERE author_id = p_author_id;
     END IF;
-    IF TG_OP = 'UPDATE' THEN
-        IF OLD.name_hidden AND NEW.name_hidings <= OLD.name_hidings THEN
-            RETURN NEW;
-        END IF;
-        counted := OLD.name_hidings;
-    END IF;
-    NEW.name_hidings := 1 + greatest(counted,
-        (SELECT h.hidings FROM rights.hidden_names h WHERE h.thread_id = NEW.channel_id));
-    NEW.sealed_name := NULL;
-    NEW.name_key_id := NULL;
-    RETURN NEW;
 END;
 $$;
+DROP FUNCTION erase_author(bigint, bytea);
+-- How many keys were ever destroyed tells every other process to forget the ones it holds in memory.
+CREATE INDEX author_keys_destroyed_idx ON keystore.author_keys (destroyed_at) WHERE destroyed_at IS NOT NULL;
 
-CREATE OR REPLACE FUNCTION remember_hidden_name() RETURNS trigger LANGUAGE plpgsql AS $$
+-- 6. A thread started from a message has the message's ID, and often its words as a name. So it has a name only while
+-- that message is stored. A thread without one can't be told from a thread whose first message the archive never had,
+-- so it has none either. A post's title in a forum is a text of its own. Replaces counting how often a name was hidden.
+CREATE FUNCTION may_have_name(p_thread_id bigint, p_parent_id bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM channels p WHERE p.channel_id = p_parent_id AND p.kind = 'forum')
+        OR EXISTS (SELECT 1 FROM messages m WHERE m.message_id = p_thread_id)
+$$;
+DROP TRIGGER channels_note_hidden_name ON channels;
+DROP TRIGGER channels_remember_hidden_name ON channels;
+DROP FUNCTION note_hidden_name();
+DROP FUNCTION remember_hidden_name();
+UPDATE channels c SET sealed_name = NULL, name_key_id = NULL
+    WHERE c.sealed_name IS NOT NULL AND (c.name_hidden OR NOT may_have_name(c.channel_id, c.parent_id));
+ALTER TABLE channels DROP COLUMN name_hidden, DROP COLUMN name_hidings;
+DROP TABLE IF EXISTS rights.hidden_names;
+
+-- By trigger, so that no way of removing a message can forget it.
+CREATE FUNCTION drop_thread_name() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF NOT NEW.name_hidden THEN
-        RETURN NULL;
-    END IF;
-    IF TG_OP = 'UPDATE' THEN
-        IF OLD.name_hidden AND NEW.name_hidings <= OLD.name_hidings THEN
-            RETURN NULL;
-        END IF;
-    END IF;
-    INSERT INTO rights.hidden_names AS h
-        VALUES (NEW.channel_id, NEW.name_hidings, (now() AT TIME ZONE 'UTC')::date)
-        ON CONFLICT (thread_id) DO UPDATE
-        SET hidings = EXCLUDED.hidings, hidden_on = greatest(h.hidden_on, EXCLUDED.hidden_on);
+    UPDATE channels c SET sealed_name = NULL, name_key_id = NULL
+        WHERE c.channel_id = OLD.message_id AND c.sealed_name IS NOT NULL
+        AND NOT may_have_name(c.channel_id, c.parent_id);
     RETURN NULL;
 END;
 $$;
+CREATE TRIGGER messages_drop_thread_name AFTER DELETE ON messages
+    FOR EACH ROW EXECUTE FUNCTION drop_thread_name();
 
--- Threads of messages that were removed before this migration.
-UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1
-    WHERE c.kind = 'thread' AND c.sealed_name IS NOT NULL AND is_nameless(c.channel_id, c.parent_id);
-
--- 6. An edit is stored like a message now, so none waits for its message. Those that did are read again by the check
--- that every start owes. erase_author is as in 0003, without early edits; and the threads started from the member's
--- messages lose their names, whoever gave them.
-CREATE OR REPLACE FUNCTION erase_author(p_author_id bigint, p_author_hash bytea)
-RETURNS SETOF text
-LANGUAGE plpgsql AS $$
+-- 7. No stored words of a member who is out are left that could be edited, so nothing is marked any more. Old marks
+-- become refusals: hidden until Discord was asked. An edit is stored like a message now, so none waits for its message.
+DO $$
 BEGIN
-    PERFORM 1 FROM messages WHERE author_id = p_author_id ORDER BY message_id FOR UPDATE;
-    INSERT INTO blob_garbage (blob_path)
-        SELECT a.blob_path FROM attachments a JOIN messages m USING (message_id)
-        WHERE m.author_id = p_author_id AND a.blob_path IS NOT NULL
-        ON CONFLICT DO NOTHING;
-    RETURN QUERY
-        SELECT a.blob_path FROM attachments a JOIN messages m USING (message_id)
-        WHERE m.author_id = p_author_id AND a.blob_path IS NOT NULL;
-    -- Only the day (UTC): one exact time would mark all these records as one person's.
-    INSERT INTO redactions (message_id, channel_id, created_at, reason, redacted_at)
-        SELECT message_id, channel_id, created_at, 'member_erasure',
-               date_trunc('day', now(), 'UTC')
-        FROM messages WHERE author_id = p_author_id ORDER BY message_id
-        ON CONFLICT (message_id) DO NOTHING;
-    PERFORM 1 FROM channels c JOIN messages m ON m.message_id = c.channel_id
-        WHERE m.author_id = p_author_id ORDER BY c.channel_id FOR UPDATE OF c;
-    UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1
-        FROM messages m WHERE m.message_id = c.channel_id AND m.author_id = p_author_id
-        AND c.kind = 'thread' AND is_nameless(c.channel_id, c.parent_id);
-    DELETE FROM messages WHERE author_id = p_author_id;
-    UPDATE channels SET sealed_name = NULL, name_key_id = NULL, owner_id = NULL
-        WHERE owner_id = p_author_id;
-    DELETE FROM author_profiles WHERE author_id = p_author_id;
-    UPDATE keystore.author_keys
-        SET wrapped_key = NULL, destroyed_at = now()
-        WHERE author_id = p_author_id AND destroyed_at IS NULL;
-    INSERT INTO rights.erasures (author_hash) VALUES (p_author_hash) ON CONFLICT DO NOTHING;
-    DELETE FROM rights.opt_outs WHERE author_hash = p_author_hash;
-    DELETE FROM authors WHERE author_id = p_author_id;
+    IF to_regclass('rights.withheld') IS NOT NULL THEN
+        INSERT INTO refused_messages (message_id, channel_id, cause)
+            SELECT message_id, channel_id, 'not_written' FROM rights.withheld JOIN messages USING (message_id)
+            ON CONFLICT DO NOTHING;
+    END IF;
 END;
 $$;
+CREATE OR REPLACE FUNCTION is_outdated(p_message_id bigint) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM refused_messages r WHERE r.message_id = p_message_id)
+$$;
+COMMENT ON FUNCTION is_outdated(bigint) IS
+    'Must stay STABLE: it then sees the same snapshot as the query that calls it. As VOLATILE it would take a'
+    ' newer one, and a refusal that went meanwhile would let the old words through. NULL counts as not outdated:'
+    ' after an outer join, coalesce it.';
+COMMENT ON FUNCTION is_hidden(bigint) IS 'Must stay STABLE, for the reason given at is_outdated.';
+COMMENT ON FUNCTION is_unchecked(bigint) IS 'Must stay STABLE, for the reason given at is_outdated.';
+DROP FUNCTION is_withheld(bigint);
+DROP TABLE IF EXISTS rights.withheld;
+DROP TABLE restores;
 DROP TABLE early_edits;

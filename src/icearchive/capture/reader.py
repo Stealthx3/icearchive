@@ -38,9 +38,11 @@ from icearchive.store.archive import (
     Archive,
     CommitUnknownError,
     ConnectionLostError,
+    Edge,
     FileProblem,
     Gap,
     StoreError,
+    Stretch,
 )
 
 log = logging.getLogger(__name__)
@@ -526,6 +528,18 @@ class NoContentError(SourceError):
 
     def __init__(self) -> None:
         super().__init__("the bot lacks the message content intent; nothing is read without it")
+
+
+def stretch(page: Page, edge: Edge, read_at: datetime, first_time: bool = False) -> Stretch:
+    """A page that was read backwards, for the store to settle the placeholders in it."""
+    return Stretch(
+        messages=[m for m in page if isinstance(m, Message)],
+        unclear=[m.id for m in page if isinstance(m, Malformed)],
+        edge=edge,
+        low=min((m.id for m in page), default=0),
+        read_at=read_at,
+        first_time=first_time,
+    )
 
 
 def _any_blank(page: Page) -> bool:

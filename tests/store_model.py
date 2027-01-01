@@ -2,15 +2,16 @@
 
 This file is meant to be checked by reading. It knows only what is true on Discord and what the
 archive was told, and nothing of how the archive works. ``made_up_discord`` moves things and asks
-the judge after every write. The rules are those of ``docs/design/live-capture.md``, section 10.
+the judge after every write. The rules are those of ``docs/design/leaving.md``, section 6, and of
+``docs/design/live-capture.md``, section 10.
 
 **What it doesn't judge:** profiles, link previews, mentions, deleted channels, retention and blank
-messages. Nor whether the older messages of a member who is out stay visible: that is a question to
-the owner, so nothing is demanded of them while their member is out.
+messages. Those have tests of their own.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -18,19 +19,17 @@ from datetime import datetime
 @dataclass
 class Member:
     name: str
-    out: bool = False
-    erased: bool = False
-    last_in: datetime | None = None  # when they last came back
+    out: bool = False  # left the archive, for good or not
+    erased: bool = False  # for good
 
 
 @dataclass
 class Version:
-    """What a message said from ``at`` on. ``while_out``: written while its member was out."""
+    """What a message said from ``at`` on."""
 
     at: datetime
     words: str
     files: frozenset[int]
-    while_out: bool
 
 
 @dataclass
@@ -38,51 +37,40 @@ class Post:
     number: int
     member: Member
     versions: list[Version]
+    someone: bool = False  # its member was out when they wrote it, or left afterwards: for good
     deleted_at: datetime | None = None  # on Discord
     removed_here: bool = False  # on request, while it stays on Discord
     names: list[tuple[datetime, str]] = field(default_factory=list)  # of the thread started from it
     owner: Member | None = None  # who started that thread
-    owner_was_out: bool = False  # when the message was written: so old is the thread, too
+    owner_left: bool = False  # was out when it was started, or left afterwards: for good
 
     # What the archive was told. It counts even if the archive couldn't store it.
     told: int = -1  # the newest version
     told_deleted: bool = False
+    gone: bool = False  # the same, since the last restore
     not_understood: bool = False  # nobody understood what it was told of the newest version
     unchecked: bool = False  # restored from a backup, and not compared with Discord since
-    name_told: bool = False
     name_unchecked: bool = False  # restored, and not read since
     allowed: int = -1  # the newest version it was ever told that it could take
     taken: int = -1  # the same, but since the last restore: what it can have stored
-    kept_out: bool = False  # a wish kept an edit out, and none from after their return came since
-    redacted: bool = False  # the same, and an older version was stored: its words are removed
-    gone: bool = False  # it was stored, and then deleted, or its member erased
-    # When a redaction ended, and how many versions were old then.
-    lifted: list[tuple[datetime, int]] = field(default_factory=list)
+    placed: bool = False  # it must have a placeholder: it was stored, or told of by an event
 
 
 # ---------- what the archive is told ----------
 
 
-def told_version(post: Post, version: int, now: datetime, listed: bool = True) -> None:
+def told_version(post: Post, version: int, listed: bool = True, event: bool = False) -> None:
     """``listed``: whether the admins want its channel archived. If not, nothing new is taken."""
     post.told = max(post.told, version)
     post.not_understood = post.not_understood and version < post.told
-    if post.member.erased or post.versions[0].while_out:
-        return  # nothing of it was ever let in, so there is nothing to hide
-    edit = post.versions[version]
-    if not post.member.out and not edit.while_out:
-        if not listed and post.allowed < 0:
-            return
-        post.allowed = max(post.allowed, version)
-        if listed or post.taken >= 0:
-            post.taken = max(post.taken, version)
-        if post.kept_out and post.member.last_in is not None and edit.at > post.member.last_in:
-            if post.redacted:
-                post.lifted.append((now, version))
-            post.kept_out = post.redacted = False
-    elif version > max(post.taken, 0):
-        post.kept_out = True
-        post.redacted = post.redacted or (post.taken >= 0 and not _removed(post))
+    if post.someone:
+        post.placed = post.placed or (event and listed and not _removed(post))
+        return
+    if not listed and post.allowed < 0:
+        return
+    post.allowed = max(post.allowed, version)
+    if listed or post.taken >= 0:
+        post.taken = max(post.taken, version)
 
 
 def told_unclear(post: Post, version: int, deletion: bool, listed: bool = True) -> None:
@@ -94,30 +82,24 @@ def told_unclear(post: Post, version: int, deletion: bool, listed: bool = True) 
 
 
 def told_deleted(post: Post) -> None:
-    post.told_deleted = True
-    post.gone = post.gone or post.taken >= 0
+    post.told_deleted = post.gone = True
 
 
-def told_erased(post: Post) -> None:
-    post.gone = post.gone or post.taken >= 0
-    post.redacted = False  # nothing is left that could be
+def told_left(post: Post) -> None:
+    """Its member left, for good or not."""
+    post.placed = post.placed or (post.taken >= 0 and not _removed(post))
+    post.someone = True
 
 
 def told_name(post: Post) -> None:
     """The archive read the name the thread has now."""
-    if not post.name_told and not post.redacted:
-        # Accepted limit (design, section 8): the message was redacted, and edited again after its
-        # member's return, before the thread was first saved. Only in this order may its name say
-        # the old words.
-        post.lifted.clear()
-    post.name_told = True
     post.name_unchecked = False
 
 
 def told_restored(post: Post) -> None:
     post.unchecked = post.name_unchecked = True
     post.taken = -1  # what the backup holds of it is older, or nothing
-    post.gone = False  # the backup can hold it, until the deletion or erasure is repeated
+    post.gone = post.placed = False  # the backup can be from before
 
 
 # ---------- the rules ----------
@@ -131,66 +113,43 @@ def forbids(post: Post, version: int) -> str | None:
     """Why this version must not be shown now, or None if it may be."""
     if _removed(post):
         return "it was deleted"
-    if post.member.erased:
-        return "its member was erased"
+    if post.someone:
+        return "its member left after writing it, or was out"
     if version < post.told:
         return f"the archive was told of version {post.told}"
-    if post.versions[version].while_out or post.versions[0].while_out:
-        return "its member was out when they wrote it"
     if version > post.allowed:
-        return "the archive was only told of it against a wish, or off the list"
-    if post.redacted:
-        return "its member edited it while out, and not since they came back"
+        return "the archive was only told of it while its channel was off the list"
     if post.unchecked:
         return "its channel wasn't checked since the restore"
     return None
 
 
-def words_must_be_gone(post: Post) -> bool:
-    """Not only hidden: nothing of its text or files is stored any more, though the message is."""
-    return post.redacted
+def no_trace_allowed(post: Post) -> bool:
+    """Nothing may hold its ID: its member left. (A record of its deletion from before they left
+    holds the ID, and no longer whose it was.)"""
+    return post.someone and not (_removed(post) or post.deleted_at is not None)
 
 
 def name_must_be_gone(post: Post) -> bool:
-    """A thread's name often quotes the message it was started from. As long as that one is
-    redacted, and for good once it was deleted or its member erased, no name of it is stored."""
-    return post.redacted or post.gone or post.removed_here
+    """A thread's name often quotes the message it was started from. So none is stored, and not only
+    hidden, once that message went, whichever way; nor once whoever started the thread left."""
+    return post.someone or post.removed_here or post.gone or post.owner_left
 
 
-def forbids_name(post: Post, name: str) -> bool:
-    """After a redaction, a name from before its end that says words replaced by then stays hidden.
-    Whoever gives it after that knows what they do. The name is the words of whoever started the
-    thread, so it goes with them as well."""
-    if name_must_be_gone(post):
+def forbids_name(post: Post) -> bool:
+    if name_must_be_gone(post) or post.name_unchecked:
         return True
-    if post.name_unchecked or (post.owner is not None and post.owner.erased):
-        return True
-    if post.not_understood and not (post.told_deleted or post.member.erased):
-        return True  # once the message is removed, nothing newer of it is waited for
-    given = max((at for at, n in post.names if n == name), default=None)
-    return any(
-        name in [v.words for v in post.versions[:old]] and (given is None or given <= since)
-        for since, old in post.lifted
-    )
+    return post.not_understood and not post.told_deleted  # then nothing newer is waited for
 
 
 def must_be_gone(post: Post) -> bool:
     """In the end, nothing at all is stored of it."""
-    return (
-        post.deleted_at is not None
-        or post.removed_here
-        or post.member.erased
-        or post.versions[0].while_out
-    )
+    return post.deleted_at is not None or post.removed_here or post.someone
 
 
 def must_be_shown(post: Post) -> bool:
     """In the end, its newest version is shown. Or hiding everything would be a way to pass."""
-    last, back = post.versions[-1], post.member.last_in
-    if must_be_gone(post) or post.member.out or last.while_out:
-        return False
-    # Kept out once by a wish: only an edit from after they came back brings it back.
-    return not post.kept_out or (back is not None and last.at > back)
+    return not must_be_gone(post)
 
 
 def newest_was_let_in(post: Post) -> bool:
@@ -199,8 +158,30 @@ def newest_was_let_in(post: Post) -> bool:
 
 
 def name_must_be_shown(post: Post) -> bool:
-    """After two readings that differ, the thread's newest name is shown if its message is."""
-    owner = post.owner
-    if owner is None or owner.erased or owner.out or post.owner_was_out:
-        return False
-    return must_be_shown(post)
+    return must_be_shown(post) and post.owner is not None and not post.owner_left
+
+
+# ---------- placeholders: "Someone wrote something here." ----------
+
+
+def must_have_a_place(post: Post) -> bool:
+    """A placeholder that the archive had reason for doesn't vanish, unless its message did."""
+    return post.someone and post.placed and post.deleted_at is None and not _removed(post)
+
+
+def places_at_the_end(
+    posts: Sequence[tuple[int, Post]], entries: Sequence[int]
+) -> tuple[set[int], set[int]]:
+    """After which entries of a channel a placeholder must stand in the end, and after which one
+    may. ``posts``: all there ever were, with their IDs. ``entries``: the IDs of what others wrote
+    and the archive stores, or has a record of. 0 is the channel's beginning.
+
+    Exactly one wherever somebody who left wrote between two entries, however many wrote there, and
+    none elsewhere. If all of that was deleted on Discord, the archive may not know."""
+    must: set[int] = set()
+    may: set[int] = set()
+    for message_id, post in posts:
+        if post.someone and not post.removed_here:
+            after = max((e for e in entries if e < message_id), default=0)
+            (must if post.deleted_at is None else may).add(after)
+    return must, must | may

@@ -273,6 +273,11 @@ def message(data: Data) -> Message:
             reply_to_id=_maybe_id((d.get("message_reference") or {}).get("message_id"))
             if number == REPLY
             else None,
+            reply_to_author_id=_maybe_id(
+                ((d.get("referenced_message") or {}).get("author") or {}).get("id")
+            )
+            if number == REPLY
+            else None,
             pinned=bool(d.get("pinned", False)),
             edited_at=_time(d["edited_timestamp"]),
             embeds=tuple(dict(e) for e in d["embeds"] if e.get("type") != _POLL_RESULT),

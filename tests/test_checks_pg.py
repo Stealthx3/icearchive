@@ -3,22 +3,40 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import psycopg
 import pytest
 
-from icearchive.model import Channel
+from icearchive.model import Author, Channel, Message
 from icearchive.store import archive as archive_module
-from icearchive.store.archive import MANY_QUESTIONS, Archive, CommitUnknownError
+from icearchive.store.archive import MANY_QUESTIONS, Archive, CommitUnknownError, Stretch
 from icearchive.store.checks import Checks, CheckState
 from tests.breaking_proxy import BreakingProxy
-from tests.pg import KEYRING, Conn, count
+from tests.pg import KEYRING, Conn
 from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, SAM, T0, edited_at, image, message
-from tests.test_withheld_pg import LATER, NEW, OLD, edited, marked, minutes, shown
 
 pytestmark = pytest.mark.pg
+OLD, NEW = "the old words", "the new words"
+
+
+def minutes(n: int) -> datetime:
+    return T0 + timedelta(minutes=n)
+
+
+def edited(content: str, at: datetime, author: Author = SAM, mid: int = 1) -> Message:
+    return edited_at(at, mid, author, content)
+
+
+def shown(archive: Archive, mid: int = 1) -> object:
+    """What a book, a search or somebody else's export would get."""
+    return (archive.read_message(mid) or {}).get("content")
+
+
+def down_to(message_id: int) -> Stretch:
+    """A page was read down to this message, which nobody understood."""
+    return Stretch(unclear=[message_id], low=message_id)
 
 
 @pytest.fixture
@@ -36,7 +54,7 @@ def test_a_gap_is_owed_until_a_later_check_is_done(checks: Checks) -> None:
     assert checks.owe() == 2
     assert checks.state(GENERAL).owed_since == owed  # still since the first gap
     assert checks.begin(GENERAL).running
-    checks.advance(GENERAL, 1)
+    checks.advance(GENERAL, down_to(1))
     assert checks.state(GENERAL).owed_since == owed
     done = checks.finish(GENERAL, name_seen=True)
     assert (done.owed_since, done.running, done.before_id) == (None, False, None)
@@ -48,7 +66,7 @@ def test_a_gap_is_owed_until_a_later_check_is_done(checks: Checks) -> None:
 def test_a_gap_during_a_check_neither_restarts_nor_covers_it(checks: Checks) -> None:
     checks.owe([GENERAL])
     checks.begin(GENERAL)
-    checks.advance(GENERAL, 50)
+    checks.advance(GENERAL, down_to(50))
     first = checks.state(GENERAL).owed_since
     checks.owe([GENERAL])
     during = checks.state(GENERAL)
@@ -72,8 +90,8 @@ def test_a_gap_during_a_routine_check_is_owed(checks: Checks) -> None:
 
 def test_a_running_check_goes_on_after_a_restart(checks: Checks, second: Archive) -> None:
     checks.begin(GENERAL)
-    checks.advance(GENERAL, 500)
-    checks.advance(GENERAL, 900)  # never up again
+    checks.advance(GENERAL, down_to(500))
+    checks.advance(GENERAL, down_to(900))  # never up again
     assert Checks(second).begin(GENERAL).before_id == 500
 
 
@@ -126,23 +144,6 @@ def test_stored_versions_in_a_stretch(checks: Checks, archive: Archive) -> None:
     assert checks.stored_versions(GENERAL, 1) == {}
 
 
-def test_what_a_check_reads_lifts_a_mark_only_after_the_opt_in(
-    checks: Checks, archive: Archive, pg_conn: Conn
-) -> None:
-    """The check compares edit times, and a withheld message always differs. It stores what Discord
-    has through ``save_message``, where the same condition holds as for any other version."""
-    archive.save_message(message(3, author=SAM, content=OLD), "live")
-    marked(archive, pg_conn, mid=3)  # out from minute 30 to 90, edited at 60
-    for minute in (20, 60, 90):
-        assert checks.stored_versions(GENERAL, None)[3] is None  # differs from Discord's
-        found = edited(NEW, minutes(minute), mid=3)
-        assert not archive.save_message(found, "backfill")
-        assert archive.read_message(3) == {"withheld": True}
-    assert archive.save_message(edited(LATER, minutes(91), mid=3), "backfill")
-    assert shown(archive, 3) == LATER
-    assert checks.stored_versions(GENERAL, None)[3] == minutes(91)
-
-
 def test_impossible_states_refused(checks: Checks, pg_conn: Conn) -> None:
     with pytest.raises(psycopg.errors.CheckViolation):
         pg_conn.execute(
@@ -165,7 +166,7 @@ def test_a_first_message_that_could_not_be_stored(checks: Checks, archive: Archi
 REPEATED: dict[str, tuple[Callable[[Checks], object], Callable[[CheckState], bool]]] = {
     "owe": (lambda c: c.owe([GENERAL]), lambda s: s.owed_since is not None),
     "begin": (lambda c: c.begin(GENERAL), lambda s: s.running),
-    "advance": (lambda c: c.advance(GENERAL, 5), lambda s: s.before_id == 5),
+    "advance": (lambda c: c.advance(GENERAL, down_to(5)), lambda s: s.before_id == 5),
     "finish": (
         lambda c: c.finish(GENERAL, name_seen=True),
         lambda s: not s.running and s.owed_since is not None,
@@ -380,19 +381,6 @@ def test_an_old_version_repeated_live_shows_nothing(checks: Checks, pictured: Ar
     assert pictured.read_message(5) == HIDDEN
 
 
-def test_an_odd_edit_while_out_is_marked_once_it_is_understood(
-    checks: Checks, pictured: Archive
-) -> None:
-    """Hidden without a pause: first because nobody understands it, then because Sam was out."""
-    pictured.opt_out(SAM.id)
-    pictured.note_refused(GENERAL, [5], [])
-    assert pictured.read_message(5) == HIDDEN
-    asked = pictured.now()
-    assert not pictured.save_message(edited(NEW, minutes(60), mid=5), "backfill", read_at=asked)
-    pictured.note_refused(GENERAL, [], [5], asked)
-    assert pictured.read_message(5) == {"withheld": True}
-
-
 def test_a_thread_from_such_a_message_has_no_name(checks: Checks, archive: Archive) -> None:
     thread = Channel(1, GUILD, "quotes it", "thread", GENERAL, private=False, owner_id=ALEX.id)
     archive.save_channel(thread, True)
@@ -545,7 +533,7 @@ def test_after_a_restore_a_channel_is_hidden_until_it_was_checked(
     assert pictured.read_message(5) == pictured.read_message(2) == UNCHECKED
     assert pictured.read_attachment(5001) is None
     checks.begin(GENERAL)
-    checks.advance(GENERAL, 5)
+    checks.advance(GENERAL, down_to(5))
     assert pictured.read_message(5) == UNCHECKED  # not page by page
     checks.finish(GENERAL, name_seen=True)
     assert shown(pictured, 5) == OLD
@@ -557,7 +545,7 @@ def test_a_check_from_the_backup_starts_again(checks: Checks, archive: Archive) 
     """Going on from its old position would skip the newest messages."""
     checks.owe([GENERAL])
     checks.begin(GENERAL)
-    checks.advance(GENERAL, 1)
+    checks.advance(GENERAL, down_to(1))
     checks.owe([GENERAL])
     checks.restored()
     state = checks.state(GENERAL)
@@ -584,8 +572,9 @@ def test_an_unreadable_channel_stays_hidden(checks: Checks, archive: Archive) ->
 
 
 def test_a_thread_has_no_name_until_it_was_checked(checks: Checks, archive: Archive) -> None:
-    """Also one without a stored message: its name may have been changed since the backup."""
-    thread = Channel(77, GUILD, "a name", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    """Also a post without its first message: its title may have been changed since the backup."""
+    archive.save_channel(Channel(70, GUILD, "ideas", "forum"), True)
+    thread = Channel(77, GUILD, "a name", "thread", 70, private=False, owner_id=ALEX.id)
     archive.save_channel(thread, True)
     checks.restored()
     assert archive.channel_name(77) is None
@@ -606,27 +595,6 @@ def test_what_is_stored_meanwhile_is_hidden_too(checks: Checks, archive: Archive
     checks.begin(GENERAL)
     checks.finish(GENERAL, name_seen=True)
     assert shown(archive, 6) is not None
-
-
-def test_a_check_after_a_restore_lifts_no_mark(
-    checks: Checks, pictured: Archive, pg_conn: Conn
-) -> None:
-    marked(pictured, pg_conn, mid=5)
-    pictured.note_refused(GENERAL, [1], [])
-    checks.restored()
-    checks.begin(GENERAL)
-    checks.finish(GENERAL, name_seen=True)
-    assert pictured.read_message(5) == {"withheld": True}
-    assert pictured.read_message(1) == HIDDEN
-
-
-def test_a_restore_is_noted_with_its_time_only(checks: Checks, pg_conn: Conn) -> None:
-    checks.restored()
-    assert count(pg_conn, "SELECT count(*) FROM restores") == 1
-    columns = pg_conn.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = 'restores'"
-    ).fetchall()
-    assert columns == [("restored_at",)]
 
 
 def test_a_channel_that_was_checked_before_is_hidden_too(checks: Checks, archive: Archive) -> None:
@@ -669,3 +637,17 @@ def test_a_channel_that_was_being_deleted_in_the_backup(checks: Checks, archive:
     assert owed(checks) == {MEDIA}  # there is nothing to ask Discord about
     archive.finish_deleted_channels()
     assert archive.read_message(1) is None
+
+
+@pytest.mark.parametrize("seen", [True, False])
+def test_a_restored_name_that_was_not_read_again_goes(
+    checks: Checks, archive: Archive, seen: bool
+) -> None:
+    thread = Channel(1, GUILD, "quotes it", "thread", GENERAL, private=False, owner_id=ALEX.id)
+    archive.save_channel(thread, True)
+    checks.restored()
+    for channel in (GENERAL, 1):
+        checks.begin(channel)
+        checks.finish(channel, name_seen=seen)
+    assert archive.channel_name(1) == ("quotes it" if seen else None)
+    assert archive.channel_name(GENERAL) == "general"

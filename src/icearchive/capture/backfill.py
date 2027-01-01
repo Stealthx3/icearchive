@@ -50,6 +50,7 @@ from icearchive.capture.reader import (
     Outcome,
     Reader,
     TooManyMalformedError,
+    stretch,
 )
 from icearchive.capture.source import (
     ChannelGoneError,
@@ -59,10 +60,11 @@ from icearchive.capture.source import (
     SourceUnavailableError,
     UnexpectedDataError,
 )
-from icearchive.model import Channel
+from icearchive.model import Channel, Message
 from icearchive.store.archive import (
     Archive,
     ChannelSaved,
+    Edge,
     Gap,
     Listing,
     StoredChannel,
@@ -75,8 +77,6 @@ log = logging.getLogger(__name__)
 
 class Backfill(Reader):
     """Reads what the archive doesn't have yet. See the module's description."""
-
-    _hidings: dict[int, int]  # how often each thread's name was hidden, before the list was read
 
     async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
@@ -102,7 +102,6 @@ class Backfill(Reader):
         await self._need_content()
         guild = await self._ask(self.source.guild)
         await self._try_to_store("server name", Archive.ensure_guild, guild.id, guild.name)
-        self._hidings = await self._store(Archive.name_hidings)
         listing = await self._ask(self.source.channels)
         # Before anything is saved: a wrong time, once stored, would let in what was posted while a
         # channel was off the list.
@@ -143,8 +142,6 @@ class Backfill(Reader):
                     Archive.save_channel,
                     visible[channel.id],
                     False,
-                    None,
-                    self._hidings.get(channel.id, 0),
                 )
         for parent in picked.parents:
             await self._try_to_store(f"channel {parent.id}", Archive.save_channel, parent, False)
@@ -166,8 +163,6 @@ class Backfill(Reader):
                     Archive.save_channel,
                     thread,
                     True,
-                    None,
-                    self._hidings.get(thread.id, 0),
                 )
         report.files_missing = await self._try_to_store("file counts", Archive.file_counts) or {}
 
@@ -179,8 +174,7 @@ class Backfill(Reader):
             return Outcome.FAILED  # whether it was off the list meanwhile couldn't be noted
         listing = Listing(seen_at, itself=channel.id in self.listed)
         try:
-            hidings = self._hidings.get(channel.id, 0)
-            saved = await self._store(Archive.save_channel, channel, True, listing, hidings)
+            saved = await self._store(Archive.save_channel, channel, True, listing)
         except StoreError as exc:
             log.warning("channel %s can't be saved: %s", channel.id, exc)
             self._not_saved.add(channel.id)
@@ -225,29 +219,26 @@ class Backfill(Reader):
         return Outcome.FINISHED
 
     async def _go_back(self, channel_id: int) -> None:
-        """From the oldest message seen to the channel's first."""
+        """From the oldest message seen to the channel's first. The store settles where somebody
+        who left wrote, and never keeps the ID of such a message as the place to go on from. So the
+        place in this run can be further back than the stored one."""
         cursor = await self._store(Archive.cursor, channel_id)
+        edge = Edge(cursor.oldest)
         while not cursor.backfill_done:
             page, read_at = await self._read_page(
-                self.source.history_before, channel_id, cursor.oldest
+                self.source.history_before, channel_id, edge.before
             )
-            if not page:
-                await self._store(Archive.advance_cursor, channel_id, None, None, True)
-                return
             refused, understood = await self._page(channel_id, page, read_at)
-            ids = [m.id for m in page]
-            # The first page also says where catching up starts.
-            newest = max(ids) if cursor.oldest is None else None
             cursor = await self._store(
                 Archive.advance_cursor,
                 channel_id,
-                min(ids),
-                newest,
-                False,
-                refused,
-                understood,
-                read_at,
+                backfill_done=not page,
+                refused=refused,
+                understood=understood,
+                read_at=read_at,
+                stretch=stretch(page, edge, read_at, first_time=True),
             )
+            edge = cursor.edge
 
     async def _catch_up(self, channel_id: int) -> None:
         """From the newest message seen to the channel's last. Before the first page there is
@@ -263,7 +254,13 @@ class Backfill(Reader):
             refused, understood = await self._page(channel_id, page, read_at)
             after = max(m.id for m in page)
             await self._store(
-                Archive.advance_cursor, channel_id, None, after, False, refused, understood, read_at
+                Archive.advance_cursor,
+                channel_id,
+                newest=after,
+                refused=refused,
+                understood=understood,
+                read_at=read_at,
+                ahead=[m for m in page if isinstance(m, Message)],
             )
 
     # ---------- gaps the operator asked for ----------
@@ -298,6 +295,9 @@ class Backfill(Reader):
                 inside = [m for m in page if m.id <= last]
                 refused, understood = await self._page(channel_id, inside, read_at)
                 await self._store(Archive.note_refused, channel_id, refused, understood, read_at)
+                await self._store(
+                    Archive.place_someone, channel_id, [m for m in inside if isinstance(m, Message)]
+                )
                 if len(inside) < len(page) or not page:
                     return True
                 after = max(m.id for m in page)

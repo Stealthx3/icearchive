@@ -195,9 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="action", required=True
     )
     for action, text in (
-        ("stop", "stop archiving a member; what is stored stays"),
-        ("start", "archive a member again after a stop"),
-        ("erase", "remove everything of a member, for good"),
+        ("stop", "remove everything of a member, and archive nothing more until a start"),
+        ("start", "archive a member again, from now on"),
+        ("erase", "like stop, and there is no way back"),
     ):
         member.add_parser(action, help=text).set_defaults(func=cmd_member)
     sub.add_parser("check", help="settings, database and migrations").set_defaults(func=cmd_check)

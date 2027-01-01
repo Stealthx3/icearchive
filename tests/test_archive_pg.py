@@ -124,7 +124,7 @@ def test_rights_init_is_idempotent_and_refuses_lists_without_checks(
         Archive.initialize_rights(pg_conn, KEYRING)
 
 
-@pytest.mark.parametrize("left", ["messages", "authors", "redactions", "no schema"])
+@pytest.mark.parametrize("left", ["messages", "authors", "redactions", "placeholders", "no schema"])
 def test_rights_init_refuses_an_archive_that_lost_its_lists(
     archive: Archive, pg_conn: Conn, left: str
 ) -> None:
@@ -134,11 +134,13 @@ def test_rights_init_refuses_an_archive_that_lost_its_lists(
     else:
         archive.save_message(message(1, author=ROBIN), "live")
     if left == "redactions":
+        archive.delete_message(1, GENERAL)
+    if left in ("redactions", "placeholders"):
         archive.erase(ROBIN.id)
     if left == "no schema":  # what a restored archive dump looks like
         pg_conn.execute("DROP SCHEMA rights CASCADE")
     else:
-        for table in ("key_checks", "erasures", "opt_outs"):
+        for table in ("key_checks", "leavers"):
             pg_conn.execute(sql.SQL("DELETE FROM rights.{}").format(sql.Identifier(table)))
     with pytest.raises(RightsNotReadyError, match="newest rights backup"):
         Archive.initialize_rights(pg_conn, KEYRING)
@@ -160,7 +162,7 @@ def test_opted_out_member_is_never_stored(archive: Archive, pg_conn: Conn) -> No
 
 def test_exclusion_lists_hold_no_id(archive: Archive, pg_conn: Conn) -> None:
     archive.opt_out(SAM.id)
-    row = pg_conn.execute("SELECT author_hash FROM rights.opt_outs").fetchone()
+    row = pg_conn.execute("SELECT author_hash FROM rights.leavers").fetchone()
     assert row is not None
     assert str(SAM.id).encode() not in bytes(row[0])
 
@@ -195,7 +197,8 @@ def test_write_after_an_opt_out_in_flight_is_refused(
     with second._write():
         second._lock_member(SAM.id, exclusive=True)
         second.conn.execute(
-            "INSERT INTO rights.opt_outs (author_hash) VALUES (%s)", (KEYRING.author_hash(SAM.id),)
+            "INSERT INTO rights.leavers (author_hash, for_good) VALUES (%s, false)",
+            (KEYRING.author_hash(SAM.id),),
         )
         t, out = in_thread(lambda: archive.save_message(message(1, author=SAM), "live"))
         assert blocked(t), "the write must wait for the opt-out in flight"

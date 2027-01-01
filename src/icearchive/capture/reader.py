@@ -132,10 +132,11 @@ class Reader:
     async def run(self) -> Report:
         """Always returns the report, which says how far it came and why it ended early."""
         try:
-            # Before anything is written, whatever kind of reader this is. A backup of the keys can
-            # bring back one from before somebody left and returned. Whatever were sealed with it
-            # would keep it, and older backups of the archive would stay readable. If this fails,
-            # the run ends here.
+            await self._note_gap()
+            # Before anything else is written, whatever kind of reader this is. A backup of the keys
+            # can bring back one from before somebody left and returned. Whatever were sealed with
+            # it would keep it, and older backups of the archive would stay readable. If this
+            # fails, the run ends here.
             await self._store(Archive.remove_who_left)
             await self._run()
         except Exception as exc:
@@ -149,6 +150,9 @@ class Reader:
                     self._archive.release_reading()
                 self._archive.conn.close()
         return self.report
+
+    async def _note_gap(self) -> None:
+        """The very first step, for whoever can have missed something. Only channels and a time."""
 
     async def _run(self) -> None:
         raise NotImplementedError

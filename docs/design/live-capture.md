@@ -188,10 +188,10 @@ Every later part has to pass the same test, with its own steps added:
 
 Approved 1 Jan 2027, the owner's veto open. In `capture/waiting.py` (what waits) and `capture/writer.py` (what writes).
 
-**Before anything else,** on every new connection, it removes again what is there of people who left. If that fails, it writes
-nothing. Then it takes one event after the other, and finishes each before the next. It asks Discord nothing. To the reader it
-leaves only "something was noted", "read the channel list", "catch up" and "this channel is said to be deleted". A crash may
-forget all four, because every start reads the list and owes every check.
+**Before anything else,** on every new connection, it removes again what is there of people who left. If that fails, it
+writes nothing but that every channel owes a check. Then it takes one event after the other, and finishes each before the
+next. It asks Discord nothing. To the reader it leaves only "something was noted", "read the channel list", "catch up" and
+"this channel is said to be deleted". A crash may forget all four, because every start reads the list and owes every check.
 
 **What waits** is bounded as in section 4. A deletion of many messages counts as many, and no text waits longer than an
 hour\*. That hour also passes while the machine sleeps. Early markers may end only while nothing older waits; an event in hand

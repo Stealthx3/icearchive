@@ -95,6 +95,10 @@ class Watched(Archive):
             self.conn.close()
             raise CommitUnknownError("the commit's outcome is unknown")
 
+    def remove_who_left(self) -> int:
+        with self.may_fail():
+            return super().remove_who_left()
+
     def save_message(
         self,
         msg: Message,

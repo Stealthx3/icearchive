@@ -207,6 +207,16 @@ BREAKS = {
 # The same for the writer. Its tests notice these.
 WRITER_BREAKS = {
     "who left is still there when it writes": (W, "archive.remove_who_left()", "pass"),
+    "a gap is forgotten if clearing up fails": (
+        W,
+        "                    if not self._waiting_noted:\n",
+        "                    if False:\n",
+    ),
+    "what is owed waits for the clearing up": (
+        W,
+        "                self._note_what_is_owed(archive)\n                # Before",
+        "                # Before",
+    ),
     "a gap owes nothing": (
         W,
         "        elif isinstance(event, Gap):\n            self._owe_all(archive)\n",

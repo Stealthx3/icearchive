@@ -141,6 +141,7 @@ class Writer:
         self._silence_counted = False
         self._gone_since: float | None = None
         self._gone_counted = False
+        self._waiting_noted = False
         self._standing: tuple[float, Entry] | None = None
         self._may_stand = True
         self._in_a_row = 0
@@ -246,9 +247,7 @@ class Writer:
             return min(MAX_WAIT, max(0.1, self._retry_at - now)) if self._retry else MAX_WAIT
         try:
             archive = self._ready()
-            if self._owe:
-                self._owe_all(archive)
-                self._owe = False
+            self._note_what_is_owed(archive)
         except Exception as exc:
             return self._database_is_gone(exc)
         if retry:
@@ -270,10 +269,18 @@ class Writer:
                 archive = self._open_archive()
             except psycopg.Error as exc:  # its text names the host and the user
                 raise StoreError.of(exc) from None
-            # Before anything is written: see ``Reader.run``. Also on every new connection, because
-            # a database that was gone may have been restored.
             try:
-                archive.remove_who_left()
+                self._note_what_is_owed(archive)
+                # Before anything else is written: see ``Reader.run``. Also on every new connection,
+                # because a database that was gone may have been restored.
+                try:
+                    archive.remove_who_left()
+                except Exception:
+                    # What waits is known only here, and the program may stop before this works.
+                    if not self._waiting_noted:
+                        self._owe_all(archive)
+                        self._waiting_noted = True
+                    raise
             except BaseException:
                 with suppress(Exception):
                     archive.conn.close()
@@ -290,7 +297,7 @@ class Writer:
 
     def _database_is_back(self) -> None:
         if self._gone_since is not None:
-            self._gone_since, self._gone_counted = None, False
+            self._gone_since, self._gone_counted, self._waiting_noted = None, False, False
             log.warning("events are written again")
         self._tries = 0
 
@@ -342,6 +349,11 @@ class Writer:
             self._owe_all(archive)
         else:
             self._event(archive, task.event)
+
+    def _note_what_is_owed(self, archive: Archive) -> None:
+        if self._owe:
+            self._owe_all(archive)
+            self._owe = False
 
     def _owe_all(self, archive: Archive) -> None:
         """A channel with nothing in it owes no check, so catching up has to follow."""

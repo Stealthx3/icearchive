@@ -288,10 +288,15 @@ def test_no_placeholder_for_what_was_posted_in_a_gap(
 
 
 @pytest.mark.parametrize("deleted", [False, True])
+@pytest.mark.parametrize("older", [False, True])
 def test_they_write_while_the_first_page_is_on_its_way(
-    world: World, sam: Member, robin: Member, deleted: bool
+    world: World, sam: Member, robin: Member, older: bool, deleted: bool
 ) -> None:
     """The page doesn't have their message, so it can't tell what the placeholder stands for."""
+    if older:  # one is stored already, by its event
+        world.write(robin, GENERAL)
+        world.catch_up()
+        world.wait()
     first = world.write(robin, GENERAL)
     world.events.clear()
     if deleted:  # what the page brings then is only the record of it

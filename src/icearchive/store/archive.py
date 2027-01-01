@@ -39,6 +39,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import psycopg
@@ -1642,9 +1643,10 @@ class Archive:
         entry after it is in the answer, too, or is older than it. So not as long as no entry was
         read above it. And not beside a message nobody understands, which could be theirs.
 
-        Nor if all entries down to it are newer than the question, as when a channel is read for the
-        first time. Somebody may have written since, above them all, and before them that was the
-        only place for it. If somebody who left is found further down, or leaves, it was theirs."""
+        Nor after the entry where the newest ones begin that were stored only after the question, as
+        when a channel is read for the first time. Somebody may have written since, above them all,
+        and before these were stored that was the place for it. If somebody who left is found further
+        down, or leaves, it was theirs."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
@@ -1671,8 +1673,9 @@ class Archive:
         if low == 0:
             known.insert(0, (0, True))  # the channel's beginning counts as an entry here
         keep = edge.keep
-        if at is None and rows and not any(r[1] for r in rows):
-            keep = self._entry_before(channel_id, int(rows[0][0]))
+        fresh = list(takewhile(lambda r: not r[1], reversed(rows)))
+        if at is None and fresh:
+            keep = self._entry_before(channel_id, int(fresh[-1][0]))
         if someone_above or any(
             m.kind in SAID for m in stretch.messages if m.id in left - not_taken
         ):

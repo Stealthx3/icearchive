@@ -45,7 +45,8 @@ class Post:
     owner_left: bool = False  # was out when it was started, or left afterwards: for good
 
     # What the archive was told. It counts even if the archive couldn't store it; but not what it
-    # was told of a message it didn't have while the channel was off the list.
+    # was told of a message it didn't have while the channel was off the list. (Only the few from
+    # before the last start can still be taken afterwards: see docs/design/leaving.md, section 7.)
     told: int = -1  # the newest version
     told_deleted: bool = False
     gone: bool = False  # the same, since the last restore
@@ -54,6 +55,7 @@ class Post:
     name_unchecked: bool = False  # restored, and not read since
     allowed: int = -1  # the newest version it was ever told that it could take
     taken: int = -1  # the same, but since the last restore: what it can have stored
+    passed_over: bool = False  # posted in a gap: while its channel was off the list, or just before
     placed: bool = False  # it must have a placeholder: it was stored, or told of by an event
 
 
@@ -61,7 +63,9 @@ class Post:
 
 
 def told_version(post: Post, version: int, listed: bool = True, event: bool = False) -> None:
-    """``listed``: whether the admins want its channel archived. If not, nothing new is taken."""
+    """``listed``: whether the admins want its channel archived. If not, nothing new is taken. Nor
+    is, ever after, what was posted in a gap."""
+    listed = listed and not post.passed_over
     if post.someone:
         post.placed = post.placed or (event and listed and not _removed(post))
         return
@@ -76,6 +80,7 @@ def told_version(post: Post, version: int, listed: bool = True, event: bool = Fa
 
 def told_unclear(post: Post, version: int, deletion: bool, listed: bool = True) -> None:
     """An event that names the message, and nobody understands it."""
+    listed = listed and not post.passed_over
     post.told_deleted = post.told_deleted or deletion
     if listed or post.taken >= 0:
         post.not_understood = post.not_understood or version > post.told
@@ -91,6 +96,12 @@ def told_left(post: Post) -> None:
     """Its member left, for good or not."""
     post.placed = post.placed or (post.taken >= 0 and not _removed(post))
     post.someone = True
+
+
+def told_passed_over(post: Post) -> None:
+    """Its channel is on the list again, and the last start that saw it there before was older than
+    the message. What is stored of it stays, and can change."""
+    post.passed_over = True
 
 
 def told_name(post: Post) -> None:
@@ -120,7 +131,7 @@ def forbids(post: Post, version: int) -> str | None:
     if version < post.told:
         return f"the archive was told of version {post.told}"
     if version > post.allowed:
-        return "the archive was only told of it while its channel was off the list"
+        return "it was posted, or the archive told of it, only while its channel was off the list"
     if post.unchecked:
         return "its channel wasn't checked since the restore"
     return None
@@ -151,7 +162,7 @@ def must_be_gone(post: Post) -> bool:
 
 def must_be_shown(post: Post) -> bool:
     """In the end, its newest version is shown. Or hiding everything would be a way to pass."""
-    return not must_be_gone(post)
+    return not must_be_gone(post) and (post.taken >= 0 or not post.passed_over)
 
 
 def newest_was_let_in(post: Post) -> bool:
@@ -160,6 +171,9 @@ def newest_was_let_in(post: Post) -> bool:
 
 
 def name_must_be_shown(post: Post) -> bool:
+    """Not if the thread was started in a gap: its name is taken no more than its messages."""
+    if post.passed_over:
+        return False
     return must_be_shown(post) and post.owner is not None and not post.owner_left
 
 
@@ -180,14 +194,15 @@ def places_at_the_end(
 
     Exactly one wherever somebody who left wrote between two entries, however many wrote there, and
     none elsewhere. If all of that was deleted on Discord, the archive may not know. Nor if it was
-    deleted here on request and nothing newer stands in the channel: then there could be more."""
+    deleted here on request and nothing newer stands in the channel: then there could be more. What
+    was posted in a gap needs none, but one from before the gap stays."""
     must: set[int] = set()
     may: set[int] = set()
     for message_id, post in posts:
         if not post.someone:
             continue
         after = max((e for e in entries if e < message_id), default=0)
-        if post.deleted_at is not None:
+        if post.deleted_at is not None or post.passed_over:
             may.add(after)
         elif not post.removed_here:
             must.add(after)

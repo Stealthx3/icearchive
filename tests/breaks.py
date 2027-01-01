@@ -36,6 +36,11 @@ BREAKS = {
         "and (m.author.is_bot or m.author.webhook or self._is_entry(channel_id, m.id))",
         "",
     ),
+    "posted in a gap, and taken": (
+        A,
+        "not row[4] or self._in_gap(channel_id, None if row[3] else row[2], created_at)",
+        "not row[4]",
+    ),
     "not taken, so not there": (A, "and not (last and unsure_above)", ""),
     "nothing above was read": (A, "unsure: bool = True", "unsure: bool = False"),
     "above is newer than the answer": (A, "else not known[0][1]", "else False"),

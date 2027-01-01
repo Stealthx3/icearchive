@@ -119,8 +119,13 @@ Each has a scenario, and a deliberate break that it notices (`tests/breaks.py`).
 - A member who is out deletes an old message on Discord: the placeholder stays until the channel is checked. Nothing tells
   which one it was.
 - A message of theirs is deleted here on request and was the channel's last: the placeholder stays until something newer is
-  there and the channel is checked.
-- While a channel is off the list, nothing is noted of messages the archive doesn't have, not even that they were edited. If
-  an old event of such a message arrives again once the channel is back, its old version shows until the channel is read.
+  there and the channel is checked. A count or a time would settle it at once. But a count or a time would say something about
+  the person who left, and a placeholder that stands a little too long says nothing about anybody.
+- While a channel is off the list, nothing is noted of messages the archive doesn't have, not even that they were edited.
+  What was posted in the gap isn't taken afterwards, so that shows nothing old. One order of events is left: a message is
+  posted; the program starts, sees the channel on the list, and doesn't store the message; the channel is taken off the list;
+  the message is edited; the channel is put back; the event of the first version arrives again. Then the old version shows
+  until the channel is read. With the start as planned it can't happen: the list changes only with a start, and no event
+  outlives one. Knowing better would take a list of messages from channels that nobody wants archived.
 - Members erased before this was built get the same placeholders for what is read from now on. Nobody real was.
 - Words of theirs that others typed or quoted stay, and so does their name where somebody typed it out.

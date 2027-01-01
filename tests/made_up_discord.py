@@ -19,7 +19,15 @@ from typing import LiteralString
 from psycopg import sql
 
 from icearchive.model import Author, Channel, Message
-from icearchive.store.archive import Archive, Edge, Stretch, snowflake_at, snowflake_time
+from icearchive.store.archive import (
+    Archive,
+    ChannelSaved,
+    Edge,
+    Listing,
+    Stretch,
+    snowflake_at,
+    snowflake_time,
+)
 from icearchive.store.checks import Checks
 from tests import store_model as judge
 from tests.pg import Conn
@@ -151,6 +159,7 @@ class World:
         self.events: deque[tuple[str, Post, int]] = deque()
         self.delivered: list[tuple[str, Post, int]] = []  # Discord can send an event twice
         self.listed = set(CHANNELS)  # the admins' list
+        self.seen_listed: dict[int, datetime] = {}  # by the last start that saw it there
         self.download: tuple[int, int] | None = None  # a file on its way: message and file ID
         self.page: Page | None = None
         self.listing: list[tuple[Post, str]] | None = None  # names that were read, not yet written
@@ -160,6 +169,7 @@ class World:
         self.seen: Counter[str] = Counter()  # which situations came up
         self._columns: list[tuple[str, str, str]] = []
         self._file = 5000
+        self._start()
 
     # ---------- steps ----------
 
@@ -493,17 +503,43 @@ class World:
         raise AssertionError(f"file {self.download} is asked for, for ever")
 
     def put_on_list(self, channel: int, listed: bool) -> None:
-        """The admins change what is archived. Put back, a channel is read from now on; the archive
-        asks no earlier than its answers know of everything from before."""
+        """The admins change what is archived, and the program starts with that. Put back, a channel
+        is read from now on; the archive asks no earlier than its answers know of everything from
+        before. What is on its way still arrives: that is harder than a real start."""
         if listed:
             self.wait()
-            self.archive.save_channel(Channel(channel, GUILD, CHANNELS[channel]), archived=True)
+            back = channel not in self.listed
             self.listed.add(channel)
+            since = self.seen_listed[channel]
+            self._start()
+            for post in self.posts.values():
+                if back and self.ids[post.number][1] == channel and post.versions[0].at > since:
+                    judge.told_passed_over(post)
+                    self.seen["posted in a gap"] += 1
         else:
             self.archive.unlist(channel)
             self.listed.discard(channel)
+            self._start()
         self.note(f"{CHANNELS[channel]} is {'on' if listed else 'off'} the list now")
         self.look()
+
+    def _start(self) -> None:
+        """A start of the program notes which channels it sees on the list, as the backfill does.
+        For one that is back, that makes a gap since the last start that saw it there."""
+        for channel in CHANNELS:
+            if channel in self.listed:
+                at = self.tick() + self.ahead
+                saved = self.archive.save_channel(
+                    Channel(channel, GUILD, CHANNELS[channel]), True, Listing(at, itself=True)
+                )
+                assert saved is ChannelSaved.STORED, saved
+                # A gap ends a second later, because Discord's time is only exact to one. Here it
+                # is exact, and a whole story takes hardly longer than that.
+                self.conn.execute(
+                    "UPDATE rights.capture_gaps SET ended_at = %s WHERE ended_at = %s",
+                    (at, at + timedelta(seconds=1)),
+                )
+                self.seen_listed[channel] = at
 
     # ---------- wishes ----------
 

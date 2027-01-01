@@ -102,6 +102,7 @@ def test_the_seeds_reach_every_case() -> None:
         "a name beside words nobody understood",
         "a name shown in the end",
         "a name must be gone",
+        "posted in a gap",
     ):
         assert _reached[case] >= len(SEEDS) / 5, (case, _reached)
 
@@ -283,13 +284,31 @@ def test_read_off_the_list_by_somebody_who_leaves_later(world: World, sam: Membe
 
 
 def test_an_old_event_after_it_was_off_the_list(world: World, sam: Member) -> None:
-    """Nothing was noted of the message, so nobody knows that this isn't its newest version."""
+    """It was posted in the gap, so it isn't taken, whatever arrives."""
     world.put_on_list(GENERAL, False)
     post = world.write(sam, GENERAL)
     world.edit(post)
     world.catch_up()
     world.put_on_list(GENERAL, True)
     world.deliver_again(1)
+    assert world.archive.read_message(world.ids[post.number][0]) is None
+    world.settle()
+    assert world.archive.read_message(world.ids[post.number][0]) is None
+
+
+def test_an_old_event_from_before_the_last_start(world: World, sam: Member) -> None:
+    """The one case left (docs/design/leaving.md, section 7): posted before the gap, not stored, and
+    edited in the gap, of which nothing is noted. So its old version shows until it is read."""
+    post = world.write(sam, GENERAL)
+    world.put_on_list(MEDIA, False)  # a start that sees the channel listed
+    world.put_on_list(GENERAL, False)
+    world.edit(post)
+    world.catch_up()
+    world.put_on_list(GENERAL, True)
+    world.deliver_again(1)
+    shown = world.archive.read_message(world.ids[post.number][0])
+    assert shown is not None
+    assert shown["content"] == post.versions[0].words
     world.settle()
 
 

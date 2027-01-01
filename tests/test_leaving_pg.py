@@ -193,14 +193,14 @@ def test_places_are_settled_across_pages(archive: Archive) -> None:
     first = [message(4), message(3, author=SAM)]
     archive.save_message(first[0], "backfill", read_at=now)
     edge = archive.settle_places(GENERAL, Stretch(first, low=3, read_at=now, first_time=True))
-    assert edge == Edge(3, someone=True, entry=False)
+    assert edge == Edge(3, someone=True, unsure=False)
     assert archive.places(GENERAL) == [0]
     second = [message(2, author=SAM), message(1)]
     archive.save_message(second[1], "backfill", read_at=now)
     edge = archive.settle_places(
         GENERAL, Stretch(second, edge=edge, low=1, read_at=now, first_time=True)
     )
-    assert edge == Edge(1, someone=False, entry=True)
+    assert edge == Edge(1, unsure=False, entry=True)
     assert archive.places(GENERAL) == [1]
 
 

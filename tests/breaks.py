@@ -36,7 +36,14 @@ BREAKS = {
         "and (m.author.is_bot or m.author.webhook or self._is_entry(channel_id, m.id))",
         "",
     ),
-    "not taken, so not there": (A, "and not (last and edge.unsure)", ""),
+    "not taken, so not there": (A, "and not (last and unsure_above)", ""),
+    "nothing above was read": (A, "unsure: bool = True", "unsure: bool = False"),
+    "above is newer than the answer": (A, "else not known[0][1]", "else False"),
+    "a key whose member is missing": (
+        M,
+        "wrapped_key = NULL, author_id = NULL,",
+        "wrapped_key = NULL,",
+    ),
     "no early deletion": (A, "            if not was_stored:\n", "            if False:\n"),
     "older over newer": (A, "or (row[1] is not None and msg.edited_at <= row[1])", ""),
     "refusal lifted by any page": (
@@ -128,7 +135,7 @@ BREAKS = {
     "carried over to no page": (A, "or (last and someone_above):", "or False:"),
     "the place to go on is gone": (
         A,
-        "edge.someone or (edge.entry and not self._is_entry(channel_id, at))",
+        "edge.someone or (edge.entry and not at_entry)",
         "edge.someone",
     ),
     "it stays at the beginning": (

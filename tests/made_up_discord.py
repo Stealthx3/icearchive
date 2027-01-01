@@ -316,9 +316,12 @@ class World:
             self.seen["not understood"] += 1
         self.look()
 
-    def catch_up(self) -> None:
+    def catch_up_events(self) -> None:
         while self.events:
             self.deliver()
+
+    def catch_up(self) -> None:
+        self.catch_up_events()
         while self.page is not None:
             self.write_row()
 

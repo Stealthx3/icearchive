@@ -58,8 +58,8 @@ Whoever moves or adds one holds `lock_places()`. So it never hangs on nothing, a
 - An event, and reading forwards, only **add** the placeholder that is missing, at the entry before.
 - Whoever reads **backwards** (the backfill, a check) sees both, and makes that stretch exactly what Discord shows
   (`_settle`). A placeholder is only taken away where the answer was sure to know of everything: the entry after it is in the
-  answer, or is older than it. Never at the channel's end, and never beside a message that nobody understands, because that could
-  be theirs.
+  answer, or is older than it. So never at the channel's end, nor before an entry above it was read. And never beside a
+  message that nobody understands, because that could be theirs.
 - So until the next check (after every stop, and within 7 days) a placeholder can stand on the wrong side of a late message.
 
 **No ID while a channel is read for the first time (b).** Reading goes from new to old, so what a message comes after isn't
@@ -118,5 +118,9 @@ Each has a scenario, and a deliberate break that it notices (`tests/breaks.py`).
 
 - A member who is out deletes an old message on Discord: the placeholder stays until the channel is checked. Nothing tells
   which one it was.
+- A message of theirs is deleted here on request and was the channel's last: the placeholder stays until something newer is
+  there and the channel is checked.
+- While a channel is off the list, nothing is noted of messages the archive doesn't have, not even that they were edited. If
+  an old event of such a message arrives again once the channel is back, its old version shows until the channel is read.
 - Members erased before this was built get the same placeholders for what is read from now on. Nobody real was.
 - Words of theirs that others typed or quoted stay, and so does their name where somebody typed it out.

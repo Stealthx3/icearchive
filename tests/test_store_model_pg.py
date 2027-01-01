@@ -16,7 +16,7 @@ import psycopg
 import pytest
 
 from icearchive.store.archive import Archive
-from tests.made_up_discord import Step, World, plan, shorten
+from tests.made_up_discord import AT_ONCE, Step, World, plan, shorten
 from tests.pg import TEST_DSN, Conn, empty_database, new_archive
 from tests.store_model import Member, Post
 from tests.synthetic import GENERAL, MEDIA, SAM
@@ -278,6 +278,62 @@ def test_read_off_the_list_by_somebody_who_leaves_later(world: World, sam: Membe
     world.ask_page(GENERAL)
     while world.page is not None:
         world.write_row()
+    world.opt_out(sam)
+    world.settle()
+
+
+def test_an_old_event_after_it_was_off_the_list(world: World, sam: Member) -> None:
+    """Nothing was noted of the message, so nobody knows that this isn't its newest version."""
+    world.put_on_list(GENERAL, False)
+    post = world.write(sam, GENERAL)
+    world.edit(post)
+    world.catch_up()
+    world.put_on_list(GENERAL, True)
+    world.deliver_again(1)
+    world.settle()
+
+
+def test_written_after_the_end_of_a_page_was_read(world: World, sam: Member, alex: Member) -> None:
+    """No entry was read on that page, so its answer says nothing about what comes after it."""
+    world.remove_here(world.write(alex, GENERAL))
+    world.wait()
+    world.ask_page(GENERAL)
+    world.write(sam, GENERAL)
+    world.catch_up_events()
+    world.opt_out(sam)
+    world.settle()
+
+
+def test_written_before_an_entry_the_page_lacks(world: World, sam: Member, alex: Member) -> None:
+    """The same, and an entry above it is newer than the answer."""
+    world.write(alex, GENERAL)
+    for _ in range(AT_ONCE):
+        world.remove_here(world.write(alex, GENERAL))
+    world.wait()
+    world.ask_page(GENERAL)
+    world.write(sam, GENERAL)
+    world.write(alex, GENERAL)
+    world.catch_up_events()
+    world.opt_out(sam)
+    world.settle()
+
+
+def test_deleted_on_request_after_leaving(world: World, sam: Member, alex: Member) -> None:
+    """At the channel's end the placeholder can stay: somebody else could have written after it."""
+    world.opt_out(sam)
+    post = world.write(sam, GENERAL)
+    world.catch_up()
+    world.remove_here(post)
+    world.write(alex, GENERAL)
+    world.settle()
+
+
+def test_leaving_after_a_restore_without_them(world: World, sam: Member) -> None:
+    """The keys have a backup of their own, so there is one whose member the archive lacks."""
+    world.backup()
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.restore()
     world.opt_out(sam)
     world.settle()
 

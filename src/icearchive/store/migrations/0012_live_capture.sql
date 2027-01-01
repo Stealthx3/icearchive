@@ -157,8 +157,10 @@ BEGIN
             OR to_timestamp(((channel_id >> 22) + 1420070400000) / 1000.0) <= p_until);
     DELETE FROM author_profiles WHERE author_id = p_author_id AND (p_until IS NULL OR captured_at <= p_until);
     IF p_until IS NULL THEN
-        UPDATE keystore.author_keys SET wrapped_key = NULL, destroyed_at = now()
-            WHERE author_id = p_author_id AND destroyed_at IS NULL;
+        -- The ID by hand: after a restore there can be a key whose row in authors is missing.
+        UPDATE keystore.author_keys
+            SET wrapped_key = NULL, author_id = NULL, destroyed_at = coalesce(destroyed_at, now())
+            WHERE author_id = p_author_id;
         DELETE FROM authors WHERE author_id = p_author_id;
     END IF;
 END;

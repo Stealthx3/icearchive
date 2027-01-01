@@ -44,7 +44,8 @@ class Post:
     owner: Member | None = None  # who started that thread
     owner_left: bool = False  # was out when it was started, or left afterwards: for good
 
-    # What the archive was told. It counts even if the archive couldn't store it.
+    # What the archive was told. It counts even if the archive couldn't store it; but not what it
+    # was told of a message it didn't have while the channel was off the list.
     told: int = -1  # the newest version
     told_deleted: bool = False
     gone: bool = False  # the same, since the last restore
@@ -61,13 +62,13 @@ class Post:
 
 def told_version(post: Post, version: int, listed: bool = True, event: bool = False) -> None:
     """``listed``: whether the admins want its channel archived. If not, nothing new is taken."""
-    post.told = max(post.told, version)
-    post.not_understood = post.not_understood and version < post.told
     if post.someone:
         post.placed = post.placed or (event and listed and not _removed(post))
         return
     if not listed and post.allowed < 0:
-        return
+        return  # it isn't stored, and the archive remembers nothing of it
+    post.told = max(post.told, version)
+    post.not_understood = post.not_understood and version < post.told
     post.allowed = max(post.allowed, version)
     if listed or post.taken >= 0:
         post.taken = max(post.taken, version)
@@ -78,7 +79,8 @@ def told_unclear(post: Post, version: int, deletion: bool, listed: bool = True) 
     post.told_deleted = post.told_deleted or deletion
     if listed or post.taken >= 0:
         post.not_understood = post.not_understood or version > post.told
-    post.told = max(post.told, version)
+    if listed or post.allowed >= 0:
+        post.told = max(post.told, version)
 
 
 def told_deleted(post: Post) -> None:
@@ -177,11 +179,18 @@ def places_at_the_end(
     and the archive stores, or has a record of. 0 is the channel's beginning.
 
     Exactly one wherever somebody who left wrote between two entries, however many wrote there, and
-    none elsewhere. If all of that was deleted on Discord, the archive may not know."""
+    none elsewhere. If all of that was deleted on Discord, the archive may not know. Nor if it was
+    deleted here on request and nothing newer stands in the channel: then there could be more."""
     must: set[int] = set()
     may: set[int] = set()
     for message_id, post in posts:
-        if post.someone and not post.removed_here:
-            after = max((e for e in entries if e < message_id), default=0)
-            (must if post.deleted_at is None else may).add(after)
+        if not post.someone:
+            continue
+        after = max((e for e in entries if e < message_id), default=0)
+        if post.deleted_at is not None:
+            may.add(after)
+        elif not post.removed_here:
+            must.add(after)
+        elif after == max(entries, default=0):
+            may.add(after)
     return must, must | may

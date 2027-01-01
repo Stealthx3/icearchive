@@ -248,7 +248,7 @@ class Edge:
 
     before: int | None = None  # None: nothing yet
     someone: bool = False  # somebody who left wrote between there and the next entry above
-    unsure: bool = False  # perhaps somebody did: nobody could tell
+    unsure: bool = True  # perhaps somebody did. Nobody knows before an entry above was read
     entry: bool = False  # ``before`` is an entry of the archive
 
 
@@ -629,7 +629,13 @@ class Archive:
     def remove_who_left(self) -> int:
         """Remove again what is stored of people who left: a restored backup can hold it. Returns
         how many members that concerned."""
-        known = [int(r[0]) for r in self._execute("SELECT author_id FROM authors")]
+        known = [
+            int(r[0])
+            for r in self._execute(  # the keys have a backup of their own: it can know others
+                "SELECT author_id FROM authors UNION SELECT author_id FROM keystore.author_keys"
+                " WHERE author_id IS NOT NULL ORDER BY author_id"
+            )
+        ]
         listed = {
             bytes(r[0]) for r in self._execute("SELECT author_hash FROM rights.leavers").fetchall()
         }
@@ -1607,8 +1613,8 @@ class Archive:
         leave out somebody above it.
 
         A placeholder is only taken away where Discord's answer was sure to know of everything: the
-        entry after it is in the answer, too, or is older than it. And not beside a message nobody
-        understands, which could be theirs."""
+        entry after it is in the answer, too, or is older than it. So not as long as no entry was
+        read above it. And not beside a message nobody understands, which could be theirs."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
@@ -1623,7 +1629,9 @@ class Archive:
             (self._certain(stretch.read_at), channel_id, channel_id, low, at, at),
         ).fetchall()
         known = [(int(r[0]), bool(r[1]) or int(r[0]) in read) for r in rows]
-        someone_above = edge.someone or (edge.entry and not self._is_entry(channel_id, at))
+        at_entry = self._is_entry(channel_id, at)
+        someone_above = edge.someone or (edge.entry and not at_entry)
+        unsure_above = edge.unsure and not at_entry
         if low == 0:
             known.insert(0, (0, True))  # the channel's beginning counts as an entry here
         there: list[int] = []
@@ -1636,7 +1644,7 @@ class Archive:
                 there.append(entry)
             elif (
                 not inside
-                and not (last and edge.unsure)
+                and not (last and unsure_above)
                 and (at is not None if last else known[n + 1][1])
             ):
                 not_there.append(entry)
@@ -1645,7 +1653,7 @@ class Archive:
             first is None and someone_above
         )
         unsure_below = any(first is None or i < first for i in unsure) or (
-            first is None and edge.unsure
+            unsure_above if first is None else not known[0][1]
         )
         if low > 0:
             below = self._entry_before(channel_id, low)

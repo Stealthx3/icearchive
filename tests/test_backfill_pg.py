@@ -137,14 +137,14 @@ def test_an_old_key_goes_before_anything_is_stored(
     assert alive == (False,)
 
 
-class CantClearUp(Archive):
-    def remove_who_left(self) -> int:
+def test_nothing_is_stored_before_who_left_is_gone(
+    archive: Archive, start: Runner, pg_conn: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fails(self: Archive) -> int:
         raise StoreError("no")
 
-
-def test_nothing_is_stored_before_who_left_is_gone(archive: Archive, pg_conn: Conn) -> None:
-    report = Runner(archive.blobs, CantClearUp)(make_server())
-    assert report.ended_early == "no"
+    monkeypatch.setattr(Archive, "remove_who_left", fails)
+    assert start(make_server()).ended_early == "no"
     assert archive.stored_channels() == []
     assert count(pg_conn, "SELECT count(*) FROM capture_cursors") == 0
 

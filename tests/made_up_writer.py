@@ -149,7 +149,7 @@ class WriterWorld(World):
         self.clock = Clock()
         self.put: list[tuple[str, Post, int]] = []  # events the writer was given
         self.saved: set[tuple[int, int]] = set()  # post and version
-        self.by_check_only: set[int] = set()  # channels that must owe a check now
+        self.by_check_only: dict[int, int] = {}  # post: its channel, which must owe a check now
         self._connect = connect
         self._connections: list[Conn] = []
         super().__init__(archive, conn)
@@ -248,7 +248,7 @@ class WriterWorld(World):
     def _learn_what_is_owed(self) -> None:
         checks = Checks(self.archive)
         owed = {c for c in CHANNELS if checks.state(c).owed_since is not None}
-        for channel in self.by_check_only - owed:
+        for channel in set(self.by_check_only.values()) - owed:
             assert not self._entries(channel), f"{CHANNELS[channel]} owes no check"
         self.by_check_only.clear()
         self.needs_check |= owed
@@ -324,6 +324,7 @@ class WriterWorld(World):
         self.note(f"the writer writes version {version} of message {post.number}")
         judge.told_version(post, version, channel in self.listed, event=True)
         self.saved.add((post.number, version))
+        self.by_check_only.pop(post.number, None)  # it was only tried once more
         self.seen["an event of somebody who left"] += post.someone
 
     def was_deleted(self, message_id: int) -> None:
@@ -334,7 +335,7 @@ class WriterWorld(World):
     def could_not_note(self, message_ids: Sequence[int]) -> None:
         """The database refuses even the number, so the writer owes every check instead."""
         for post in map(self._post, message_ids):
-            self.by_check_only.add(self.ids[post.number][1])
+            self.by_check_only[post.number] = self.ids[post.number][1]
             if post.allowed >= 0:
                 self.saved |= {(post.number, v) for _, p, v in self.put if p is post}
 
@@ -343,6 +344,7 @@ class WriterWorld(World):
         here."""
         post = self._post(message_id)
         channel = self.ids[post.number][1]
+        self.by_check_only.pop(post.number, None)
         came = [(kind, v) for kind, p, v in self.put if p is post]
         deletion = "malformed deletion" in {k for k, _ in came}
         self.note(f"the writer notes message {post.number}: {cause.value}")

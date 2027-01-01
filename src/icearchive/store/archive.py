@@ -1644,7 +1644,7 @@ class Archive:
 
         Nor if all entries down to it are newer than the question, as when a channel is read for the
         first time. Somebody may have written since, above them all, and before them that was the
-        only place for it. If somebody who left is found further down, it was theirs."""
+        only place for it. If somebody who left is found further down, or leaves, it was theirs."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
@@ -1673,7 +1673,9 @@ class Archive:
         keep = edge.keep
         if at is None and rows and not any(r[1] for r in rows):
             keep = self._entry_before(channel_id, int(rows[0][0]))
-        if any(m.kind in SAID for m in stretch.messages if m.id in left - not_taken):
+        if someone_above or any(
+            m.kind in SAID for m in stretch.messages if m.id in left - not_taken
+        ):
             keep = None
         there: list[int] = []
         not_there: list[int] = []

@@ -25,9 +25,14 @@ From the channels the server's admins choose to archive, and only those:
 We don't collect messages from other channels, direct messages, messages posted by bots or webhooks,
 your server membership list, your presence or activity, or anything from other servers.
 
-If you leave the archive and then edit an older message, we don't keep your new words, and your old ones no
-longer appear anywhere. For that the archive notes that this message was changed, not when or how. If you come
-back and edit it once more, the newest version counts. [Owner: this rule is still being decided.]
+If you leave the archive and then edit an older message, we don't keep your new words, and we remove your old ones for
+good, with the message's files. Your message keeps its place and shows "[text removed: edited by the member]". For that
+the archive notes that this message was changed, not when or how. If you come back, that alone restores nothing. If you
+then edit the message once more, the new text appears.
+
+A thread started from one of your messages often has your words as its name, even if somebody else started it. The
+archive removes that name too when your words are removed like this, when you delete the message, or when you erase your
+data.
 
 When someone mentions you, we store the mention as a code that only the archive can link to you, never
 your ID or name. If you erase your data, the archive no longer holds anything that links that code to
@@ -83,12 +88,13 @@ Backups are kept for [35] days. If the archive is ever restored from one:
 If we delete a message here at your request while it's still on Discord, we keep the message's number, without your name
 or words, so that it stays deleted.
 
-If you edit an archived message while you're opted out, we hide its old text and note the message's number, so that
-no backup brings the text back. Once the message is removed, by you or with an erasure, that note is deleted within
+If you edit an archived message while you're opted out, we remove its old text and note the message's number, so that
+no backup brings the text back. Backups made before that hold the old text, encrypted, until they are [35] days old; if
+the archive is restored from one, the text is removed again before anything is shown. Once the message is removed, by you or with an erasure, that note is deleted within
 [39] days. If the archive is restored from a backup in the meantime, it can take that long again.
 
-If a thread was started from such a message, its name may repeat your old words, so we hide it. The archive then also
-notes the thread's number, how often its name was hidden, and the day it last was. That note is deleted [39] days after
+If we remove the name of a thread started from your message, the archive also notes the thread's number, how often its
+name was hidden, and the day it last was. That note is deleted [39] days after
 that day at the latest, or after the last restore from a backup if that was later.
 
 ## Children

@@ -2,6 +2,9 @@
 
 Status: **approved 31 Dec 2026** by the coordinating session, the owner's veto open. Built on migration 0009.
 
+**Changed by migration 0012** ([live capture](live-capture.md), sections 5 and 6): the old words of a message on this list
+are removed, not hidden, and a restore removes them again at once. The thread has no stored name meanwhile.
+
 **Promise.** The number of a withheld message is kept only while an archive backup can still hold its old words.
 After a restore, nothing of a channel is shown before the channel was compared with Discord.
 

@@ -640,6 +640,8 @@ class Archive:
           and nothing would remove that with the member's data. Save the thread again once
           something of theirs is stored;
         * they were erased or opted out;
+        * the words of the message it was started from were redacted, or that message was deleted,
+          or its member erased: a thread often has the message's words as its name;
         * the thread is private, or not known to be public, and isn't listed;
         * it was renamed since they opted out;
         * it was started during an opt-out of theirs, or in a gap: it is what they wrote then;
@@ -674,6 +676,11 @@ class Archive:
                 " WHERE channel_id = %s FOR NO KEY UPDATE",
                 (channel.id,),
             ).fetchone()
+            nameless = self._execute(
+                "SELECT is_nameless(%s, %s)", (channel.id, channel.parent_id)
+            ).fetchone()
+            if nameless and nameless[0]:
+                return self._store_channel(channel, None, archived, drop_name=True, listing=listing)
             itself = listing.itself if listing else bool(stored and stored[2])
             started = snowflake_time(channel.id)
             listed = archived if archived is not None else bool(stored and stored[0])
@@ -743,8 +750,8 @@ class Archive:
         return int(row[0]) if row else 0
 
     def _hide_thread_name(self, message_id: int) -> None:
-        """Inside a write, with the message locked: its words don't count any more, so the thread
-        started from it loses its name (migrations 0007 and 0012). Not a post in a forum: its title
+        """Inside a write, with the message locked: its words were redacted, or it was deleted, so
+        the thread started from it loses its name (migration 0012). Not a post in a forum: its title
         is a text of its own."""
         self._execute(
             "UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1"
@@ -789,9 +796,8 @@ class Archive:
     ) -> ChannelSaved:
         """Write the row. A sealed name already stored stays unless ``drop_name``.
 
-        A thread that is new while the message it was started from is withheld, or after that was
-        deleted here on request, begins hidden and
-        without a name; so does one whose name was hidden before a restore from a backup that
+        A thread that may have no name (``is_nameless``) gets none, and the one it will have after
+        that begins hidden; so does one whose name was hidden before a restore from a backup that
         doesn't hold it. The trigger drops the name from the new row only, so an update takes it
         from the parameters.
         ``renamed``: the stored name was another one and goes now, so nothing is left to hide."""
@@ -801,9 +807,7 @@ class Archive:
             " owner_id, name_key_id, sealed_name, listed_at, listed_itself, private, name_hidden)"
             " VALUES (%s, %s, %s, %s, %s, coalesce(%s, false), %s, %s, %s, %s, %s, %s,"
             " %s AND (EXISTS (SELECT 1 FROM rights.hidden_names WHERE thread_id = %s)"
-            " OR (is_withheld(%s) OR EXISTS (SELECT 1 FROM rights.deleted_messages"
-            " WHERE message_id = %s)) AND NOT EXISTS (SELECT 1 FROM channels p"
-            " WHERE p.channel_id = %s AND p.kind = 'forum')))"
+            " OR is_nameless(%s, %s)))"
             " ON CONFLICT (channel_id) DO UPDATE SET name = EXCLUDED.name,"
             " parent_id = EXCLUDED.parent_id, archived = coalesce(%s, c.archived),"
             " listed_at = greatest(c.listed_at, EXCLUDED.listed_at),"
@@ -815,6 +819,7 @@ class Archive:
             " sealed_name = CASE WHEN %s THEN NULL"
             " ELSE coalesce(%s::bytea, c.sealed_name) END,"
             " name_hidden = c.name_hidden AND NOT %s"
+            " OR c.kind = 'thread' AND is_nameless(c.channel_id, EXCLUDED.parent_id)"
             " WHERE c.deleted_at IS NULL RETURNING 1",
             (
                 channel.id,
@@ -830,7 +835,6 @@ class Archive:
                 bool(listing and listing.itself),
                 channel.private if channel.is_thread else None,
                 channel.is_thread,
-                channel.id,
                 channel.id,
                 channel.id,
                 channel.parent_id,
@@ -947,15 +951,16 @@ class Archive:
         """A channel's name, or a thread's opened with its owner's key; None if there is none.
 
         A thread started from a message has the message's ID, and often its words as a name. None
-        while that message is withheld, and after that until the thread is renamed: the name stays
-        as it is when the message is edited (``name_hidden``, migration 0007). None, too, while the
-        message has a newer version nobody understands, but no longer; and after a restore, until
-        the thread was checked.
+        while those are redacted, and after that until the thread is renamed: the name stays as it
+        is when the message is edited (``name_hidden``, migration 0007). None for good once that
+        message was deleted or its member erased. None, too, while the message has a newer version
+        nobody understands, but no longer; and after a restore, until the thread was checked.
         """
         row = self._execute(
             "SELECT c.name, c.sealed_name, k.key_id::text, k.wrapped_key FROM channels c"
             " LEFT JOIN keystore.author_keys k ON k.key_id = c.name_key_id"
             " AND NOT c.name_hidden AND NOT is_hidden(c.channel_id)"
+            " AND NOT is_nameless(c.channel_id, c.parent_id)"
             " AND NOT is_unchecked(c.channel_id) WHERE c.channel_id = %s",
             (channel_id,),
         ).fetchone()
@@ -1501,7 +1506,7 @@ class Archive:
             "SELECT max(revision) FROM message_revisions WHERE message_id = %s", (message_id,)
         ).fetchone()
         revision = int(top[0]) + 1 if top and top[0] is not None else 1
-        # Words that were withheld aren't kept as history either.
+        # (Words that were redacted are gone already, and are no history either.)
         if self._lift_mark(message_id) or not self.policy.keep_edit_history:
             self._execute("DELETE FROM message_revisions WHERE message_id = %s", (message_id,))
         self._seal_revision(message_id, revision, edited_at, key, payload)
@@ -1524,37 +1529,49 @@ class Archive:
     # ---------- words a member replaced ----------
     #
     # A member edited a stored message, and the new words may not be kept because they had opted
-    # out. The old ones may be exactly what they wanted gone. So they appear nowhere, until an edit
-    # from after the opt-in brings newer ones. That the edit left nothing, or that the bot couldn't
-    # see what it left, makes no difference: it is newer. The words stay sealed in the store. A mark
-    # outlives its message, so an old archive backup doesn't show them again.
+    # out. The old ones may be exactly what they wanted gone, so they are **removed for good** (the
+    # owner's decision), files and link previews included. The message's row stays, and its number
+    # in `rights.withheld` says why it has no words: "[text removed: edited by the member]". Only
+    # an edit from after the latest opt-in brings new ones. That the edit left nothing, or that the
+    # bot couldn't see what it left, makes no difference: it is newer.
     #
-    # Whether a message is withheld is decided in one place, the SQL function `is_withheld`
-    # (migration 0006). Whatever shows content asks `is_hidden`, which adds the messages with a
-    # newer version nobody understands (0009), and after a restore every channel that wasn't checked
-    # yet (0010). It asks **in the same query** as the content:
-    # between two queries the mark could go, and the old words would slip through. For the same
-    # reason the function must stay STABLE (migration 0007 says why).
+    # This can't be undone, so only Discord's edit time decides, and only a version that was
+    # understood: it must be later than that of the stored one. Discord also tells of link previews,
+    # pins and flags, with the edit time as it was. Then nothing was replaced. So the words lost
+    # here are only ever ones that Discord doesn't have any more, either.
+    #
+    # The mark outlives its message, so an old archive backup doesn't bring the words back: until
+    # `Checks.restored` has removed them again, `is_withheld` (migration 0006) hides them. Whatever
+    # shows content asks `is_hidden`, which adds the messages with a newer version nobody
+    # understands (0009), and after a restore every channel that wasn't checked yet (0010). It asks
+    # **in the same query** as the content: between two queries the mark could go, and the old words
+    # would slip through. For the same reason the function must stay STABLE (0007 says why).
 
-    def _withhold_if_replaced(
-        self, message_id: int, author: Author, edited_at: datetime | None
+    def _redact_if_replaced(
+        self, message_id: int, author: Author, edited_at: datetime | None, gone: list[str]
     ) -> None:
         """Inside a write that can't keep this version because its member is or was out: if the
-        message is stored, theirs, and older than this version, mark its words as replaced. Only the
-        ID is kept. Never for a bot: that one isn't captured is the operator's choice.
+        message is stored, theirs, and older than this version, remove its words and note the ID.
+        When it was edited isn't noted. Never for a bot: that one isn't captured is the operator's
+        choice.
 
-        A thread started from the message loses its name with the first mark, but not a post in a
-        forum: its title is a text of its own. Not again with every version that comes later, or a
-        thread renamed meanwhile would be hidden for nothing."""
-        if edited_at is not None and not (author.is_bot or author.webhook):
-            new = self._execute(
-                "INSERT INTO rights.withheld (message_id) SELECT message_id FROM messages"
-                " WHERE message_id = %s AND author_id = %s"
-                " AND (edited_at IS NULL OR edited_at < %s) ON CONFLICT DO NOTHING",
-                (message_id, author.id, edited_at),
-            )
-            if new.rowcount > 0:
-                self._hide_thread_name(message_id)
+        A thread started from the message loses its name (``is_nameless``, migration 0012)."""
+        if edited_at is None or author.is_bot or author.webhook:
+            return
+        replaced = self._execute(
+            "SELECT 1 FROM messages WHERE message_id = %s AND author_id = %s"
+            " AND (edited_at IS NULL OR edited_at < %s) FOR UPDATE",
+            (message_id, author.id, edited_at),
+        ).fetchone()
+        if replaced is None:
+            return
+        gone += [str(r[0]) for r in self._execute("SELECT * FROM redact_words(%s)", (message_id,))]
+        new = self._execute(
+            "INSERT INTO rights.withheld (message_id) VALUES (%s) ON CONFLICT DO NOTHING",
+            (message_id,),
+        )
+        if new.rowcount > 0:
+            self._hide_thread_name(message_id)
 
     def _stays_withheld(self, message_id: int, author_id: int, edited_at: datetime | None) -> bool:
         """Inside a write: whether the message is marked and this version isn't from after the
@@ -1567,13 +1584,14 @@ class Archive:
         return bool(row and row[0])
 
     def _lift_mark(self, message_id: int) -> bool:
-        """Newer words are being stored, and :meth:`_stays_withheld` was asked."""
-        return (
-            self._execute(
-                "DELETE FROM rights.withheld WHERE message_id = %s", (message_id,)
-            ).rowcount
-            > 0
-        )
+        """Newer words are being stored, and :meth:`_stays_withheld` was asked. The thread may have
+        a name again, but the one it has now can still say the old words. So this counts as one more
+        hiding: a name asked for before it isn't taken, the first one after it is kept but not
+        shown, and the next one that differs is shown."""
+        lifted = self._execute("DELETE FROM rights.withheld WHERE message_id = %s", (message_id,))
+        if lifted.rowcount > 0:
+            self._hide_thread_name(message_id)
+        return lifted.rowcount > 0
 
     # ---------- messages ----------
 
@@ -1614,60 +1632,78 @@ class Archive:
             raise ValueError("source is 'backfill' or 'live'")
         if self._is_unwanted_bot(msg.author):
             return False
+        gone: list[str] = []
         with self._write_files() as written:
-            admitted = self._admit(msg.author)
-            self._lock_message(msg.id)
-            if not admitted or self._written_while_out(
-                msg.author.id, msg.created_at, msg.edited_at
-            ):
-                self._withhold_if_replaced(msg.id, msg.author, msg.edited_at)
-                self._note_wish(msg, read_at)
-                return False
-            if self._removed(msg.id):
-                self._settle_early_deletion(msg)
-                return False
-            unseen = msg.is_blank and not content_known
-            if not self._takes(msg.channel_id, msg.id, msg.created_at):
-                if not unseen:
-                    self._hide_if_replaced(msg, read_at)
-                return False
-            if unseen:
-                return False
-            if self._stays_withheld(msg.id, msg.author.id, msg.edited_at):
-                return False
-            # Only now: the words of a member who is out aren't touched at all.
-            payload = pseudonymize(self.keyring, msg.payload())
-            key = self._author_key(msg.author)
-            row = self._execute(
-                "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
-                " reply_to_id, pinned, capture_source, edited_at)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-                " ON CONFLICT (message_id) DO NOTHING RETURNING message_id",
-                (
-                    msg.id,
-                    msg.channel_id,
-                    msg.author.id,
-                    msg.created_at,
-                    msg.kind,
-                    msg.reply_to_id,
-                    msg.pinned,
-                    source,
-                    msg.edited_at,
-                ),
-            ).fetchone()
-            if row is None:
-                newer = self._store_newer_version(msg, key, payload, attachment_data, written)
-                if newer:
-                    self._understood([msg.id], read_at)
-                    self._ask_if_refused(msg.channel_id, msg.id)
-                return newer
-            self._lift_mark(msg.id)
-            self._seal_revision(msg.id, 0, None, key, payload)
-            for att in msg.attachments:
-                data = (attachment_data or {}).get(att.id)
-                self._insert_attachment(msg.id, att, key, data, written)
-            self._understood([msg.id], read_at)
-            self._ask_if_refused(msg.channel_id, msg.id)
+            stored = self._save_message(
+                msg, source, attachment_data, content_known, read_at, written, gone
+            )
+        if gone:
+            self.sweep(gone)
+        return stored
+
+    def _save_message(
+        self,
+        msg: Message,
+        source: str,
+        attachment_data: dict[int, bytes] | None,
+        content_known: bool,
+        read_at: datetime | None,
+        written: list[str],
+        gone: list[str],
+    ) -> bool:
+        """Inside the write. ``written`` takes the files put on the volume, ``gone`` the ones to
+        delete there after the commit."""
+        admitted = self._admit(msg.author)
+        self._lock_message(msg.id)
+        if not admitted or self._written_while_out(msg.author.id, msg.created_at, msg.edited_at):
+            self._redact_if_replaced(msg.id, msg.author, msg.edited_at, gone)
+            self._note_wish(msg, read_at)
+            return False
+        if self._removed(msg.id):
+            self._settle_early_deletion(msg)
+            return False
+        unseen = msg.is_blank and not content_known
+        if not self._takes(msg.channel_id, msg.id, msg.created_at):
+            if not unseen:
+                self._hide_if_replaced(msg, read_at)
+            return False
+        if unseen:
+            return False
+        if self._stays_withheld(msg.id, msg.author.id, msg.edited_at):
+            return False
+        # Only now: the words of a member who is out aren't touched at all.
+        payload = pseudonymize(self.keyring, msg.payload())
+        key = self._author_key(msg.author)
+        row = self._execute(
+            "INSERT INTO messages (message_id, channel_id, author_id, created_at, kind,"
+            " reply_to_id, pinned, capture_source, edited_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (message_id) DO NOTHING RETURNING message_id",
+            (
+                msg.id,
+                msg.channel_id,
+                msg.author.id,
+                msg.created_at,
+                msg.kind,
+                msg.reply_to_id,
+                msg.pinned,
+                source,
+                msg.edited_at,
+            ),
+        ).fetchone()
+        if row is None:
+            newer = self._store_newer_version(msg, key, payload, attachment_data, written)
+            if newer:
+                self._understood([msg.id], read_at)
+                self._ask_if_refused(msg.channel_id, msg.id)
+            return newer
+        self._lift_mark(msg.id)
+        self._seal_revision(msg.id, 0, None, key, payload)
+        for att in msg.attachments:
+            data = (attachment_data or {}).get(att.id)
+            self._insert_attachment(msg.id, att, key, data, written)
+        self._understood([msg.id], read_at)
+        self._ask_if_refused(msg.channel_id, msg.id)
         return True
 
     def _hide_if_replaced(self, msg: Message, read_at: datetime | None) -> None:
@@ -1915,7 +1951,8 @@ class Archive:
         """Replace a message with a content-free redaction record and remove its files.
 
         A message not stored yet gets an early marker instead, so a backfill page in flight can't
-        store it afterwards. Returns whether a stored message was removed.
+        store it afterwards. Either way the thread started from it loses its name. Returns whether a
+        stored message was removed.
         """
         with self._write():
             self._lock_message(message_id)
@@ -1935,6 +1972,13 @@ class Archive:
                     " ON CONFLICT DO NOTHING",
                     (message_id, channel_id, reason, message_id),
                 )
+                # Removed by retention before: now it is a wish, too, and its thread's name goes.
+                self._execute(
+                    "UPDATE redactions SET reason = %s"
+                    " WHERE message_id = %s AND reason = 'retention'",
+                    (reason, message_id),
+                )
+            self._hide_thread_name(message_id)
         self.sweep(paths)
         return was_stored
 
@@ -2048,7 +2092,7 @@ class Archive:
         return int(gone[0]) if gone else 0
 
     def expire_marks(self, backup_days: int) -> int:
-        """Forget the marks of withheld messages that no archive backup can bring back any more;
+        """Forget the marks of redacted messages that no archive backup can bring back any more;
         return how many. ``backup_days``: the age of the oldest backup that could still be restored.
 
         Never the mark of a stored message. For a removed one, a backup that holds it is older than
@@ -2083,21 +2127,22 @@ class Archive:
     def read_message(self, message_id: int) -> dict[str, Any] | None:
         """The latest revision's content, opened with the author's key; None if the message is gone.
 
-        Of a withheld message it returns only ``{"withheld": True}``: a book treats it like a
-        removed one, and the member's own export tells them that it is withheld, and why.
+        Of a message whose member edited it while out it returns only ``{"withheld": True}``. Its
+        words are gone for good, and a book shows "[text removed: edited by the member]".
         ``until_understood`` is added if only a newer version nobody understands hides it, and
         ``until_checked`` if only a restore does (:meth:`icearchive.store.checks.Checks.restored`).
         """
         row = self._execute(
             "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key,"
-            " is_withheld(r.message_id), is_outdated(r.message_id), is_hidden(r.message_id)"
-            " FROM message_revisions r JOIN keystore.author_keys k USING (key_id)"
-            " WHERE r.message_id = %s ORDER BY r.revision DESC LIMIT 1",
+            " is_withheld(m.message_id), is_outdated(m.message_id), is_hidden(m.message_id)"
+            " FROM messages m LEFT JOIN message_revisions r USING (message_id)"
+            " LEFT JOIN keystore.author_keys k USING (key_id)"
+            " WHERE m.message_id = %s ORDER BY r.revision DESC LIMIT 1",
             (message_id,),
         ).fetchone()
         if row is None:
             return None
-        if row[4]:
+        if row[4] or row[1] is None:
             return {"withheld": True}
         if row[5]:
             return {"withheld": True, "until_understood": True}

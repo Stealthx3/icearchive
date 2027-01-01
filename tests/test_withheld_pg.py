@@ -1,5 +1,5 @@
 """A stored message that its member edits while opted out: the new words aren't kept, and the old
-ones appear nowhere any more."""
+ones are removed for good."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from icearchive.policy import CapturePolicy
 from icearchive.store import archive as archive_module
 from icearchive.store.archive import Archive
 from icearchive.store.checks import Checks
-from tests.pg import KEYRING, Conn, blocked, count, in_thread
+from tests.pg import KEYRING, Conn, blob_files, blocked, count, in_thread
 from tests.synthetic import ALEX, BOT, GENERAL, GUILD, ROBIN, SAM, T0, image, message
 from tests.test_backfill_pg import Runner, make_server
 
@@ -57,14 +57,17 @@ def stored(archive: Archive) -> Archive:
     return archive
 
 
-def test_an_edit_while_out_hides_the_old_words(stored: Archive, pg_conn: Conn) -> None:
+def test_an_edit_while_out_removes_the_old_words(stored: Archive, pg_conn: Conn) -> None:
     stored.opt_out(SAM.id)
     assert shown(stored) == OLD  # opting out alone hides nothing
     assert not edit_event(stored, edited(NEW, minutes(60)))
     assert shown(stored) is None
     assert stored.read_attachment(5001) is None  # perhaps the picture was the point
     assert shown(stored, 2) == "Alex's words"
-    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 1
+    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 0
+    assert count(pg_conn, "SELECT count(*) FROM attachments") == 0
+    assert blob_files(stored.blobs.root) == []
+    assert stored.stored_ids(GENERAL) == [1, 2]  # the message itself stays
     assert count(pg_conn, "SELECT count(*) FROM refused_messages") == 0  # it is stored
     stored.opt_in(SAM.id)
     assert shown(stored) is None  # still not the words they want shown
@@ -168,7 +171,7 @@ def test_emptied_while_out(stored: Archive, pg_conn: Conn, content_known: bool) 
     assert not stored.save_message(msg, "live", content_known=content_known)
     assert shown(stored) is None
     assert stored.read_attachment(5001) is None
-    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 1
+    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 0
     stored.opt_in(SAM.id)
     assert stored.read_message(1) == {"withheld": True}
 
@@ -414,7 +417,10 @@ def test_renamed_while_the_message_is_withheld(stored: Archive, pg_conn: Conn) -
     stored.save_channel(RENAMED, True)
     assert stored.channel_name(1) is None  # as long as the message is
     lifted(stored)
-    assert stored.channel_name(1) == "something else"
+    stored.save_channel(RENAMED, True)  # it may say what Sam wrote in between
+    assert stored.channel_name(1) is None
+    stored.save_channel(ANOTHER, True)
+    assert stored.channel_name(1) == "yet another"
 
 
 def test_a_new_name_that_is_not_kept_shows_nothing_old(stored: Archive, pg_conn: Conn) -> None:
@@ -422,6 +428,7 @@ def test_a_new_name_that_is_not_kept_shows_nothing_old(stored: Archive, pg_conn:
     stored.save_channel(FROM_1, True)
     marked(stored, pg_conn)
     lifted(stored)
+    stored.save_channel(FROM_1, True)
     stored.opt_out(ALEX.id)
     stored.save_channel(RENAMED, True)
     assert stored.channel_name(1) is None
@@ -439,6 +446,31 @@ def test_a_rename_is_noticed_while_the_own_message_is_withheld(
     stored.opt_out(SAM.id)
     edit_event(stored, edited(NEW, minutes(60)))
     stored.save_channel(replace(own, name="something else"), True)
+    assert count(pg_conn, "SELECT count(*) FROM channels WHERE sealed_name IS NOT NULL") == 0
+
+
+def test_deleted_after_retention_had_removed_it(stored: Archive, pg_conn: Conn) -> None:
+    """Retention is nobody's wish, so the thread keeps its name. The deletion is one."""
+    stored.save_channel(FROM_1, True)
+    pg_conn.execute("SELECT redact_message(1, 'retention')")
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) == OLD
+    assert not stored.delete_message(1, GENERAL)
+    for thread in (FROM_1, RENAMED, ANOTHER):
+        stored.save_channel(thread, True)
+        assert stored.channel_name(1) is None
+
+
+def test_a_name_that_slipped_in_beside_an_erasure(stored: Archive, pg_conn: Conn) -> None:
+    """The thread was saved for the first time in the same moment, so the erasure didn't see it. The
+    name isn't shown, and goes with the next list."""
+    stored.erase(SAM.id)
+    pg_conn.execute("UPDATE redactions SET reason = 'retention'")
+    stored.save_channel(FROM_1, True)
+    pg_conn.execute("UPDATE redactions SET reason = 'member_erasure'")
+    assert count(pg_conn, "SELECT count(*) FROM channels WHERE sealed_name IS NOT NULL") == 1
+    assert stored.channel_name(1) is None
+    stored.save_channel(FROM_1, True)
     assert count(pg_conn, "SELECT count(*) FROM channels WHERE sealed_name IS NOT NULL") == 0
 
 
@@ -469,7 +501,7 @@ def test_a_thread_saved_just_as_its_message_is_marked(
     was_out(pg_conn, 30, 90)
     with second.conn.transaction():
         second._lock_message(1)
-        second._withhold_if_replaced(1, SAM, minutes(60))
+        second._redact_if_replaced(1, SAM, minutes(60), [])
         t, _ = in_thread(lambda: stored.save_channel(FROM_1, True))
         assert blocked(t)
     t.join(10)
@@ -704,11 +736,13 @@ def remembered(conn: Conn) -> list[int]:
 
 
 def hidden_without_mark(archive: Archive, conn: Conn) -> tuple[Any, ...] | None:
-    """Return the backup from before the name was hidden. The mark is gone since."""
+    """Return the backup from before the name was hidden. The mark is gone since, and the list was
+    read again."""
     archive.save_channel(FROM_1, True)
     before = backup(conn)
     marked(archive, conn)
     lifted(archive)
+    archive.save_channel(FROM_1, True)
     assert marks(conn) == []
     return before
 
@@ -786,14 +820,14 @@ def test_a_backup_from_after_the_rename_keeps_its_name(stored: Archive, pg_conn:
     assert stored.channel_name(1) == "something else"
 
 
-def test_that_name_also_stays_while_the_mark_is_there(stored: Archive, pg_conn: Conn) -> None:
+def test_a_backup_from_while_the_words_were_redacted(stored: Archive, pg_conn: Conn) -> None:
     stored.save_channel(FROM_1, True)
     marked(stored, pg_conn)
-    stored.save_channel(RENAMED, True)
     restore(stored, pg_conn, backup(pg_conn))
     assert marks(pg_conn) == [1]
-    lifted(stored)  # until then no name is shown at all
-    assert stored.channel_name(1) == "something else"
+    lifted(stored)
+    stored.save_channel(FROM_1, True)
+    assert stored.channel_name(1) is None
 
 
 def test_a_backup_from_between_hiding_and_renaming(stored: Archive, pg_conn: Conn) -> None:
@@ -837,6 +871,7 @@ def test_a_thread_the_backup_does_not_hold(stored: Archive, pg_conn: Conn) -> No
     restore(stored, pg_conn, None)
     assert remembered(pg_conn) == [1]
     stored.save_channel(FROM_1, True)
+    stored.save_channel(FROM_1, True)
     assert stored.channel_name(1) is None
     stored.save_channel(RENAMED, True)
     assert stored.channel_name(1) == "something else"
@@ -855,7 +890,7 @@ def test_the_count_goes_on_where_rights_left_off(stored: Archive, pg_conn: Conn)
     pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
     restore(stored, pg_conn, None)
     stored.save_channel(RENAMED, True)
-    assert hidings(pg_conn) == (3, 3)
+    assert hidings(pg_conn) == (4, 4)
     restore(stored, pg_conn, between)
     stored.save_channel(RENAMED, True)
     assert stored.channel_name(1) is None
@@ -933,18 +968,18 @@ def hidings(conn: Conn) -> tuple[Any, ...] | None:
 
 def test_hidings_are_counted_in_both_places(stored: Archive, pg_conn: Conn) -> None:
     before = hidden_without_mark(stored, pg_conn)
-    assert hidings(pg_conn) == (1, 1)
+    assert hidings(pg_conn) == (2, 2)  # the mark, and its end
     stored.save_channel(RENAMED, True)
-    assert hidings(pg_conn) == (1, 1)
-    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
     assert hidings(pg_conn) == (2, 2)
-    restore(stored, pg_conn, before)  # its own count is 0
+    pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
     assert hidings(pg_conn) == (3, 3)
+    restore(stored, pg_conn, before)  # its own count is 0
+    assert hidings(pg_conn) == (4, 4)
     pg_conn.execute("DELETE FROM rights.hidden_names")  # its time has come
     stored.save_channel(FROM_1, True)
     stored.save_channel(RENAMED, True)
     pg_conn.execute("UPDATE channels SET name_hidden = true WHERE channel_id = 1")
-    assert hidings(pg_conn) == (4, 4)
+    assert hidings(pg_conn) == (5, 5)
 
 
 @pytest.mark.parametrize("newer_rights", [False, True])
@@ -966,6 +1001,10 @@ def test_names_hidden_before_that_migration(
     else:
         pg_conn.execute("DROP TABLE rights.hidden_names")
     pg_conn.execute(path.read_text(encoding="utf-8").encode())
+    (path,) = Path(archive_module.__file__).parent.glob("migrations/0012_*.sql")
+    later = path.read_text(encoding="utf-8")
+    start = later.index("CREATE OR REPLACE FUNCTION note_hidden_name")
+    pg_conn.execute(later[start : later.index("-- Threads of messages that were removed")].encode())
     assert remembered(pg_conn) == ([1, 77] if newer_rights else [1])
     assert hidings(pg_conn) == ((0, 2) if newer_rights else (1, 1))
     if newer_rights:  # the name that was hidden last is another one than the backup's

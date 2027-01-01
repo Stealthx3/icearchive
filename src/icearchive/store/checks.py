@@ -157,7 +157,7 @@ class Checks:
         messages, and that is where the newest deletions are.
 
         What was deleted here on request is removed again at once: it is still on Discord, so no
-        check would find it."""
+        check would find it. So are the words of messages that their members edited while out."""
         a = self._archive
         paths: list[str] = []
         with a._write():
@@ -170,6 +170,20 @@ class Checks:
                     str(r[0])
                     for r in a._execute("SELECT * FROM redact_message(%s, %s)", (mid, reason))
                 ]
+            # And back: a stored message without words is a redacted one. The archive can be newer
+            # than the rights backup.
+            a._execute(
+                "INSERT INTO rights.withheld SELECT message_id FROM messages m WHERE NOT EXISTS"
+                " (SELECT 1 FROM message_revisions r WHERE r.message_id = m.message_id)"
+                " ORDER BY message_id ON CONFLICT DO NOTHING"
+            )
+            paths += [
+                str(r[0])
+                for r in a._execute(
+                    "SELECT redact_words(message_id) FROM rights.withheld"
+                    " JOIN messages USING (message_id)"
+                )
+            ]
             a._execute("INSERT INTO restores VALUES (now()) ON CONFLICT DO NOTHING")
             # Names that were hidden after the backup was made. The stored one goes as well: it may
             # be older than the hidden one, and then that would look like a rename and be shown.

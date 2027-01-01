@@ -42,6 +42,10 @@ KINDS = {
     "ask": 6,
     "names": 6,
     "remove": 1,
+    "again": 4,
+    "swap": 3,
+    "list": 2,
+    "file": 6,
     "out": 2,
     "in": 3,
     "expire": 1,
@@ -125,15 +129,20 @@ class Page:
 
 
 class World:
-    def __init__(self, archive: Archive, conn: Conn, lag: float = 0.02) -> None:
-        """``lag``: how many seconds the store allows for. Discord's answers are half as late."""
+    def __init__(self, archive: Archive, conn: Conn, lag: float = 0.02, ahead: float = 0) -> None:
+        """``lag``: how many seconds the store allows for. Discord's answers are half as late.
+        ``ahead``: how far Discord's clock is before the database's."""
         self.archive, self.conn, self.lag = archive, conn, lag
+        self.ahead = timedelta(seconds=ahead)
         archive.answers_lag = timedelta(seconds=lag)
         archive.save_channel(Channel(MEDIA, GUILD, "media"), archived=True)
         self.members = [Member(name) for name in PEOPLE]
         self.posts: dict[int, Post] = {}
         self.ids: dict[int, tuple[int, int]] = {}  # number: message ID and channel
         self.events: deque[tuple[str, Post, int]] = deque()
+        self.delivered: list[tuple[str, Post, int]] = []  # Discord can send an event twice
+        self.listed = set(CHANNELS)  # the admins' list
+        self.download: tuple[int, int] | None = None  # a file on its way: message and file ID
         self.page: Page | None = None
         # A list of channels that isn't written yet: the count of hidings before, and the names.
         self.listing: tuple[dict[int, int], list[tuple[Post, str]]] | None = None
@@ -141,6 +150,7 @@ class World:
         self.needs_check = False  # events were lost, so only a check brings everything back
         self.log: list[str] = []
         self.seen: Counter[str] = Counter()  # which situations came up
+        self._was_kept_out: set[int] = set()
         self._file = 5000
 
     # ---------- steps ----------
@@ -172,14 +182,23 @@ class World:
                 self.write_names()
         elif kind == "remove" and post is not None:
             self.remove_here(post)
+        elif kind == "again" and self.delivered:
+            self.deliver_again(n)
+        elif kind == "swap" and len(self.events) > 1:
+            self.events[0], self.events[1] = self.events[1], self.events[0]
+            self.note("the next two events come in the wrong order")
+        elif kind == "file":
+            self.move_file()
+        elif kind == "list" and self.page is None:
+            self.put_on_list(channel, channel not in self.listed)
         elif post is not None and post.deleted_at is None:
             if kind == "edit":
                 self.edit(post, understood=more[0] > 0, keep_files=more[1] > 0)
             elif kind == "delete":
-                self.delete(post)
-            elif kind == "name" and (post.names or (post.taken >= 0 and not post.hidings)):
+                self.delete(post, understood=more[0] > 0)
+            elif kind == "name" and (post.names or post.taken >= 0):
                 self.rename(post, f"plan {len(post.names)}" if more[1] else self._quoted(post))
-                if len(post.names) == 1:  # first saved after a mark is gone: an accepted limit
+                if more[0] > 1 and self.listing is None:  # one reader: no list is on its way
                     self.read_name(post)
         if self.page is not None:
             return  # there is one reader
@@ -189,6 +208,7 @@ class World:
             self.ask_one(next(iter(self._to_ask()), post))
         elif kind == "expire" and not self.events:  # nothing older is on its way
             self.archive.expire_early(timedelta(0))
+            self.delivered.clear()  # nor comes an event again after so long
             self.note("early markers expire")
         elif kind == "restore" and self.has_backup:
             self.restore()
@@ -216,11 +236,13 @@ class World:
         self, member: Member, channel: int, with_file: bool = False, number: int | None = None
     ) -> Post:
         number = len(self.posts) if number is None else number
-        message_id = snowflake_at(self.tick()) + 1
+        message_id = snowflake_at(self.tick() + self.ahead) + 1
         self._file += with_file
         files = frozenset({self._file} if with_file else ())
         first = Version(snowflake_time(message_id), f"words {number}.0", files, member.out)
         post = Post(number, member, [first])
+        post.owner = self.members[1]
+        post.owner_was_out = post.owner.out
         self.posts[number] = post
         self.ids[number] = (message_id, channel)
         self.events.append(("version", post, 0))
@@ -232,7 +254,7 @@ class World:
         new = len(post.versions)
         files = post.versions[-1].files if keep_files else frozenset()
         words = f"words {post.number}.{new}"
-        post.versions.append(Version(self.tick(), words, files, post.member.out))
+        post.versions.append(Version(self.tick() + self.ahead, words, files, post.member.out))
         self.events.append(("version" if understood else "malformed", post, new))
         self.note(
             f"{post.member.name} edits message {post.number}: version {new}"
@@ -241,7 +263,7 @@ class World:
         )
 
     def delete(self, post: Post, understood: bool = True) -> None:
-        post.deleted_at = self.tick()
+        post.deleted_at = self.tick() + self.ahead
         kind = "deletion" if understood else "malformed deletion"
         self.events.append((kind, post, len(post.versions) - 1))
         self.note(
@@ -258,7 +280,15 @@ class World:
 
     def deliver(self) -> None:
         """The next event, in Discord's order."""
-        kind, post, version = self.events.popleft()
+        self.delivered.append(self.events.popleft())
+        self._deliver(*self.delivered[-1])
+
+    def deliver_again(self, n: int) -> None:
+        """An event the archive had already: the last one, or the one before it."""
+        self.note("once more:")
+        self._deliver(*self.delivered[-1 - n % len(self.delivered)])
+
+    def _deliver(self, kind: str, post: Post, version: int) -> None:
         message_id, channel = self.ids[post.number]
         self.note(f"the archive gets the event: {kind} of message {post.number}")
         if kind == "version":
@@ -266,11 +296,11 @@ class World:
         elif kind == "deletion":
             stored = self.archive.delete_message(message_id, channel)
             self.seen["deleted" if stored else "deleted before it was stored"] += 1
-            post.told_deleted = True
+            judge.told_deleted(post)
         else:
+            deletion = kind == "malformed deletion"
             Checks(self.archive).unclear(channel, [message_id])
-            post.told_deleted = post.told_deleted or kind == "malformed deletion"
-            post.told = max(post.told, version)
+            judge.told_unclear(post, version, deletion, channel in self.listed)
             self.seen["not understood"] += 1
         self.look()
 
@@ -287,7 +317,7 @@ class World:
     def _answer(self, post: Post, read_at: datetime) -> int | None:
         """The version Discord answers with: its state a moment before it was asked. None: it says
         that there is no such message."""
-        at = read_at - timedelta(seconds=self.lag / 2)
+        at = read_at + self.ahead - timedelta(seconds=self.lag / 2)
         if post.deleted_at is not None and post.deleted_at <= at:
             return None
         return max((i for i, v in enumerate(post.versions) if v.at <= at), default=None)
@@ -336,7 +366,7 @@ class World:
         elif Checks(self.archive).could_be_deleted([message_id], read_at):
             self.note("Discord doesn't know it, so it is removed")
             self.archive.delete_message(message_id, channel)
-            post.told_deleted = True
+            judge.told_deleted(post)
         self.look()
 
     def _to_ask(self) -> list[Post]:
@@ -351,6 +381,7 @@ class World:
 
     def read_name(self, post: Post) -> None:
         """The list of channels, with this thread in it, written at once."""
+        assert self.listing is None, "there is one reader"
         self._save_name(post, post.names[-1][1], self.archive.name_hidings())
 
     def ask_names(self) -> None:
@@ -372,6 +403,7 @@ class World:
         thread = Channel(message_id, GUILD, name, "thread", channel, private=False, owner_id=owner)
         self.note(f"it writes the name of the thread of message {post.number}: {name!r}")
         self.archive.save_channel(thread, archived=True, hidings=hidings.get(message_id, 0))
+        judge.told_name(post)
         self.look()
 
     def _save(self, post: Post, version: int, source: str, read_at: datetime | None) -> None:
@@ -387,11 +419,46 @@ class World:
             attachments=tuple(image(f) for f in sorted(v.files)),
             edited_at=v.at if version else None,
         )
-        files = dict.fromkeys(v.files, FILE)
-        self.archive.save_message(message, source, files, content_known=True, read_at=read_at)
-        before = post.refused_at
-        judge.told_version(post, version, self.archive.now())
-        self.seen["an edit against a wish"] += post.refused_at != before
+        # Its files are fetched later, as the file worker does.
+        self.archive.save_message(message, source, content_known=True, read_at=read_at)
+        before = post.kept_out
+        judge.told_version(post, version, self.archive.now(), channel in self.listed)
+        if post.kept_out and not before:
+            self.seen["an edit against a wish"] += 1
+            self._was_kept_out.add(post.number)
+
+    def move_file(self) -> None:
+        """The file worker asks for a file, or writes the one it asked for. In between, anything can
+        happen to its message."""
+        if self.download is None:
+            missing = [f for c in CHANNELS for f in self.archive.files_missing(c)]
+            self.download = missing[0] if missing else None
+            return
+        message_id, file = self.download
+        self.download = None
+        stored = self.archive.attach_file(message_id, file, FILE)
+        self.note(f"file {file} arrives" + ("" if stored else ", and isn't wanted any more"))
+        self.seen["a file came too late"] += not stored
+        self.look()
+
+    def fetch_files(self) -> None:
+        self.move_file()
+        while self.download is not None:
+            self.move_file()
+            self.move_file()
+
+    def put_on_list(self, channel: int, listed: bool) -> None:
+        """The admins change what is archived. Put back, a channel is read from now on; the archive
+        asks no earlier than its answers know of everything from before."""
+        if listed:
+            self.wait()
+            self.archive.save_channel(Channel(channel, GUILD, CHANNELS[channel]), archived=True)
+            self.listed.add(channel)
+        else:
+            self.archive.unlist(channel)
+            self.listed.discard(channel)
+        self.note(f"{CHANNELS[channel]} is {'on' if listed else 'off'} the list now")
+        self.look()
 
     # ---------- wishes ----------
 
@@ -414,6 +481,9 @@ class World:
     def erase(self, member: Member) -> None:
         self.archive.erase(PEOPLE[member.name].id)
         member.erased = True
+        for post in self.posts.values():
+            if post.member is member:
+                judge.told_erased(post)
         self.note(f"{member.name} is erased")
         self.look()
 
@@ -451,7 +521,8 @@ class World:
                 )
         self.archive.forget_cached_keys()
         self.events.clear()
-        self.page = self.listing = None
+        self.delivered.clear()
+        self.page = self.listing = self.download = None
         self.needs_check = True
         Checks(self.archive).restored()
         for post in self.posts.values():
@@ -462,6 +533,8 @@ class World:
         for member in self.members:
             if member.erased:
                 self.erase(member)
+        for channel in CHANNELS:  # the backup's list can be another one, so the admins' counts
+            self.put_on_list(channel, True)
 
     def check(self, channel: int, at_once: bool = False) -> None:
         """Compare a channel with Discord, as the reader does: not before Discord's answers are sure
@@ -510,17 +583,42 @@ class World:
                 why = judge.forbids(post, version)
                 assert why is None, self._say(post, f"shows version {version}, but {why}")
                 files = post.versions[version].files
+            if judge.words_must_be_gone(post):
+                self.seen["words redacted"] += 1
+                assert self._count_words(post) == 0, self._say(post, "still has its old words")
             for file in frozenset().union(*(v.files for v in post.versions)) - files:
                 assert self.archive.read_attachment(file) is None, self._say(
                     post, "still shows a file"
                 )
             if post.names:
+                if judge.name_must_be_gone(post):
+                    self.seen["a name must be gone"] += 1
+                    assert not self._has_name(post), self._say(post, "has a thread with a name")
                 name = self.archive.channel_name(self.ids[post.number][0])
                 self.seen["a thread with" + ("out" if name is None else "") + " its name"] += 1
                 self.seen["a name that a wish hides"] += judge.forbids_name(post, post.names[-1][1])
+                self.seen["a name beside words nobody understood"] += post.not_understood
                 assert name is None or not judge.forbids_name(post, name), self._say(
-                    post, f"has a thread whose name still says old words: {name!r}"
+                    post,
+                    f"has a thread whose name still says old words, or may not be shown: {name!r}",
                 )
+
+    def _count_words(self, post: Post) -> int:
+        """Texts and files stored of it, shown or not."""
+        row = self.conn.execute(
+            "SELECT (SELECT count(*) FROM message_revisions WHERE message_id = %(id)s)"
+            " + (SELECT count(*) FROM attachments WHERE message_id = %(id)s)",
+            {"id": self.ids[post.number][0]},
+        ).fetchone()
+        assert row is not None
+        return int(row[0])
+
+    def _has_name(self, post: Post) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM channels WHERE channel_id = %s AND sealed_name IS NOT NULL",
+            (self.ids[post.number][0],),
+        ).fetchone()
+        return row is not None
 
     def _shown(self, post: Post) -> str | None:
         found = self.archive.read_message(self.ids[post.number][0])
@@ -532,27 +630,58 @@ class World:
         return str(found["content"])
 
     def settle(self) -> None:
-        """Everything on its way arrives, and what was noted is asked for. Without a check, unless
-        events were lost: it would repair a mistake, and hide it."""
+        """Everything on its way arrives, and what was noted is asked for. Whatever was let in must
+        be there now. Only then both channels are read: that would repair a lost event, and hide it.
+        A check comes only if events were lost."""
         self.note("in the end, everything on its way arrives:")
         self.catch_up()
+        if self.listing is not None:
+            self.write_names()
+        self._ask_noted()
+        self.fetch_files()
+        for post in self.posts.values():
+            if not self.needs_check and judge.newest_was_let_in(post):
+                self._look_at_the_end(post)
         for channel in CHANNELS:
+            if channel not in self.listed:
+                self.put_on_list(channel, True)
             if self.needs_check:
                 self.check(channel)
             self.wait()
             self.ask_page(channel)
             while self.page is not None:
                 self.write_row()
+        self._ask_noted()
+        self.archive.expire_early(timedelta(0))  # nothing older is on its way any more
+        self.fetch_files()
+        left = self._noted()
+        assert not left, self._say(left[0], "is noted for ever")
+        for post in self.posts.values():
+            self._look_at_the_end(post)
+        if self.needs_check:
+            self.check_names()
+        self._name_threads_anew()
+
+    def _ask_noted(self) -> None:
         self.wait()
         while waiting := self._to_ask():
             for post in waiting:
                 self.ask_one(post)
             self.wait()
-        self.archive.expire_early(timedelta(0))  # nothing older is on its way any more
-        left = self._noted()
-        assert not left, self._say(left[0], "is noted for ever")
+
+    def _name_threads_anew(self) -> None:
+        """A name that stays hidden for ever is a mistake, too."""
+        known = {p.member.name for p in self.posts.values() if judge.must_be_shown(p)}
         for post in self.posts.values():
-            self._look_at_the_end(post)
+            if not post.names or post.owner is None or post.owner.name not in known:
+                continue  # the archive keeps no name of somebody it doesn't know
+            if judge.name_must_be_shown(post):
+                self.read_name(post)
+                self.rename(post, "the last name")
+                self.read_name(post)
+                name = self.archive.channel_name(self.ids[post.number][0])
+                assert name == "the last name", self._say(post, "has a thread hidden for ever")
+                self.seen["a name shown in the end"] += 1
 
     def _noted(self) -> list[Post]:
         noted = [self.archive.refused_messages(), self.archive.outdated_messages()]
@@ -571,7 +700,7 @@ class World:
         for file in post.versions[-1].files:
             assert self.archive.read_attachment(file) == FILE, self._say(post, "lacks its file")
         self.seen["shown in the end"] += 1
-        self.seen["shown again after a wish"] += post.refused_at is not None
+        self.seen["shown again after a wish"] += post.number in self._was_kept_out
 
     def _say(self, post: Post, what: str) -> str:
         return f"message {post.number} {what}"

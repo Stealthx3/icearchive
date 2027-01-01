@@ -37,7 +37,7 @@ Never for an erased member.
 | --- | --- |
 | **New message** | `save_message`. The store itself refuses one that isn't stored yet if its channel isn't on the list, in the same write, beside the rule for gaps |
 | **Edit** | also `save_message`: it is judged by when the message was written, so list, gap, opt-out and retention count. `save_edit` and `early_edits` know none of that, and go. This needs an event that **holds the whole message**. Until the test server confirms it, or when one doesn't, only the ID is noted, and the reader asks |
-| **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers expire between two pages, so none ends while an older page is on its way |
+| **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers, and notes of the exception above, expire between two pages and only while no older event waits, so none ends while something older is on its way. An event that has waited longer than an hour* (the longest pause) doesn't hold them back for ever: it counts as a stop, and what waits is turned into the two sets of section 4 |
 | **Blank message**, without proof that the content could be seen | `save_message` first, so that an opted-out member's edit still sets its mark; then as one nobody understands |
 | **Channel or thread deleted** | the reader confirms it as today. If it can't, it tries again with the next list |
 | **Channel, thread or permission changed**, or an unknown channel | the content is dropped, and the list is read again. A channel is **saved first, then read**, so nothing dropped is missed. IDs seen and not chosen are remembered until the next list, so a private thread doesn't cause a new one with every message |
@@ -82,27 +82,37 @@ The connection to Discord is never held up.
 
 ## 5. Thread names
 
-The count of hidings that exists (`name_hidings`) decides; no clock does.
+A thread's name often has the words of the message it was started from, whoever started it. The count of hidings that
+exists (`name_hidings`) decides; no clock does.
 
-1. **Every** new mark on the message hides its thread's name, **removes the stored one**, and raises the count. (Today only
-   a name that wasn't hidden yet is counted.)
+1. **As long as that message is redacted** (section 6), no name of the thread is shown or stored; it gets a neutral title.
+   The same **for good** once the message was deleted, on Discord or here, or its member erased. Not after a removal by
+   retention, and not for posts in forums. The thread's own messages stay.
+   The count goes up when a redaction begins **and when it ends**, and with a deletion or erasure. So no further edit has
+   to be counted, and no time is kept.
 2. The reader notes every thread's count before it asks for the list, and hands it over with the name. If the count is
    higher by then, the name is ignored.
 3. A hidden thread without a stored name takes the name and stays hidden. A hidden one with **another** name stored shows
    the new one.
-4. A thread that is new to the store while its message is marked, or that `rights.hidden_names` knows, begins hidden and
-   without a name.
+4. A thread that is new to the store while its message is redacted or after it was deleted, or that `rights.hidden_names`
+   knows, begins hidden and without a name.
 
-So one reading after the mark is never enough to call it a rename. `restored()` works this way already.
+So one reading after the redaction is never enough to call it a rename. `restored()` works this way already.
 
 ## 6. A member's wish while an event waits
 
 | Between arrival and write | Result |
 | --- | --- |
-| opt-out | not stored, also if it was written before. If it was an edit of a stored message, the old words are hidden |
+| opt-out | not stored, also if it was written before. If it was an edit of a stored message, the old words are removed (below) |
 | opt-out and opt-in again | stored if neither writing nor edit time lies in between; else as above |
 | erasure | not stored, and nothing is noted |
 | taken off the list | nothing new is stored; edits and deletions of stored messages still count |
+
+**Edited while out: the old words are redacted** (the owner's decision): text, link previews and files go for good, the
+message stays as "[text removed: edited by the member]", and its ID in `rights` keeps any restore or backfill from bringing
+them back. Because that can't be undone, only a version that was understood counts, and only if Discord's edit time is later
+than the stored one. An update about link previews, pins or flags removes nothing; a malformed event only hides. Coming back
+restores nothing; an edit after that brings the new text.
 
 **Deleted on request,** by a member or a moderator, while the message is still on Discord: its ID goes on a list in
 `rights`. The store refuses what is on it, in the same write, for good; and `restored()` removes it again. So neither a
@@ -153,15 +163,16 @@ them, for a few seconds* at most. After a crash the next start owes every check.
 - If the bot loses a channel and gets it back between two lists, nothing notices. The routine check finds what was deleted,
   within 7 days.
 - An edit that changes no edit time isn't seen.
-- **A thread's name can still show hidden words** in two cases, both accepted: its message was marked and the mark lifted
-  again before the thread was first saved; or somebody renames it to the old words after the mark.
-- A thread renamed once, before the first list after the mark, stays without a name until its next rename.
+- **A thread's name can still show old words** in two cases, both accepted: its message was redacted, and edited again after
+  its member's return, before the thread was first saved; or somebody renames it to the old words after that.
+- A thread renamed once, before the first list after that edit, stays without a name until its next rename.
 
 ## 9. What the test server has to answer
 
 The new questions are in its [checklist](../owner/test-server.md#5-what-the-session-checks-first). The design depends on
 these: does an edit's event hold the whole message; how long do answers lag behind events; what arrives when the bot loses
-a channel and gets it back; can all active threads be had in one request.
+a channel and gets it back; can all active threads be had in one request; does the edit time move only when a message's
+words are edited, not with link previews, pins or flags.
 
 ## 10. How it is built and tested
 
@@ -171,8 +182,8 @@ single answers that are written late or are stale; opt-out, opt-in, erasure, a r
 deletion on request, markers that expire.
 
 - **After every commit:** nothing is shown that the model forbids.
-- **At the end, without any check:** after events, catching up and backfill alone, everything is there that must be. A check
-  would repair a lost event, and hide the mistake.
+- **At the end, without any check:** after the events, and after asking for what was noted, everything is there whose newest
+  version was let in. Only then the channels are read: that would repair a lost event, like a check, and hide the mistake.
 - **At the end:** no refusal is left without a reason, and a name is shown after two readings that differ. Hidden for ever
   is a mistake, too.
 - **One fixed scenario per rule** as well, each broken on purpose once: seeds don't say which rule they cover.

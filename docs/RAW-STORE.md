@@ -21,7 +21,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `rights.key_checks` | Check values of the pepper and each KEK; capture refuses to start without them or on a mismatch | No |
 | `early_deletions` | Deletions seen before their message was stored: message ID, channel, reason | No |
 | `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
-| `rights.withheld` | IDs of stored messages whose words their member replaced while opted out | No |
+| `rights.withheld` | IDs of messages whose words were removed because their member edited them while opted out | No |
 | `rights.hidden_names` | IDs of threads whose name was hidden, how often, and the day, so that no older backup shows it again | No |
 | `rights.deleted_messages` | IDs of messages deleted here on request while they are on Discord, the reason, and the day, so that nothing brings them back | No |
 | `rights.capture_gaps` | When a channel was off the list, in Discord's time | No |
@@ -110,24 +110,34 @@ the archive; Phase 3 writes the procedure.
   never asked for again; one over the size cap once the cap is raised.
 - **What is never read later:** words from an opt-out, also after opting in again. A message counts by when
   it was written *and* when it was last edited; a thread's name by when the thread was started. A stored
-  message keeps the text it had until its member edits it while out; then it is withheld (next point).
-- **Withheld words.** If a member edits a stored message and the new words may not be kept, because they had
-  opted out, the old words appear nowhere from then on: they may be what the member wanted gone. That also
-  counts for an edit from before the opt-out that the archive learns of too late. `read_message` returns only
-  that something is withheld, and its files aren't given out. A thread started from the message has no name
-  meanwhile, and keeps none after the mark is gone until the thread is renamed (`channels.name_hidden`). Every mark
-  also removes the stored name, and a list of channels asked for before the mark changes nothing (`name_hidings`): editing a
-  message doesn't rename its thread. A rename is noticed by comparing with the stored name, so without one the name
-  stays hidden. A post in a forum gets its title back with the message, because the title is a text of its own.
-  An archive backup from before the name was hidden doesn't know this; `rights.hidden_names` does, and `Checks.restored`
-  hides the name again.
-  The mark is the message's ID and nothing else, and never made for a bot.
-  Emptying the message counts as editing it. A message that is deleted is removed as always; its mark stays, for
-  the case that an old archive backup brings the message back.
-  The words stay sealed. Only a version edited after the member's latest opt-in lifts the mark, and brings the
-  message back with that text. Any other version is dropped, also one that arrives late or is read again, so an
-  edit from before the opt-out that was learnt too late stays hidden until the member edits again.
-  A thread that was renamed while its starter is out loses its name, until it is saved again after the opt-in.
+  message keeps the text it had until its member edits it while out; then that is removed (next point).
+- **Edited while opted out: the old words are removed for good** (the owner's decision). If a member edits a stored
+  message and the new words may not be kept, because they had opted out, the old ones may be what they wanted gone. So
+  the text, its link previews and its files are deleted, and nothing brings them back. The message keeps its place, its
+  time and its author's mark, and is shown as **"[text removed: edited by the member]"**. `rights.withheld` holds its ID
+  and nothing else, not when it was edited; `read_message` returns only `{"withheld": True}`. Never for a bot.
+  - **What counts as an edit:** only a version that was understood, by the same author, with an edit time of Discord's
+    later than the stored one. Link previews, pins and flags come with the edit time as it was, and remove nothing
+    (the test server has to confirm that). An event that nobody understands only hides the message until Discord was
+    asked. So what is removed here is never anything Discord still has. Emptying the message counts as editing it.
+  - That also counts for an edit from before the opt-out that the archive learns of too late.
+  - **Coming back** restores nothing. Only a version edited after the member's latest opt-in brings words again. Any
+    other is dropped, also one that arrives late or is read again: what was written while they were out stays out.
+  - **Backups:** older archive backups still hold the sealed words until they age out. After a restore they are
+    hidden at once, and `Checks.restored` removes them again. The ID outlives a deleted message for that reason. Should
+    the rights backup be older than the archive, a stored message without words counts as one of these.
+- **The name of a thread started from a message** often has the message's words, whoever started the thread. So the
+  thread has no name, shown or stored (`is_nameless`), **while that message's words are removed as above**, and for good
+  **once the message was deleted or its member erased**. Books show a neutral title; the thread's own messages stay. A
+  removal by retention is nobody's wish and takes no name. A post in a forum keeps its title, because that is a text of
+  its own; it is hidden only while its message is.
+  - When the member is back and has edited again, the thread may have a name again, but the one it has may still say old
+    words. So the first name read after that is kept sealed but not shown, and the next one that differs is shown.
+  - Each of these events counts (`name_hidings`), so a list of channels asked for before it changes nothing.
+  - An archive backup from before doesn't know this; `rights.hidden_names` does, and `Checks.restored` hides the name
+    again.
+  - A thread that was renamed while its starter is out loses its name, until it is saved again after the opt-in.
+  - After retention removed a message, nobody knows whose it was. If its member is erased then, the name stays.
 - **What was posted while a channel was off the admin's list** is passed over: a gap, from when a run last
   confirmed the channel as listed to when a run first saw it listed again. Both times are Discord's, never
   this machine's. It holds for the channel's threads too, except those listed by their own ID. What was
@@ -229,8 +239,8 @@ change touches one place.
 **Settled (built):**
 
 - From the moment the opt-out commits, none of the member's new messages, edits, profile snapshots or
-  files are stored. An edit to one of their earlier messages isn't stored either, and hides that
-  message: the version from before stays sealed in the store and is shown nowhere (*Withheld words*, above).
+  files are stored. An edit to one of their earlier messages isn't stored either, and the
+  version from before is removed: "[text removed: edited by the member]" (*Edited while opted out*, above).
 - Deletions still apply: a message the member deletes on Discord becomes a redaction record, opted out
   or not.
 - The lists hold only a keyed hash, never the Discord ID. Opting back in removes the entry; an erasure
@@ -258,7 +268,7 @@ what stops an old backup from bringing an excluded member back
 | --- | --- | --- | --- |
 | Archive | Every schema except `keystore` and `rights`: ciphertext, metadata, redaction records; plus the blob volume | Logical dump, `pg_dump --exclude-schema=keystore --exclude-schema=rights` | Bounded: **35 days** |
 | Keystore | Only `keystore` (wrapped data keys) | Logical dump, `pg_dump --schema=keystore` | Short: **7 days** |
-| Rights | Only `rights` (exclusion lists, check values, marks of withheld messages, hidden thread names, gaps) | Logical dump, `pg_dump --schema=rights`, after every change and daily. A mark made by capture counts as a change; marks may be collected, for an hour at most | Keep the newest; **a restore always uses the newest**, never one matching an older archive |
+| Rights | Only `rights` (exclusion lists, check values, IDs of messages edited while opted out, hidden thread names, gaps) | Logical dump, `pg_dump --schema=rights`, after every change and daily. A mark made by capture counts as a change; marks may be collected, for an hour at most | Keep the newest; **a restore always uses the newest**, never one matching an older archive |
 
 Rules:
 

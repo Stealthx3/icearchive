@@ -40,7 +40,38 @@ BEGIN
 END;
 $$;
 
--- 3. Every hiding of a thread's name counts, also of one that is hidden already, and takes the stored name along:
+-- 3. A member who is out edits a stored message: its old words go for good (the owner's decision), with the link
+-- previews and files, because nobody can say what of them the edit took away. The message's row stays, and its number
+-- in rights.withheld says why it has no words: "[text removed: edited by the member]". Returns the files to delete.
+CREATE FUNCTION redact_words(p_message_id bigint)
+RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO blob_garbage (blob_path)
+        SELECT blob_path FROM attachments WHERE message_id = p_message_id AND blob_path IS NOT NULL
+        ON CONFLICT DO NOTHING;
+    RETURN QUERY DELETE FROM attachments WHERE message_id = p_message_id AND blob_path IS NOT NULL
+        RETURNING blob_path;
+    DELETE FROM attachments WHERE message_id = p_message_id;
+    DELETE FROM message_revisions WHERE message_id = p_message_id;
+END;
+$$;
+SELECT count(*) FROM (SELECT redact_words(w.message_id) FROM rights.withheld w JOIN messages USING (message_id)) AS gone;
+
+-- 4. Whether a thread may have a name at all. Started from a message, it often has that message's words as one. Not
+-- while they are redacted, and never again once the message was deleted or its member erased. A removal by retention
+-- is nobody's wish, and a post's title in a forum is a text of its own. Ask it in the same query as the name; it must
+-- stay STABLE, for the reason given at is_withheld.
+CREATE FUNCTION is_nameless(p_thread_id bigint, p_parent_id bigint) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT (is_withheld(p_thread_id)
+            OR EXISTS (SELECT 1 FROM redactions r WHERE r.message_id = p_thread_id AND r.reason <> 'retention')
+            OR EXISTS (SELECT 1 FROM early_deletions e WHERE e.message_id = p_thread_id)
+            OR EXISTS (SELECT 1 FROM rights.deleted_messages d WHERE d.message_id = p_thread_id))
+        AND NOT EXISTS (SELECT 1 FROM channels p WHERE p.channel_id = p_parent_id AND p.kind = 'forum')
+$$;
+
+-- 5. Every hiding of a thread's name counts, also of one that is hidden already, and takes the stored name along:
 -- it may be older than the hidden one, and then that would look like a rename and be shown. To hide a hidden name
 -- again, raise name_hidings; the trigger sets it to the right count.
 CREATE OR REPLACE FUNCTION note_hidden_name() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -82,8 +113,13 @@ BEGIN
 END;
 $$;
 
--- 4. An edit is stored like a message now, so none waits for its message. Those that did are read again by the check
--- that every start owes. (erase_author is as in 0003, without early edits.)
+-- Threads of messages that were removed before this migration.
+UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1
+    WHERE c.kind = 'thread' AND c.sealed_name IS NOT NULL AND is_nameless(c.channel_id, c.parent_id);
+
+-- 6. An edit is stored like a message now, so none waits for its message. Those that did are read again by the check
+-- that every start owes. erase_author is as in 0003, without early edits; and the threads started from the member's
+-- messages lose their names, whoever gave them.
 CREATE OR REPLACE FUNCTION erase_author(p_author_id bigint, p_author_hash bytea)
 RETURNS SETOF text
 LANGUAGE plpgsql AS $$
@@ -102,6 +138,11 @@ BEGIN
                date_trunc('day', now(), 'UTC')
         FROM messages WHERE author_id = p_author_id ORDER BY message_id
         ON CONFLICT (message_id) DO NOTHING;
+    PERFORM 1 FROM channels c JOIN messages m ON m.message_id = c.channel_id
+        WHERE m.author_id = p_author_id ORDER BY c.channel_id FOR UPDATE OF c;
+    UPDATE channels c SET name_hidden = true, name_hidings = c.name_hidings + 1
+        FROM messages m WHERE m.message_id = c.channel_id AND m.author_id = p_author_id
+        AND c.kind = 'thread' AND is_nameless(c.channel_id, c.parent_id);
     DELETE FROM messages WHERE author_id = p_author_id;
     UPDATE channels SET sealed_name = NULL, name_key_id = NULL, owner_id = NULL
         WHERE owner_id = p_author_id;

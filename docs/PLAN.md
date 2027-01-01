@@ -133,7 +133,7 @@ and the discord.py adapter exists. Members' real messages: only when every box u
         again, no longer lists it.
   - [x] If the intent is lost during a run, nothing is stored empty, and no cursor or gap passes it.
 - [x] Before any real data, too: **withheld text** (its own PR). A stored message that its member edits during an
-      opt-out appears nowhere from then on.
+      opt-out appears nowhere from then on. (Since step 1 of live capture its old words are removed.)
 - [x] Before any member's real message (its own PR): the archive backups' lifetime is a setting (35 days), and
       `Archive.expire_marks` deletes the marks of withheld messages that no backup can bring back any more
       ([design](design/marks-and-restores.md)). The privacy policy draft says how long they stay.
@@ -181,16 +181,21 @@ is open, no real message is read. Whatever a later review adds goes here too.
 - [ ] **Live capture:** create, edit (latest text only), delete (redaction record), bulk delete.
   - [x] The [design](design/live-capture.md) is reviewed. Where it differs from the points below, it counts.
   - [x] The test against a model of what may be shown, first against the store alone (`tests/store_model.py`).
-  - [ ] Step 1, the store (migration 0012). The scenarios of rules that weren't built yet pass, and the random steps are
-    freed of what they avoided because of them.
+  - [x] Step 1, the store (migration 0012). The scenarios of rules that weren't built yet pass, and the random steps no
+    longer avoid anything because of them. An edit during an opt-out **removes** the old words.
   - [ ] An ID in `rights.deleted_messages` ends by the marks' rule once Discord confirmed that the message is gone. Until
     then it is kept for good, as the privacy draft says.
+  - [ ] Early markers expire only while no older event waits, and an event that waited an hour counts as a stop.
+  - [ ] To decide: a thread started from a message that the archive doesn't hold, because its member was out, or because
+    it was deleted before it was stored. Its name can say that message's words, and nothing tells the archive so.
+  - [ ] To decide: the notes of edits that a wish kept out (`refused_messages`, cause `wish`: ID, reason, exact time) are
+    gone after 24 hours, but an archive backup keeps them for 35 days. Leave them out of it, or name them in the draft?
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
   - [ ] A check is owed at the program's start and at a gap, not at every pass: `owe()` moves out of `Check`.
-  - [ ] **Before live events:** thread names go by the count of hidings, as in the design (instead of a time).
+  - [x] **Before live events:** thread names go by the count of hidings, as in the design (instead of a time).
   - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
         in `due()`, which would otherwise stay first.
   - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
@@ -292,7 +297,8 @@ restore that backup with the newest rights backup. The member's rows and files a
 
 - [ ] What a message held and the archive doesn't keep is named in its place: "forwarded message", "poll".
       A note that a thread was started or renamed takes the name from `channel_name`; the message itself has none.
-- [ ] A withheld message (`read_message` says so) is shown like a removed one.
+- [ ] A message that its member edited while opted out (`read_message` says only `withheld`) keeps its author's mark and
+      its time, and shows "[text removed: edited by the member]". One hidden for another reason is shown like a removed one.
 - [ ] Glacier first, then Chat, Paperback, Yearbook, Transcript and Gallery.
 - [ ] Media inside the book; volumes when a year is too large [assumption: size threshold set here].
 - [ ] Redaction records rendered as placeholders, never as content.

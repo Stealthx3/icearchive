@@ -250,7 +250,10 @@ class Edge:
     before: int | None = None  # None: nothing yet
     someone: bool = False  # somebody who left wrote between there and the next entry above
     unsure: bool = True  # perhaps somebody did. Nobody knows before an entry above was read
-    above: int | None = None  # the next entry from ``before`` up. If it is gone, its author left
+    # The next entry from ``before`` up, and the next one that somebody said. An entry goes only
+    # when its author leaves, and what Discord wrote ("joined the server") leaves no placeholder.
+    above: int | None = None
+    said: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1642,18 +1645,22 @@ class Archive:
         unsure = {*stretch.unclear, *not_taken}
         read = {m.id for m in stretch.messages}
         rows = self._execute(
-            "SELECT message_id, coalesce(at < %s, false) FROM ("
-            " SELECT message_id, captured_at AS at FROM messages WHERE channel_id = %s"
-            " UNION ALL SELECT message_id, redacted_at FROM redactions WHERE channel_id = %s) AS e"
+            "SELECT message_id, coalesce(at < %s, false), said FROM ("
+            " SELECT message_id, captured_at AS at, kind = ANY(%s) AS said"
+            " FROM messages WHERE channel_id = %s"
+            " UNION ALL SELECT message_id, redacted_at, true"
+            " FROM redactions WHERE channel_id = %s) AS e"
             " WHERE message_id >= %s AND (%s::bigint IS NULL OR message_id < %s::bigint)"
             " ORDER BY message_id",
-            (self._certain(stretch.read_at), channel_id, channel_id, low, at, at),
+            (self._certain(stretch.read_at), sorted(SAID), channel_id, channel_id, low, at, at),
         ).fetchall()
         known = [(int(r[0]), bool(r[1]) or int(r[0]) in read) for r in rows]
         at_entry = self._is_entry(channel_id, at)
-        above_is_gone = edge.above is not None and not self._is_entry(channel_id, edge.above)
-        someone_above = edge.someone or (above_is_gone and not at_entry)
-        unsure_above = edge.unsure and not at_entry
+        said_is_gone = self._none_is_left(channel_id, at, edge.said)
+        someone_above = edge.someone or said_is_gone
+        unsure_above = (edge.unsure and not at_entry) or (
+            edge.said is None and self._none_is_left(channel_id, at, edge.above)
+        )
         if low == 0:
             known.insert(0, (0, True))  # the channel's beginning counts as an entry here
         there: list[int] = []
@@ -1701,7 +1708,9 @@ class Archive:
                 above or any(i < t and (end is None or t < end) for t in theirs)
             ):
                 kept.append(i)
-        return Edge(low, someone_below, unsure_below, min(entries, default=edge.above)), kept
+        nearest = min(entries, default=edge.above)
+        said = min((int(r[0]) for r in rows if r[2]), default=edge.said)
+        return Edge(low, someone_below, unsure_below, nearest, said), kept
 
     def _may_be_remembered(self, channel_id: int, messages: Sequence[Message]) -> list[int]:
         """Inside a write: which of these can be the place where reading goes on. Entries, because
@@ -1722,6 +1731,19 @@ class Archive:
             (channel_id, message_id, channel_id, message_id),
         ).fetchone()
         return bool(row and row[0])
+
+    def _none_is_left(self, channel_id: int, low: int | None, high: int | None) -> bool:
+        """``high`` was an entry, and now there is none from ``low`` up to it."""
+        if low is None or high is None:
+            return False
+        row = self._execute(
+            "SELECT EXISTS (SELECT 1 FROM messages"
+            " WHERE channel_id = %s AND message_id BETWEEN %s AND %s)"
+            " OR EXISTS (SELECT 1 FROM redactions"
+            " WHERE channel_id = %s AND message_id BETWEEN %s AND %s)",
+            (channel_id, low, high, channel_id, low, high),
+        ).fetchone()
+        return not (row and row[0])
 
     def _entry_before(self, channel_id: int, message_id: int) -> int:
         row = self._execute("SELECT entry_before(%s, %s)", (channel_id, message_id)).fetchone()

@@ -127,8 +127,13 @@ BREAKS = {
     ),
     "the entry above is gone, a little further up": (
         A,
-        "above_is_gone = edge.above is not None and",
-        "above_is_gone = edge.above == edge.before is not None and",
+        "said_is_gone = self._none",
+        "said_is_gone = edge.said == at and self._none",
+    ),
+    "a placeholder for what isn't taken": (
+        A,
+        "placed = {m.id for m in theirs if self._takes(channel_id, m.id, m.created_at)}",
+        "placed = {m.id for m in theirs}",
     ),
     "what it hung on is gone": (
         M,
@@ -151,7 +156,7 @@ BREAKS = {
     "carried over to no page": (A, "or (last and someone_above):", "or False:"),
     "the place to go on is gone": (
         A,
-        "edge.someone or (above_is_gone and not at_entry)",
+        "edge.someone or said_is_gone",
         "edge.someone",
     ),
     "it stays at the beginning": (

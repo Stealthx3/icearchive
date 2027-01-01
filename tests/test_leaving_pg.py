@@ -249,14 +249,14 @@ def test_places_are_settled_across_pages(archive: Archive) -> None:
     first = [message(4), message(3, author=SAM)]
     archive.save_message(first[0], "backfill", read_at=now)
     edge = archive.settle_places(GENERAL, Stretch(first, low=3, read_at=now, first_time=True))
-    assert edge == Edge(3, someone=True, unsure=False, above=4)
+    assert edge == Edge(3, someone=True, unsure=False, above=4, said=4)
     assert archive.places(GENERAL) == [0]
     second = [message(2, author=SAM), message(1)]
     archive.save_message(second[1], "backfill", read_at=now)
     edge = archive.settle_places(
         GENERAL, Stretch(second, edge=edge, low=1, read_at=now, first_time=True)
     )
-    assert edge == Edge(1, unsure=False, above=1)
+    assert edge == Edge(1, unsure=False, above=1, said=1)
     assert archive.places(GENERAL) == [1]
 
 
@@ -281,6 +281,26 @@ def test_reading_remembers_no_message_that_is_not_stored(archive: Archive) -> No
     later = [message(6, author=BOT), message(7, author=SAM)]
     archive.advance_cursor(GENERAL, ahead=later, read_at=now)
     assert archive.cursor(GENERAL) == Cursor(3, 6)
+
+
+@pytest.mark.parametrize("said_above", [False, True])
+def test_what_discord_wrote_goes_between_two_pages(archive: Archive, said_above: bool) -> None:
+    """ "Sam pinned a message" was the last entry of a page. It goes with Sam, and nobody said
+    anything there, unless Sam also wrote the next one above."""
+    now = archive.now() + timedelta(minutes=1)
+    first = [replace(message(3, author=SAM), kind="pins_add")]
+    if said_above:
+        first.insert(0, message(4, author=SAM))
+    for m in first:
+        archive.save_message(m, "backfill", read_at=now)
+    page = Stretch(first, low=3, read_at=now, first_time=True)
+    edge = archive.settle_places(GENERAL, page)
+    archive.opt_out(SAM.id)
+    archive.save_message(message(1), "backfill", read_at=now)
+    rest = Stretch([message(1)], edge=edge, low=1, read_at=now, first_time=True)
+    edge = archive.settle_places(GENERAL, rest)
+    archive.settle_places(GENERAL, Stretch(edge=edge, low=0, read_at=now, first_time=True))
+    assert archive.places(GENERAL) == ([1] if said_above else [])
 
 
 def test_a_channel_off_the_list_keeps_its_placeholder(archive: Archive) -> None:

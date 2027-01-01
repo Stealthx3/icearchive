@@ -272,6 +272,61 @@ def test_a_placeholder_off_the_list(world: World, sam: Member) -> None:
     world.settle()
 
 
+def test_no_placeholder_for_what_was_posted_in_a_gap(
+    world: World, sam: Member, robin: Member
+) -> None:
+    """Nothing is taken from there, whoever wrote it."""
+    world.opt_out(sam)
+    world.write(robin, GENERAL)
+    world.catch_up()
+    world.put_on_list(GENERAL, False)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.put_on_list(GENERAL, True)
+    world.settle()
+    assert world.archive.places(GENERAL) == []
+
+
+def test_a_placeholder_beside_what_was_posted_in_a_gap(world: World, sam: Member) -> None:
+    """The one it stood for is deleted here on request. What Sam wrote in the gap could be another
+    reason, as far as the archive can tell, so it stays."""
+    world.opt_out(sam)
+    post = world.write(sam, GENERAL)
+    world.catch_up()
+    world.put_on_list(GENERAL, False)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.put_on_list(GENERAL, True)
+    world.remove_here(post)
+    world.settle()
+
+
+def test_a_name_from_before_a_gap_and_a_restore(world: World, sam: Member) -> None:
+    """It was stored before the channel went off the list, so the backup may bring it back."""
+    post = world.write(sam, GENERAL)
+    world.catch_up()
+    world.rename(post, "plan")
+    world.read_name(post)
+    world.put_on_list(GENERAL, False)
+    world.backup()
+    world.restore()
+    world.settle()
+
+
+def test_no_name_for_a_thread_from_a_gap(world: World, sam: Member) -> None:
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.put_on_list(GENERAL, False)
+    post = world.write(sam, GENERAL)
+    world.rename(post, "plan")
+    world.catch_up()
+    world.put_on_list(GENERAL, True)
+    world.read_name(post)
+    world.look()
+    assert not world._has_name(post)
+    world.settle()
+
+
 def test_read_off_the_list_by_somebody_who_leaves_later(world: World, sam: Member) -> None:
     """Their message isn't stored, and nobody could tell later that an ID kept from it is theirs."""
     world.put_on_list(GENERAL, False)

@@ -31,11 +31,13 @@ whether others' mentions were overwritten. And the placeholders.
 - A thread has the ID of the message it was started from. Without it the others' messages in it couldn't be read.
 - A message that was deleted before they left has its deletion record: channel, ID and time. Nobody knows any more whose it was.
 - A message deleted on request stays on that list, so that it stays deleted.
-- Notes of an event (a deletion seen early, a message nobody understood) hold an ID and not whose it is. They go within a
-  day, or once Discord has answered.
+- The note of a deletion seen early holds an ID and not whose it is. It goes after about a day.
+- So does the note of a message nobody understood. It goes once the message can be read, or was deleted. Every check asks again,
+  so that is usually soon. But as long as Discord's answer can't be read either, or the channel can't, the number stays. It has
+  no fixed end: the next check would find the same message, note it again, and until then no report would say that it is missing.
 - A reply that was read before the message it answers holds that message's ID. If its author leaves in between, nothing says
-  whose it is; the ID goes once the archive comes to that message. If the message was deleted before that, the ID stays. An
-  ID is only kept if the message is stored, has a record, or can still be taken.
+  whose it is; the ID goes once the archive comes to that message. It stays if that never happens: because the message was
+  deleted before, or because the channel was taken off the list. An ID is only kept if the message is stored, has a record, or can still be taken.
 
 **The ruling behind this** (coordinating session, 1 Jan 2027, the owner's veto open): where the archive can't know whose
 message it was, its number may stay. Where it does know, it goes when the member leaves.
@@ -128,7 +130,8 @@ Each has a scenario, and a deliberate break that it notices (`tests/breaks.py`).
 - A member who is out deletes an old message on Discord: the placeholder stays until the channel is checked. Nothing tells
   which one it was.
 - A message of theirs is deleted here on request and was the channel's last: the placeholder stays until something newer is
-  there and the channel is checked. At the request, the store can't tell whether somebody else's place is the same one. A check
+  there and the channel is checked. The same if somebody who left also wrote there while the channel was off the list, as nothing
+  is read from that. At the request, the store can't tell whether somebody else's place is the same one. A check
   sees who wrote, but keeps a placeholder at the channel's end, because a message newer than Discord's answer could stand
   there. A count or a time would settle it. But a count or a time would say something about the person who left, and a
   placeholder that stands a little too long says nothing about anybody.

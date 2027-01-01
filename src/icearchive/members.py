@@ -81,8 +81,9 @@ Where they wrote something, now or later, the archive only shows: "Someone wrote
 What can't be removed: their words where others typed or quoted them, their name where somebody
 typed it out, and books or copies that already exist. People who were there may still know or guess
 who wrote something.
-Single message numbers can remain, without words or a name: of threads, and of messages that were
-deleted one by one."""
+Single message numbers can remain, without words or a name: of threads, of messages that were
+deleted one by one, of messages the archive can't read, and in others' replies to a message that it
+never received."""
 
 
 def stop(archive: Archive, backup_days: int) -> None:

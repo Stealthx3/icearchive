@@ -105,6 +105,51 @@ def assert_complete(archive: Archive, server: FixtureSource, channel_id: int = G
     assert archive.cursor(channel_id).backfill_done
 
 
+# ---------- first of all ----------
+
+
+def put_old_keys_back(conn: Conn) -> None:
+    """The newest keystore backup is from before Sam left and came back."""
+    with conn.transaction():
+        conn.execute("SET LOCAL session_replication_role = replica")
+        conn.execute("DELETE FROM keystore.author_keys")
+        conn.execute("INSERT INTO keystore.author_keys SELECT * FROM kept")
+
+
+@pytest.mark.parametrize("back", [True, False])
+def test_an_old_key_goes_before_anything_is_stored(
+    archive: Archive, start: Runner, pg_conn: Conn, back: bool
+) -> None:
+    """Whatever were sealed with it would keep it, and with it older archive backups readable."""
+    archive.save_profile(SAM)
+    pg_conn.execute("UPDATE keystore.author_keys SET created_at = %s", (T0 - timedelta(days=9),))
+    pg_conn.execute("CREATE TEMP TABLE kept AS TABLE keystore.author_keys")
+    old = pg_conn.execute("SELECT key_id FROM kept").fetchone()
+    archive.opt_out(SAM.id)
+    if back:
+        archive.opt_in(SAM.id, T0)
+    put_old_keys_back(pg_conn)
+    start(make_server())
+    assert len(archive.stored_ids(GENERAL)) == (6 if back else 3)
+    alive = pg_conn.execute(
+        "SELECT wrapped_key IS NOT NULL FROM keystore.author_keys WHERE key_id = %s", old
+    ).fetchone()
+    assert alive == (False,)
+
+
+def test_nothing_is_stored_before_who_left_is_gone(
+    archive: Archive, start: Runner, pg_conn: Conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fails(self: Archive) -> int:
+        raise StoreError("no")
+
+    monkeypatch.setattr(Archive, "remove_who_left", fails)
+    assert start(make_server()).ended_early == "no"
+    assert count(pg_conn, "SELECT count(*) FROM messages") == 0
+    assert count(pg_conn, "SELECT count(*) FROM keystore.author_keys") == 0
+    assert count(pg_conn, "SELECT count(*) FROM capture_cursors") == 0
+
+
 # ---------- the plain case ----------
 
 

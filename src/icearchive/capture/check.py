@@ -64,7 +64,6 @@ class Check(Reader):
     async def _run(self) -> None:
         # Whatever happened since the last run was missed. First of all, so a stop can't lose it.
         await self._checks(Checks.owe)
-        await self._store(Archive.remove_who_left)
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
         await self._take_off_the_list()

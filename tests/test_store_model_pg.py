@@ -348,6 +348,22 @@ def test_written_after_the_end_of_a_page_was_read(world: World, sam: Member, ale
     world.settle()
 
 
+def test_the_entry_above_is_gone(world: World, sam: Member, alex: Member) -> None:
+    """Sam leaves between two parts of a page. The first ended at a message that isn't an entry, and
+    the next one above it was Sam's."""
+    world.write(alex, GENERAL)
+    world.remove_here(world.write(alex, GENERAL))
+    world.write(sam, GENERAL)
+    world.write(sam, GENERAL)
+    world.deliver()
+    world.wait()
+    world.ask_page(GENERAL)
+    for _ in range(AT_ONCE):
+        world.write_row()
+    world.opt_out(sam)
+    world.settle()
+
+
 def test_written_before_an_entry_the_page_lacks(world: World, sam: Member, alex: Member) -> None:
     """The same, and an entry above it is newer than the answer."""
     world.write(alex, GENERAL)

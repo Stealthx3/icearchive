@@ -250,7 +250,7 @@ class Edge:
     before: int | None = None  # None: nothing yet
     someone: bool = False  # somebody who left wrote between there and the next entry above
     unsure: bool = True  # perhaps somebody did. Nobody knows before an entry above was read
-    entry: bool = False  # ``before`` is an entry of the archive
+    above: int | None = None  # the next entry from ``before`` up. If it is gone, its author left
 
 
 @dataclass(frozen=True)
@@ -1651,7 +1651,8 @@ class Archive:
         ).fetchall()
         known = [(int(r[0]), bool(r[1]) or int(r[0]) in read) for r in rows]
         at_entry = self._is_entry(channel_id, at)
-        someone_above = edge.someone or (edge.entry and not at_entry)
+        above_is_gone = edge.above is not None and not self._is_entry(channel_id, edge.above)
+        someone_above = edge.someone or (above_is_gone and not at_entry)
         unsure_above = edge.unsure and not at_entry
         if low == 0:
             known.insert(0, (0, True))  # the channel's beginning counts as an entry here
@@ -1700,7 +1701,7 @@ class Archive:
                 above or any(i < t and (end is None or t < end) for t in theirs)
             ):
                 kept.append(i)
-        return Edge(low, someone_below, unsure_below, low in entries), kept
+        return Edge(low, someone_below, unsure_below, min(entries, default=edge.above)), kept
 
     def _may_be_remembered(self, channel_id: int, messages: Sequence[Message]) -> list[int]:
         """Inside a write: which of these can be the place where reading goes on. Entries, because

@@ -125,6 +125,11 @@ BREAKS = {
         "        WHERE g.said OR EXISTS (",
         "        WHERE false OR EXISTS (",
     ),
+    "the entry above is gone, a little further up": (
+        A,
+        "above_is_gone = edge.above is not None and",
+        "above_is_gone = edge.above == edge.before is not None and",
+    ),
     "what it hung on is gone": (
         M,
         "    DELETE FROM someone_wrote w USING",
@@ -146,7 +151,7 @@ BREAKS = {
     "carried over to no page": (A, "or (last and someone_above):", "or False:"),
     "the place to go on is gone": (
         A,
-        "edge.someone or (edge.entry and not at_entry)",
+        "edge.someone or (above_is_gone and not at_entry)",
         "edge.someone",
     ),
     "it stays at the beginning": (

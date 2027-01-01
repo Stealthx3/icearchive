@@ -93,6 +93,8 @@ def plan(chance: random.Random, length: int) -> list[Step]:
         steps += [("write", (posts + n, n, chance.randrange(2), 1)) for n in range(3)]
     return steps
 
+ROUNDS = 1000  # of something that should come to an end: more means it never does
+
 
 def _some(chance: random.Random, *below: int) -> list[int]:
     return [chance.randrange(n) for n in below]
@@ -479,9 +481,12 @@ class World:
         if self.download is not None:
             self.move_file()
         self.move_file()
-        while self.download is not None:
+        for _ in range(ROUNDS):
+            if self.download is None:
+                return
             self.move_file()
             self.move_file()
+        raise AssertionError(f"file {self.download} is asked for, for ever")
 
     def put_on_list(self, channel: int, listed: bool) -> None:
         """The admins change what is archived. Put back, a channel is read from now on; the archive
@@ -749,10 +754,13 @@ class World:
 
     def _ask_noted(self) -> None:
         self.wait()
-        while waiting := self._to_ask():
+        for _ in range(ROUNDS):
+            if not (waiting := self._to_ask()):
+                return
             for post in waiting:
                 self.ask_one(post)
             self.wait()
+        raise AssertionError(self._say(waiting[0], "is asked for, for ever"))
 
     def _name_threads_anew(self) -> None:
         """A name that is missing for ever is a mistake, too."""

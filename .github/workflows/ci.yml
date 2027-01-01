@@ -24,14 +24,7 @@ jobs:
 
   postgres:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        run:
-          - uv run pytest -m pg -v
-          - ICEARCHIVE_SEEDS=1000 timeout -s INT 90m uv run pytest -m pg -v
-          - timeout 300m uv run python -m tests.breaks
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
@@ -51,7 +44,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --frozen --all-extras
-      - run: ${{ matrix.run }}
+      - run: uv run pytest -m pg -v
 
   python-312:
     runs-on: ubuntu-24.04

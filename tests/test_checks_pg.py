@@ -211,12 +211,13 @@ def pictured(checks: Checks, archive: Archive) -> Archive:
     return archive
 
 
-def test_it_is_not_shown_and_its_channel_owes_a_check(checks: Checks, pictured: Archive) -> None:
+def test_it_is_not_shown_and_is_asked_for(checks: Checks, pictured: Archive) -> None:
     """There is a newer version, and nobody knows what it says."""
     pictured.note_refused(GENERAL, [5], [])
     assert pictured.read_message(5) == HIDDEN
     assert pictured.read_attachment(5001) is None
-    assert checks.state(GENERAL).owed_since is not None
+    assert to_be_asked(pictured) == [5]
+    assert owed(checks) == set()
     assert checks.state(MEDIA).owed_since is None
     assert shown(pictured, 1) is not None  # only this one
     assert pictured.outdated_messages() == {GENERAL: (5,)}
@@ -265,7 +266,8 @@ def test_first_stored_from_a_page_from_before(checks: Checks, archive: Archive) 
     archive.note_refused(GENERAL, [6], [])
     assert archive.save_message(message(6), "backfill", read_at=asked)
     assert archive.read_message(6) == HIDDEN
-    assert checks.state(GENERAL).owed_since is not None
+    assert to_be_asked(archive) == [6]
+    assert owed(checks) == set()
 
 
 def test_an_event_takes_no_refusal_back(checks: Checks, archive: Archive) -> None:
@@ -277,7 +279,7 @@ def test_an_event_takes_no_refusal_back(checks: Checks, archive: Archive) -> Non
     assert archive.save_message(message(6), "live")
     assert archive.read_message(6) == HIDDEN
     assert archive.outdated_messages() == {GENERAL: (1, 6)}
-    assert checks.state(GENERAL).owed_since is not None
+    assert to_be_asked(archive) == [1, 6]
     asked = archive.now()
     archive.note_refused(GENERAL, [], [1, 6], asked)
     assert shown(archive, 6) is not None
@@ -393,6 +395,14 @@ def test_a_thread_from_such_a_message_has_no_name(checks: Checks, archive: Archi
 
 
 # ---------- events nobody understands ----------
+
+
+def to_be_asked(archive: Archive) -> list[int]:
+    """The refused messages that Discord is to be asked for, one by one."""
+    rows = archive.conn.execute(
+        "SELECT message_id FROM refused_messages WHERE asked_at IS NULL ORDER BY message_id"
+    )
+    return [int(r[0]) for r in rows]
 
 
 def owed(checks: Checks) -> set[int]:
@@ -512,6 +522,9 @@ def test_the_migration_owes_a_check_for_what_was_refused_before(
 ) -> None:
     pg_conn.execute(
         "INSERT INTO refused_messages (message_id, channel_id) VALUES (1, %s)", (GENERAL,)
+    )
+    pg_conn.execute(  # what 0009 found, and 0012 removed
+        "CREATE FUNCTION is_withheld(bigint) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT false'"
     )
     pg_conn.execute("DROP TABLE capture_checks")
     pg_conn.execute("DROP INDEX messages_channel_id_idx")

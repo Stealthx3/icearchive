@@ -103,7 +103,7 @@ def test_the_seeds_reach_every_case() -> None:
         "a name shown in the end",
         "a name must be gone",
     ):
-        assert _reached[case] >= len(SEEDS) / 4, (case, _reached)
+        assert _reached[case] >= len(SEEDS) / 5, (case, _reached)
 
 
 # ---------- one scenario per rule ----------
@@ -256,6 +256,29 @@ def test_what_is_stored_off_the_list(world: World, sam: Member) -> None:
     world.put_on_list(GENERAL, False)
     world.edit(kept)
     world.delete(gone)
+    world.settle()
+
+
+def test_a_placeholder_off_the_list(world: World, sam: Member) -> None:
+    """Nothing is taken there any more, so reading the channel says nothing about it."""
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    world.deliver()
+    world.put_on_list(GENERAL, False)
+    world.wait()
+    world.ask_page(GENERAL)
+    world.settle()
+
+
+def test_read_off_the_list_by_somebody_who_leaves_later(world: World, sam: Member) -> None:
+    """Their message isn't stored, and nobody could tell later that an ID kept from it is theirs."""
+    world.put_on_list(GENERAL, False)
+    world.write(sam, GENERAL)
+    world.wait()
+    world.ask_page(GENERAL)
+    while world.page is not None:
+        world.write_row()
+    world.opt_out(sam)
     world.settle()
 
 

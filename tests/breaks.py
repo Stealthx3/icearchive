@@ -31,6 +31,12 @@ BREAKS = {
         "if self._removed(msg.id):\n            self._settle",
         "if False:\n            self._settle",
     ),
+    "a position nobody can place": (
+        A,
+        "and (m.author.is_bot or m.author.webhook or self._is_entry(channel_id, m.id))",
+        "",
+    ),
+    "not taken, so not there": (A, "and not (last and edge.unsure)", ""),
     "no early deletion": (A, "            if not was_stored:\n", "            if False:\n"),
     "older over newer": (A, "or (row[1] is not None and msg.edited_at <= row[1])", ""),
     "refusal lifted by any page": (
@@ -127,13 +133,8 @@ BREAKS = {
     ),
     "it stays at the beginning": (
         A,
-        "elif stretch.first_time and someone_above and known:",
+        "elif stretch.first_time and someone_above and known and not unsure_below:",
         "elif False:",
-    ),
-    "a cursor keeps their ID": (
-        A,
-        "{*read, *stretch.unclear} - self._left_before_writing(stretch.messages)",
-        "{*read, *stretch.unclear}",
     ),
     "an old cursor keeps their ID": (
         M,

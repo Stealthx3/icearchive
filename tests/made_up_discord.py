@@ -473,6 +473,8 @@ class World:
         self.look()
 
     def fetch_files(self) -> None:
+        if self.download is not None:
+            self.move_file()
         self.move_file()
         while self.download is not None:
             self.move_file()

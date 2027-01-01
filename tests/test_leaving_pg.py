@@ -15,7 +15,7 @@ import pytest
 
 from icearchive import crypto
 from icearchive.model import Author, Channel, Message
-from icearchive.store.archive import Archive, Edge, Stretch, snowflake_time
+from icearchive.store.archive import Archive, Cursor, Edge, Stretch, snowflake_time
 from icearchive.store.checks import Checks
 from icearchive.store.migrate import LEDGER_DDL, discover, migrate
 from tests.pg import KEYRING, Conn, blocked, count, in_thread
@@ -212,6 +212,33 @@ def test_reading_goes_on_from_another_message(archive: Archive, pg_conn: Conn, o
     archive.opt_out(SAM.id)
     cursor = archive.cursor(GENERAL)
     assert (cursor.oldest, cursor.newest) == (2, 2)
+
+
+def test_reading_remembers_no_message_that_is_not_stored(archive: Archive) -> None:
+    """When its author leaves later, nothing would say that this ID is theirs."""
+    archive.save_message(message(3), "live")
+    archive.unlist(GENERAL)
+    page = [message(5, author=SAM), message(4, author=BOT), message(3), message(2, author=SAM)]
+    now = archive.now()
+    archive.advance_cursor(GENERAL, stretch=Stretch(page, low=2, read_at=now))
+    assert archive.cursor(GENERAL) == Cursor(3, 4)  # a bot doesn't leave
+    later = [message(6, author=BOT), message(7, author=SAM)]
+    archive.advance_cursor(GENERAL, ahead=later, read_at=now)
+    assert archive.cursor(GENERAL) == Cursor(3, 6)
+
+
+def test_a_channel_off_the_list_keeps_its_placeholder(archive: Archive) -> None:
+    """What was written there isn't taken any more, so reading it says nothing new; also if the
+    message and the channel's beginning come with two pages."""
+    archive.opt_out(SAM.id)
+    archive.save_message(message(1, author=SAM), "live")
+    assert archive.places(GENERAL) == [0]
+    archive.unlist(GENERAL)
+    now = archive.now()
+    edge = archive.settle_places(GENERAL, Stretch([message(1, author=SAM)], low=1, read_at=now))
+    assert edge.unsure
+    archive.settle_places(GENERAL, Stretch(edge=edge, low=0, read_at=now))
+    assert archive.places(GENERAL) == [0]
 
 
 def test_a_position_with_nothing_else_around(archive: Archive) -> None:

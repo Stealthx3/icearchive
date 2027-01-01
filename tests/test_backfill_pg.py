@@ -1628,8 +1628,8 @@ def test_a_stop_at_every_step_of_a_second_run(archive: Archive, pg_conn: Conn) -
         with server.disconnected():
             server.delete_channel(THREAD.id)
             server.edit(with_two, with_two.content, at=with_two.created_at, keep=[5002])
-            server.post(message(8, author=SAM, attachments=(image(5004),)))
-            server.post(message(9, author=ROBIN, channel=PRIVATE.id))
+            server.post(message(THREAD.id + 1, author=SAM, attachments=(image(5004),)))
+            server.post(message(THREAD.id + 2, author=ROBIN, channel=PRIVATE.id))
         server.expire_links()
         return server
 
@@ -1942,7 +1942,9 @@ def test_a_newer_version_nobody_understands(archive: Archive, start: Runner, pg_
     assert report.messages_outdated == {GENERAL: tuple(odd)}
     assert report.messages_not_stored == {}
     assert contents(archive, GENERAL)[odd[0]] is None
-    assert count(pg_conn, "SELECT count(*) FROM capture_checks WHERE owed_since IS NOT NULL") == 1
+    # It was just asked for, so asking again would bring the same.
+    assert count(pg_conn, "SELECT count(*) FROM refused_messages WHERE asked_at IS NULL") == 0
+    assert count(pg_conn, "SELECT count(*) FROM capture_checks WHERE owed_since IS NOT NULL") == 0
     server.spoiled.clear()
     pg_conn.execute("DELETE FROM capture_cursors")
     assert start(server, (GENERAL, MEDIA)).messages_outdated == {}

@@ -256,7 +256,6 @@ class Backfill(Reader):
             await self._store(
                 Archive.advance_cursor,
                 channel_id,
-                newest=after,
                 refused=refused,
                 understood=understood,
                 read_at=read_at,

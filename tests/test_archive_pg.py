@@ -157,7 +157,8 @@ def test_opted_out_member_is_never_stored(archive: Archive, pg_conn: Conn) -> No
     assert count(pg_conn, "SELECT count(*) FROM authors WHERE author_id = %s", SAM.id) == 0
     assert count(pg_conn, "SELECT count(*) FROM keystore.author_keys") == 0
     archive.opt_in(SAM.id)
-    assert archive.save_message(message(3, author=SAM), "live")
+    since = replace(message(3, author=SAM), created_at=archive.now())
+    assert archive.save_message(since, "live")
 
 
 def test_exclusion_lists_hold_no_id(archive: Archive, pg_conn: Conn) -> None:

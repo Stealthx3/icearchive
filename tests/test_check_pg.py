@@ -78,6 +78,14 @@ def remove(server: FixtureSource, *ids: int, channel_id: int = GENERAL) -> None:
     server.delete(*[m for m in server.current(channel_id) if m.id in ids])
 
 
+def to_be_asked(archive: Archive) -> list[int]:
+    """The refused messages that Discord is to be asked for, one by one."""
+    rows = archive.conn.execute(
+        "SELECT message_id FROM refused_messages WHERE asked_at IS NULL ORDER BY message_id"
+    )
+    return [int(r[0]) for r in rows]
+
+
 def owed(archive: Archive, channel_id: int = GENERAL) -> bool:
     return Checks(archive).state(channel_id).owed_since is not None
 
@@ -406,7 +414,7 @@ def test_malformed_messages_are_there(archive: Archive, start: Runner, check: Ch
     assert [archive.read_message(mid) for mid in odd] == [
         {"withheld": True, "until_understood": True}
     ] * 3
-    assert owed(archive)  # one more check, since these were noticed in this one
+    assert not owed(archive)  # they were just asked for; the next check looks again
     again = check(server)
     assert again.channels == {GENERAL: Outcome.NOT_UNDERSTOOD}  # also if that is known already
     assert not owed(archive)  # but it must come to an end
@@ -456,7 +464,7 @@ def test_a_refusal_while_the_answer_is_on_its_way(
     server.during(server.requests + FIRST_PAGE + 1, lambda: Checks(archive).unclear(GENERAL, [6]))
     check(server)
     assert archive.outdated_messages() == {GENERAL: (6,)}
-    assert owed(archive)
+    assert to_be_asked(archive) == [6]
     check(server)
     assert archive.outdated_messages() == {}
 

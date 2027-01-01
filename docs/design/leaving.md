@@ -65,7 +65,10 @@ Whoever moves or adds one holds `lock_places()`. So it never hangs on nothing, a
 **No ID while a channel is read for the first time (b).** Reading goes from new to old, so what a message comes after isn't
 known yet. The plan was to keep its ID until the channel is finished. But a channel may never be: it is deleted, taken off the
 list, or can't be read any more. Instead the placeholder stands at the best place there is, and moves on with every page. Where
-reading goes on is kept in memory (`Edge`); after a stop it begins at the last message that isn't theirs.
+reading goes on is kept in memory (`Edge`); after a stop it begins at the last stored message.
+
+**Places where reading goes on (b)** are only ever stored messages, deletion records and bots' messages. Of any other message,
+such as one in a channel off the list, the ID would stay behind when its author leaves later, and nobody could tell whose it is.
 
 **What can't be avoided:** a placeholder shows *where* somebody wrote. Whoever can open that place on Discord sees who it was. In
 a small server members may guess. The time lies between that of the entries around it.

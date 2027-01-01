@@ -376,7 +376,7 @@ def test_later_commits_of_a_long_removal_can_be_unknown_too(
 ) -> None:
     """Both take several transactions; any of their first five commits may go unreported."""
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     for mid in (1, 2, 3):
         msg, data = with_file(mid, 5000 + mid)
         archive.save_message(msg, "live", data)
@@ -573,7 +573,7 @@ def test_retention_in_batches(
     archive: Archive, pg_conn: Conn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(Channel(MEDIA, GUILD, "media"))
+    archive.save_channel(Channel(MEDIA, GUILD, "media"), True)
     now = T0 + timedelta(days=100)
     for mid in range(1, 6):
         archive.save_message(replace(message(mid), created_at=now - timedelta(days=40)), "live")
@@ -594,10 +594,10 @@ def test_deleted_channel_goes_with_its_threads(
     archive: Archive, pg_conn: Conn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(Channel(MEDIA, GUILD, "media", parent_id=GENERAL))  # not a thread
+    archive.save_channel(Channel(MEDIA, GUILD, "media", parent_id=GENERAL), True)  # not a thread
     know(archive, ROBIN)
     start_thread(archive, THREAD.id)
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     assert archive.channel_name(THREAD.id) is not None
     for mid in (1, 2, 3):
         archive.save_message(message(mid), "live")
@@ -612,7 +612,7 @@ def test_deleted_channel_goes_with_its_threads(
     # A page that was on its way, and a late sighting of the thread, bring nothing back.
     assert not archive.save_message(message(7), "backfill")
     assert not archive.save_message(message(8, channel=THREAD.id), "backfill")
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     assert archive.channel_name(THREAD.id) is None
     assert archive.redact_channel(GENERAL) == 0
 
@@ -674,7 +674,7 @@ def test_interrupted_channel_deletion_is_finished(
 ) -> None:
     """The process stopped between two batches; the next one starts up."""
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     for mid in range(1, 6):
         archive.save_message(message(mid), "live")
     archive.save_message(message(6, channel=THREAD.id), "live")
@@ -694,7 +694,7 @@ def test_interrupted_channel_deletion_is_finished(
 def test_retention_covers_threads_and_their_names(archive: Archive, pg_conn: Conn) -> None:
     know(archive, ROBIN)
     start_thread(archive, THREAD.id)
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     assert archive.channel_name(THREAD.id) is not None
     now = T0 + timedelta(days=100)  # THREAD's ID is from years earlier
     for mid, days in ((1, 40), (2, 5)):
@@ -704,7 +704,7 @@ def test_retention_covers_threads_and_their_names(archive: Archive, pg_conn: Con
     assert archive.apply_retention(now) == 2  # and the message it was started from
     assert archive.stored_ids(THREAD.id) == [2]
     assert archive.channel_name(THREAD.id) is None
-    archive.save_channel(THREAD)  # listed again: the old name stays away
+    archive.save_channel(THREAD, True)  # listed again: the old name stays away
     assert archive.channel_name(THREAD.id) is None
 
 
@@ -731,7 +731,7 @@ def test_unknown_channels_are_reported(archive: Archive) -> None:
 def test_message_of_a_channel_not_stored_yet(archive: Archive) -> None:
     with pytest.raises(ChannelNotStoredError):
         archive.save_message(message(1, channel=MEDIA), "live")
-    archive.save_channel(Channel(MEDIA, GUILD, "media"))
+    archive.save_channel(Channel(MEDIA, GUILD, "media"), True)
     assert archive.save_message(message(1, channel=MEDIA), "live")
 
 
@@ -794,7 +794,7 @@ def test_messages_past_the_retention_are_not_stored(
     archive: Archive, pg_conn: Conn, where: int
 ) -> None:
     """A backfill doesn't write what the next retention run removes."""
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
     now = datetime.now(UTC)
     old = replace(message(1, channel=where), created_at=now - timedelta(days=31))

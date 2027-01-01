@@ -248,6 +248,7 @@ class Edge:
 
     before: int | None = None  # None: nothing yet
     someone: bool = False  # somebody who left wrote between there and the next entry above
+    unsure: bool = False  # perhaps somebody did: nobody could tell
     entry: bool = False  # ``before`` is an entry of the archive
 
 
@@ -1252,19 +1253,18 @@ class Archive:
         transaction: a stop can't leave a message behind the cursor that nobody knows of.
 
         ``stretch``: what was read, backwards. It settles the placeholders there, and ``oldest`` and
-        ``newest`` needn't be given: the cursor never keeps the ID of somebody who left. So it can
+        ``newest`` needn't be given: the cursor keeps only IDs of entries and of bots. So it can
         stay behind what was read; the returned ``edge`` says where to go on.
-        ``ahead``: what was read forwards, up to ``newest``."""
+        ``ahead``: what was read forwards; ``newest`` needn't be given either."""
         edge = Edge()
         with self._write():
-            left = sorted(self._left_before_writing(ahead))
-            if left:
-                self._execute("SELECT lock_replies(%s)", (left,))
             many = self._note_refused(channel_id, refused, understood, read_at)
             if stretch is not None:
                 edge, kept = self._settle(channel_id, stretch)
                 oldest, newest = min(kept, default=None), max(kept, default=None)
-            self._place(channel_id, ahead)
+            if ahead:
+                self._place(channel_id, ahead)
+                newest = max(self._may_be_remembered(channel_id, ahead), default=newest)
             self._execute(
                 "INSERT INTO capture_cursors AS c"
                 " (channel_id, oldest_message_id, newest_message_id, backfill_done)"
@@ -1274,9 +1274,6 @@ class Archive:
                 " backfill_done = c.backfill_done OR EXCLUDED.backfill_done, updated_at = now()",
                 (channel_id, oldest, newest, backfill_done),
             )
-            if left:
-                self._execute("SELECT lock_places()")
-                self._execute("SELECT forget_ids(%s)", (left,))
             if many:
                 self._owe([channel_id])
         return replace(self.cursor(channel_id), edge=edge)
@@ -1606,8 +1603,8 @@ class Archive:
 
     def _settle(self, channel_id: int, stretch: Stretch) -> tuple[Edge, list[int]]:
         """Inside a write, after the messages were stored. Also returns the IDs that may be
-        remembered as a place to go on from: none of somebody who left, and none that would leave
-        out somebody above it.
+        remembered as a place to go on from (:meth:`_may_be_remembered`), without any that would
+        leave out somebody above it.
 
         A placeholder is only taken away where Discord's answer was sure to know of everything: the
         entry after it is in the answer, too, or is older than it. And not beside a message nobody
@@ -1637,17 +1634,24 @@ class Archive:
             inside = {i for i in theirs | unsure if i > entry and (end is None or i < end)}
             if inside & theirs or (last and someone_above):
                 there.append(entry)
-            elif not inside and (at is not None if last else known[n + 1][1]):
+            elif (
+                not inside
+                and not (last and edge.unsure)
+                and (at is not None if last else known[n + 1][1])
+            ):
                 not_there.append(entry)
         first = known[0][0] if known else None
         someone_below = any(first is None or i < first for i in theirs) or (
             first is None and someone_above
         )
+        unsure_below = any(first is None or i < first for i in unsure) or (
+            first is None and edge.unsure
+        )
         if low > 0:
             below = self._entry_before(channel_id, low)
             if someone_below:
                 there.append(below)
-            elif stretch.first_time and someone_above and known:
+            elif stretch.first_time and someone_above and known and not unsure_below:
                 not_there.append(below)  # it stood there until something older was read
         self._execute(
             "DELETE FROM someone_wrote WHERE channel_id = %s AND after_id = ANY(%s)",
@@ -1660,14 +1664,26 @@ class Archive:
         )
         entries = {i for i, _ in known if i > 0}
         kept = []
-        for i in {*read, *stretch.unclear} - self._left_before_writing(stretch.messages):
+        for i in self._may_be_remembered(channel_id, stretch.messages):
             end = min((e for e in entries if e > i), default=None)
             above = someone_above if end is None else False
             if i in entries or not (
                 above or any(i < t and (end is None or t < end) for t in theirs)
             ):
                 kept.append(i)
-        return Edge(low, someone_below, low in entries), kept
+        return Edge(low, someone_below, unsure_below, low in entries), kept
+
+    def _may_be_remembered(self, channel_id: int, messages: Sequence[Message]) -> list[int]:
+        """Inside a write: which of these can be the place where reading goes on. Entries, because
+        whoever removes one moves that place; and bots', whose authors don't leave. Of any other
+        message the ID would stay behind when its author leaves: nothing stored says whose it is."""
+        left = self._left_before_writing(messages)
+        return [
+            m.id
+            for m in messages
+            if m.id not in left
+            and (m.author.is_bot or m.author.webhook or self._is_entry(channel_id, m.id))
+        ]
 
     def _is_entry(self, channel_id: int, message_id: int | None) -> bool:
         row = self._execute(

@@ -201,7 +201,10 @@ class Check(Reader):
             else:
                 reached = before is not None and before <= cursor.oldest
             if not known and (reached or not wanted):
-                break
+                # What stands below the last entry was settled by the backfill, but can be gone.
+                below = wanted and cursor.backfill_done
+                if not (below and await self._checks(Checks.someone_below, channel_id, before)):
+                    break
             # Off the list, what is newer than the newest known message isn't even asked for.
             at = before if wanted else max(known) + 1
             if at != edge.before:

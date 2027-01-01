@@ -289,6 +289,16 @@ class Checks:
             )
         ]
 
+    def someone_below(self, channel_id: int, before_id: int | None) -> bool:
+        """Whether a placeholder stands below ``before_id``: after an older entry, or at the
+        channel's beginning."""
+        row = self._archive._execute(
+            "SELECT EXISTS (SELECT 1 FROM someone_wrote WHERE channel_id = %s"
+            " AND (%s::bigint IS NULL OR after_id < %s::bigint))",
+            (channel_id, before_id, before_id),
+        ).fetchone()
+        return bool(row and row[0])
+
     def stored_versions(
         self, channel_id: int, before_id: int | None, limit: int = 1000
     ) -> dict[int, datetime | None]:

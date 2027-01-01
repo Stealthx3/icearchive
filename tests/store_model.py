@@ -62,6 +62,7 @@ class Post:
     asked_for: bool = False  # the operator had that gap read after all
     told_gone: bool = False  # the archive had it, or was told of it, after its member left
     placed: bool = False  # it must have a placeholder: it was stored, or told of by an event
+    reason: bool = False  # it may have one: also if a page told of it. A backup can bring it back
 
 
 # ---------- what the archive is told ----------
@@ -73,7 +74,9 @@ def told_version(post: Post, version: int, listed: bool = True, event: bool = Fa
     listed = listed and not post.passed_over
     if post.someone:
         post.told_gone = True
-        post.placed = post.placed or (event and listed and not _removed(post))
+        taken = listed and not _removed(post)
+        post.reason = post.reason or taken
+        post.placed = post.placed or (event and taken)
         return
     if noted_nowhere(post, listed):
         return
@@ -107,7 +110,9 @@ def told_deleted(post: Post) -> None:
 
 def told_left(post: Post) -> None:
     """Its member left, for good or not."""
-    post.placed = post.placed or (post.taken >= 0 and not _removed(post))
+    was_there = post.taken >= 0 and not _removed(post)
+    post.placed = post.placed or was_there
+    post.reason = post.reason or post.taken >= 0
     post.told_gone = post.told_gone or post.taken >= 0
     post.someone = True
 
@@ -192,6 +197,8 @@ def name_must_be_gone(post: Post) -> bool:
 def forbids_name(post: Post) -> bool:
     if name_must_be_gone(post) or post.name_unchecked:
         return True
+    if post.passed_over and post.taken < 0:
+        return True  # started in a gap: not taken, no more than its first message
     return post.not_understood and not post.told_deleted  # then nothing newer is waited for
 
 
@@ -235,17 +242,16 @@ def places_at_the_end(
     Exactly one wherever somebody who left wrote between two entries, however many wrote there, and
     none elsewhere. If all of that was deleted on Discord, the archive may not know. Nor if it was
     deleted here on request and nothing newer stands in the channel: then there could be more. What
-    was posted in a gap needs none, but one from before the gap stays."""
+    was posted in a gap needs none. Where none must stand, one may only if the archive ever had a
+    reason for it: it had the message, or was told of it while it took it."""
     must: set[int] = set()
     may: set[int] = set()
     for message_id, post in posts:
         if not post.someone:
             continue
         after = max((e for e in entries if e < message_id), default=0)
-        if post.deleted_at is not None or post.passed_over:
-            may.add(after)
-        elif not post.removed_here:
+        if post.deleted_at is None and not post.passed_over and not post.removed_here:
             must.add(after)
-        elif after == max(entries, default=0):
+        elif post.reason and (not post.removed_here or after == max(entries, default=0)):
             may.add(after)
     return must, must | may

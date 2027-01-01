@@ -165,7 +165,7 @@ class World:
         self.page: Page | None = None
         self.listing: list[tuple[Post, str]] | None = None  # names that were read, not yet written
         self.has_backup = False
-        self.needs_check = False  # events were lost, so only a check brings everything back
+        self.needs_check: set[int] = set()  # channels where only a check brings everything back
         self.log: list[str] = []
         self.seen: Counter[str] = Counter()  # which situations came up
         self._columns: list[tuple[str, str, str]] = []
@@ -335,7 +335,9 @@ class World:
         else:
             deletion = kind == "malformed deletion"
             if deletion and judge.noted_nowhere(post, channel in self.listed):
-                self.needs_check = True  # so only the check after the next start finds that out
+                self.needs_check.add(
+                    channel
+                )  # so only the check after the next start finds that out
             Checks(self.archive).unclear(channel, [message_id])
             judge.told_unclear(post, version, deletion, channel in self.listed)
             self.seen["not understood"] += 1
@@ -639,7 +641,7 @@ class World:
         self.events.clear()
         self.delivered.clear()
         self.page = self.listing = self.download = None
-        self.needs_check = True
+        self.needs_check = set(CHANNELS)  # events were lost
         Checks(self.archive).restored()
         for post in self.posts.values():
             judge.told_restored(post)
@@ -678,7 +680,7 @@ class World:
     def check_names(self) -> None:
         checks = Checks(self.archive)
         for post in self.posts.values():
-            if post.names:
+            if post.names and self.ids[post.number][1] in self.needs_check:
                 self.read_name(post)
                 checks.begin(self.ids[post.number][0])
                 checks.finish(self.ids[post.number][0], name_seen=True)
@@ -811,12 +813,13 @@ class World:
         self._ask_noted()
         self.fetch_files()
         for post in self.posts.values():
-            if not self.needs_check and judge.newest_was_let_in(post):
+            channel = self.ids[post.number][1]
+            if channel not in self.needs_check and judge.newest_was_let_in(post):
                 self._look_at_the_end(post)
         for channel in CHANNELS:
             if channel not in self.listed:
                 self.put_on_list(channel, True)
-            if self.needs_check:
+            if channel in self.needs_check:
                 self.check(channel)
             self.wait()
             self.ask_page(channel)
@@ -837,8 +840,7 @@ class World:
                 linked = replies.get(self.ids[post.number][0])
                 assert linked == self.ids[post.answers.number][0], self._say(post, "lost its link")
                 self.seen["a reply linked in the end"] += 1
-        if self.needs_check:
-            self.check_names()
+        self.check_names()
         self._name_threads_anew()
 
     def _ask_noted(self) -> None:

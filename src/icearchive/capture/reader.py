@@ -132,6 +132,11 @@ class Reader:
     async def run(self) -> Report:
         """Always returns the report, which says how far it came and why it ended early."""
         try:
+            # Before anything is written, whatever kind of reader this is. A backup of the keys can
+            # bring back one from before somebody left and returned. Whatever were sealed with it
+            # would keep it, and older backups of the archive would stay readable. If this fails,
+            # the run ends here.
+            await self._store(Archive.remove_who_left)
             await self._run()
         except Exception as exc:
             self.report.ended_early = _said(exc)

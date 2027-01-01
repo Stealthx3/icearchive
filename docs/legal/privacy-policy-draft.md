@@ -78,9 +78,10 @@ you edit it. You can also ask us to make it final; then you can't come back.
 
 Single message numbers can remain, without your name or words, and without a note that the message was yours: if a
 thread was started from it, because the thread has the same number; if it was deleted before you left, as the marker for a
-deleted message; and if we deleted it at your request. If the bot receives a deletion, or a change it can't read, it notes that
-message's number for a short time: a day, or until Discord has answered. And if somebody replied to a message of yours that the
-archive never received, their reply can keep its number.
+deleted message; and if we deleted it at your request. If the bot receives a deletion, it can note that message's number for about
+a day. If it receives a message or a change it can't read, it notes the number until it can read the message, or the message is
+deleted. Usually that is soon, but it has no fixed end. And if somebody replied to a message of yours that the archive never
+received, their reply can keep its number.
 
 What we can't promise: your words stay where somebody else typed or quoted them, and so does your name where somebody typed
 it out. Books and copies made before stay as they are. Anyone who can still read the channel on Discord can see who wrote

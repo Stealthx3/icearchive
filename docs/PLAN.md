@@ -191,6 +191,9 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
+  - [ ] Clean up what migration 0012 left of the time before it, or start with a new, empty archive: replies to messages that
+    were never stored, and deletion records with the reason `member_erasure`. Only made-up data has any so far.
+  - [ ] The writer, too, begins only after `remove_who_left` is through (`Reader.run` does it for everything that reads).
   - [ ] Logs and `status` name no message by its ID, only at DEBUG; the setting for the log's level says so. The restore
     command calls `Checks.restored()` also when only the keys were restored.
   - [ ] Step 4, start and stop: "last seen listed" (`listed_at`) is renewed with the hourly list and at an orderly stop, so a

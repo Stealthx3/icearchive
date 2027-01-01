@@ -24,8 +24,9 @@ a run reads. So a page with a blank message counts only if the intent was there 
 it was read. If it is missing, the run ends, and the cursor stays in front of the page.
 
 **One message in an unexpected shape doesn't stop a channel.** It is counted and passed, and its ID
-is stored in the step that moves the cursor; every report names it until it was read properly. With
-three on one page, or in a row across pages and channels, Discord's format has rather changed: the
+is stored in the step that moves the cursor; every report names it until it was read properly. If it
+is the newest one, every run reads it again. With three on one page, or three new ones in a row
+across pages and channels, Discord's format has rather changed: the
 channel stops in front of that page, and the next channel goes on.
 
 **Only a certain deletion removes anything:** gone from its own history *and* missing from a fresh
@@ -48,8 +49,10 @@ from icearchive.capture.reader import (
     ClocksDisagreeError,
     NoContentError,
     Outcome,
+    Page,
     Reader,
     TooManyMalformedError,
+    stretch,
 )
 from icearchive.capture.source import (
     ChannelGoneError,
@@ -59,10 +62,11 @@ from icearchive.capture.source import (
     SourceUnavailableError,
     UnexpectedDataError,
 )
-from icearchive.model import Channel
+from icearchive.model import Channel, Message
 from icearchive.store.archive import (
     Archive,
     ChannelSaved,
+    Edge,
     Gap,
     Listing,
     StoredChannel,
@@ -136,7 +140,10 @@ class Backfill(Reader):
             elif not is_listed(visible[channel.id], frozenset(self.listed)):
                 # (A listed thread whose own channel can't be seen isn't chosen, but stays listed.)
                 await self._try_to_store(
-                    f"unlisting {channel.id}", Archive.save_channel, visible[channel.id], False
+                    f"unlisting {channel.id}",
+                    Archive.save_channel,
+                    visible[channel.id],
+                    False,
                 )
         for parent in picked.parents:
             await self._try_to_store(f"channel {parent.id}", Archive.save_channel, parent, False)
@@ -154,7 +161,10 @@ class Backfill(Reader):
         for thread in picked.chosen:
             if thread.is_thread and report.channels[thread.id] is Outcome.FINISHED:
                 await self._try_to_store(
-                    f"name of thread {thread.id}", Archive.save_channel, thread, True
+                    f"name of thread {thread.id}",
+                    Archive.save_channel,
+                    thread,
+                    True,
                 )
         report.files_missing = await self._try_to_store("file counts", Archive.file_counts) or {}
 
@@ -211,29 +221,34 @@ class Backfill(Reader):
         return Outcome.FINISHED
 
     async def _go_back(self, channel_id: int) -> None:
-        """From the oldest message seen to the channel's first."""
+        """From the oldest message seen to the channel's first. The store settles where somebody
+        who left wrote, and never keeps the ID of such a message as the place to go on from. So the
+        place in this run can be further back than the stored one."""
         cursor = await self._store(Archive.cursor, channel_id)
+        edge = Edge(cursor.oldest)
         while not cursor.backfill_done:
             page, read_at = await self._read_page(
-                self.source.history_before, channel_id, cursor.oldest
+                self.source.history_before, channel_id, edge.before
             )
-            if not page:
-                await self._store(Archive.advance_cursor, channel_id, None, None, True)
-                return
             refused, understood = await self._page(channel_id, page, read_at)
-            ids = [m.id for m in page]
-            # The first page also says where catching up starts.
-            newest = max(ids) if cursor.oldest is None else None
             cursor = await self._store(
                 Archive.advance_cursor,
                 channel_id,
-                min(ids),
-                newest,
-                False,
-                refused,
-                understood,
-                read_at,
+                backfill_done=not page,
+                refused=refused,
+                understood=understood,
+                read_at=read_at,
+                stretch=stretch(page, edge, read_at, first_time=True),
             )
+            edge = cursor.edge
+            self._was_read(channel_id, page)
+
+    def _was_read(self, channel_id: int, page: Page) -> None:
+        """Nothing up to here is read again in this run: a message nobody understands would count
+        twice. The store doesn't keep its ID as the place to go on from."""
+        self._read_up_to[channel_id] = max(
+            self._read_up_to.get(channel_id, 0), *(m.id for m in page), 0
+        )
 
     async def _catch_up(self, channel_id: int) -> None:
         """From the newest message seen to the channel's last. Before the first page there is
@@ -241,7 +256,7 @@ class Backfill(Reader):
         cursor = await self._store(Archive.cursor, channel_id)
         if cursor.newest is None and not cursor.backfill_done:
             return
-        after = cursor.newest or 0
+        after = max(cursor.newest or 0, self._read_up_to.get(channel_id, 0))
         while True:
             page, read_at = await self._read_page(self.source.history_after, channel_id, after)
             if not page:
@@ -249,8 +264,14 @@ class Backfill(Reader):
             refused, understood = await self._page(channel_id, page, read_at)
             after = max(m.id for m in page)
             await self._store(
-                Archive.advance_cursor, channel_id, None, after, False, refused, understood, read_at
+                Archive.advance_cursor,
+                channel_id,
+                refused=refused,
+                understood=understood,
+                read_at=read_at,
+                ahead=[m for m in page if isinstance(m, Message)],
             )
+            self._was_read(channel_id, page)
 
     # ---------- gaps the operator asked for ----------
 
@@ -284,6 +305,9 @@ class Backfill(Reader):
                 inside = [m for m in page if m.id <= last]
                 refused, understood = await self._page(channel_id, inside, read_at)
                 await self._store(Archive.note_refused, channel_id, refused, understood, read_at)
+                await self._store(
+                    Archive.place_someone, channel_id, [m for m in inside if isinstance(m, Message)]
+                )
                 if len(inside) < len(page) or not page:
                     return True
                 after = max(m.id for m in page)

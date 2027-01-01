@@ -34,10 +34,9 @@ nothing stored in them are skipped.
 **Where it ends:** below the last stored message, once the check has come as far down as the archive ever read. What was
 never read isn't missing; the backfill brings it. So a finished channel costs no empty pages at its end.
 
-**Names** are stored right after the list of channels was read, before the first message is compared. If a message turns
-out to be withheld, its thread's name is hidden, and a newer name stored after that would count as a rename and be shown.
-It may be the very words. That goes for channels off the list, too. If the store refuses a thread's name, the thread and
-its channel aren't compared in that pass, and stay owed. After a restore, a thread that isn't in the list keeps its name hidden.
+**Names** are stored right after the list of channels was read, before the first message is compared, also those of channels off
+the list. A name is stored only while the message the thread was started from is ([leaving](leaving.md)). If the store refuses a thread's name, the thread and
+its channel aren't compared in that pass, and stay owed. After a restore, a thread that isn't in the list loses its name.
 
 **An outage:** if a channel fails through all tries, Discord is asked for the server once. If that gets no answer
 either, the pass ends, and the other channels stay owed.
@@ -149,12 +148,10 @@ error's text:
 | `given up` | four tries failed | only when the operator asks |
 | `too large` | over the size cap | when the cap is raised |
 
-An opted-out member's files aren't asked for and don't count as tries; opting in again resumes them.
+A member who left has no files here, and none are asked for.
 
-**What is never read later.** Messages written during an opt-out stay unread, also after opting in again: the
-member decided not to be recorded then. An edit made then counts too, and it hides the
-older words that are stored: the live engine passes on *that* an opted-out member edited a message, and keeps
-nothing of what. What was posted while a channel was off
+**What is never read later.** What a member wrote before they came back stays unread, by the
+time it was written, also if it is edited later ([leaving](leaving.md)). What was posted while a channel was off
 the admin's list (in Discord's time, from the last run that saw it listed to the first that sees it listed
 again) is read only when the operator asks for it. An *edit* made in that time still reaches a message that is
 already stored: taking a channel off is the operator's choice about capturing, not a member's wish to be left

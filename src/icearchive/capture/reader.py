@@ -38,9 +38,11 @@ from icearchive.store.archive import (
     Archive,
     CommitUnknownError,
     ConnectionLostError,
+    Edge,
     FileProblem,
     Gap,
     StoreError,
+    Stretch,
 )
 
 log = logging.getLogger(__name__)
@@ -123,6 +125,8 @@ class Reader:
         self._deleted: set[int] = set()  # channels found deleted in this run
         self._malformed_in_a_row = 0  # across pages and channels
         self._nameless = False  # a list of channels had an entry without an ID
+        # Per channel, in this run. The stored place to go on from can be further back.
+        self._read_up_to: dict[int, int] = {}
         self._not_saved: set[int] = set()  # channels whose row couldn't be written in this run
 
     async def run(self) -> Report:
@@ -212,8 +216,12 @@ class Reader:
         if not stop_at_malformed:
             return page, read_at
         malformed = [m for m in page if isinstance(m, Malformed)]
+        # One that was noted before may have been passed by an earlier run, but isn't a place to go
+        # on from, so it comes again. In a row across channels it says nothing new.
+        known = await self._store(Archive.refused_messages) if malformed else {}
+        news = [m for m in page if m.id not in known.get(channel_id, ())]
         longest = 0
-        for one in page:
+        for one in news:
             row = self._malformed_in_a_row + 1 if isinstance(one, Malformed) else 0
             self._malformed_in_a_row, longest = row, max(longest, row)
         if max(len(malformed), longest) > MAX_MALFORMED:
@@ -221,7 +229,7 @@ class Reader:
                 self._not_understood(channel_id, message)
             # Reading stops here, but a stored one among them has a newer version all the same.
             ids = [m.id for m in malformed]
-            await self._store(Archive.note_refused, channel_id, ids, [], None, passed=False)
+            await self._store(Archive.note_refused, channel_id, ids, [], read_at, passed=False)
             raise TooManyMalformedError(channel_id, len(malformed))
         return page, read_at
 
@@ -230,7 +238,8 @@ class Reader:
         refused[channel_id] = refused.get(channel_id, 0) + 1
 
     def _not_understood(self, channel_id: int, message: Malformed) -> None:
-        log.warning("message %s can't be understood: %s", message.id, message.problem)
+        log.warning("a message in channel %s can't be understood: %s", channel_id, message.problem)
+        log.debug("that was message %s", message.id)
         self._refused(channel_id)
 
     async def _need_content(self) -> None:
@@ -274,7 +283,8 @@ class Reader:
                     raise
                 # It would fail in every run (values the database refuses, or a damaged key of this
                 # member): go on without it, and say so.
-                log.warning("message %s can't be stored: %s", message.id, _said(exc))
+                log.warning("a message in channel %s can't be stored: %s", channel_id, _said(exc))
+                log.debug("that was message %s", message.id)
                 self._refused(channel_id)
                 refused.append(message.id)
                 continue
@@ -317,7 +327,8 @@ class Reader:
             return  # opted out or erased since; don't even ask for it
         problem = await self._fetch_and_attach(message, attachment, cap)
         if problem is not None:
-            log.info("file %s isn't stored: %s", attachment.id, problem.value)
+            log.info("a file in channel %s isn't stored: %s", message.channel_id, problem.value)
+            log.debug("that was file %s of message %s", attachment.id, message.id)
             await self._store(Archive.file_failed, attachment.id, problem)
 
     async def _fetch_and_attach(
@@ -370,11 +381,12 @@ class Reader:
         return _file_in(await self._read_again(channel_id, message_id), attachment_id)
 
     async def _read_again(self, channel_id: int, message_id: int) -> Message | None:
+        read_at = await self._store(Archive.now)
         page = await self._ask(self.source.history_before, channel_id, message_id + 1, 1)
         found = page[0] if page else None
         if isinstance(found, Malformed) and found.id == message_id:
             self._not_understood(channel_id, found)
-            await self._store(Archive.note_refused, channel_id, [message_id], [])
+            await self._store(Archive.note_refused, channel_id, [message_id], [], read_at)
         return found if isinstance(found, Message) and found.id == message_id else None
 
     # ---------- deletions ----------
@@ -525,6 +537,18 @@ class NoContentError(SourceError):
 
     def __init__(self) -> None:
         super().__init__("the bot lacks the message content intent; nothing is read without it")
+
+
+def stretch(page: Page, edge: Edge, read_at: datetime, first_time: bool = False) -> Stretch:
+    """A page that was read backwards, for the store to settle the placeholders in it."""
+    return Stretch(
+        messages=[m for m in page if isinstance(m, Message)],
+        unclear=[m.id for m in page if isinstance(m, Malformed)],
+        edge=edge,
+        low=min((m.id for m in page), default=0),
+        read_at=read_at,
+        first_time=first_time,
+    )
 
 
 def _any_blank(page: Page) -> bool:

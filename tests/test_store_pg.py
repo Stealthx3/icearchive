@@ -9,7 +9,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from icearchive.crypto import author_hash, new_key, open_sealed, seal, unwrap_key, wrap_key
+from icearchive.crypto import new_key, open_sealed, seal, unwrap_key, wrap_key
 from icearchive.store.migrate import discover, migrate, status
 
 pytestmark = pytest.mark.pg
@@ -139,7 +139,7 @@ def test_redact_message_leaves_content_free_record(pg_conn: Conn) -> None:
     assert list(pg_conn.execute("SELECT * FROM redact_message(1, 'member_request')")) == []
 
 
-def test_erase_author_destroys_key_and_keeps_others(pg_conn: Conn) -> None:
+def test_remove_member_destroys_the_key_and_keeps_others(pg_conn: Conn) -> None:
     _ready(pg_conn)
     alice, bob = _author(pg_conn, ALICE), _author(pg_conn, BOB)
     _message(pg_conn, 1, ALICE, alice, "a1", blob="a/1.bin")
@@ -150,15 +150,13 @@ def test_erase_author_destroys_key_and_keeps_others(pg_conn: Conn) -> None:
         (ALICE, alice[0], seal(alice[1], b'{"name":"Alex Example"}', b"profile")),
     )
     blobs = [
-        r[0]
-        for r in pg_conn.execute(
-            "SELECT * FROM erase_author(%s, %s)", (ALICE, author_hash(PEPPER, ALICE))
-        )
+        r[0] for r in pg_conn.execute("SELECT * FROM remove_member(%s, ARRAY['default'])", (ALICE,))
     ]
     assert blobs == ["a/1.bin"]
     assert _count(pg_conn, "SELECT count(*) FROM messages WHERE author_id = %s", ALICE) == 0
     assert _count(pg_conn, "SELECT count(*) FROM messages WHERE author_id = %s", BOB) == 1
-    assert _count(pg_conn, "SELECT count(*) FROM redactions WHERE reason = 'member_erasure'") == 2
+    assert _count(pg_conn, "SELECT count(*) FROM redactions") == 0
+    assert pg_conn.execute("SELECT * FROM someone_wrote").fetchall() == [(CHANNEL, 0)]
     assert _count(pg_conn, "SELECT count(*) FROM author_profiles") == 0
     assert _count(pg_conn, "SELECT count(*) FROM authors WHERE author_id = %s", ALICE) == 0
     tomb = pg_conn.execute(
@@ -169,14 +167,6 @@ def test_erase_author_destroys_key_and_keeps_others(pg_conn: Conn) -> None:
     assert tomb[0] is None
     assert tomb[1] is None
     assert tomb[2] is not None
-    assert (
-        _count(
-            pg_conn,
-            "SELECT count(*) FROM rights.erasures WHERE author_hash = %s",
-            author_hash(PEPPER, ALICE),
-        )
-        == 1
-    )
 
 
 def test_one_live_key_per_author(pg_conn: Conn) -> None:

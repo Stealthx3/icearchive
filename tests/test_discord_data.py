@@ -113,8 +113,9 @@ def test_a_reply_keeps_the_id_and_not_the_words() -> None:
             referenced_message=msg(id="7", author=user(SAM), content=OTHER),
         )
     )
-    assert (got.kind, got.reply_to_id) == ("reply", 7)
+    assert (got.kind, got.reply_to_id, got.reply_to_author_id) == ("reply", 7, SAM.id)
     assert OTHER not in str(got.payload())
+    assert "reply_to_author_id" not in got.payload()  # only asked whether they left
 
 
 def test_a_forward_keeps_nothing_of_the_other_message() -> None:

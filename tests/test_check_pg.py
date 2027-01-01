@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial
 from typing import Any
 
@@ -77,6 +76,14 @@ def truth(server: FixtureSource, channel_id: int = GENERAL) -> dict[int, object]
 
 def remove(server: FixtureSource, *ids: int, channel_id: int = GENERAL) -> None:
     server.delete(*[m for m in server.current(channel_id) if m.id in ids])
+
+
+def to_be_asked(archive: Archive) -> list[int]:
+    """The refused messages that Discord is to be asked for, one by one."""
+    rows = archive.conn.execute(
+        "SELECT message_id FROM refused_messages WHERE asked_at IS NULL ORDER BY message_id"
+    )
+    return [int(r[0]) for r in rows]
 
 
 def owed(archive: Archive, channel_id: int = GENERAL) -> bool:
@@ -407,7 +414,7 @@ def test_malformed_messages_are_there(archive: Archive, start: Runner, check: Ch
     assert [archive.read_message(mid) for mid in odd] == [
         {"withheld": True, "until_understood": True}
     ] * 3
-    assert owed(archive)  # one more check, since these were noticed in this one
+    assert not owed(archive)  # they were just asked for; the next check looks again
     again = check(server)
     assert again.channels == {GENERAL: Outcome.NOT_UNDERSTOOD}  # also if that is known already
     assert not owed(archive)  # but it must come to an end
@@ -457,7 +464,7 @@ def test_a_refusal_while_the_answer_is_on_its_way(
     server.during(server.requests + FIRST_PAGE + 1, lambda: Checks(archive).unclear(GENERAL, [6]))
     check(server)
     assert archive.outdated_messages() == {GENERAL: (6,)}
-    assert owed(archive)
+    assert to_be_asked(archive) == [6]
     check(server)
     assert archive.outdated_messages() == {}
 
@@ -569,57 +576,19 @@ def test_it_can_be_read_again_but_not_to_the_end(
 # ---------- a member acts meanwhile ----------
 
 
-def test_an_opt_out_during_a_check(archive: Archive, start: Runner, check: CheckRunner) -> None:
+@pytest.mark.parametrize("leave", [Archive.opt_out, Archive.erase])
+def test_somebody_leaves_during_a_check(
+    archive: Archive, start: Runner, check: CheckRunner, leave: Callable[[Archive, int], int]
+) -> None:
     server = make_server()
     start(server)
     server.edit(server.current(GENERAL)[4], "new words")  # Sam's
     server.post(message(7, author=SAM))
     server.short_pages = 100
-    server.during(server.requests + FIRST_PAGE, lambda: archive.opt_out(SAM.id))
-    assert check(server).channels == {GENERAL: Outcome.FINISHED}
-    assert archive.stored_ids(GENERAL) == [1, 2, 3, 4, 5, 6]
-    assert archive.read_message(5) == {"withheld": True}
-
-
-def test_an_erasure_during_a_check(archive: Archive, start: Runner, check: CheckRunner) -> None:
-    server = make_server()
-    start(server)
-    server.edit(server.current(GENERAL)[4], "new words")
-    server.post(message(7, author=SAM))
-    server.short_pages = 100
-    server.during(server.requests + FIRST_PAGE, lambda: archive.erase(SAM.id))
+    server.during(server.requests + FIRST_PAGE, lambda: leave(archive, SAM.id))
     assert check(server).channels == {GENERAL: Outcome.FINISHED}
     assert archive.stored_ids(GENERAL) == [2, 4, 6]  # Alex's
-
-
-@pytest.mark.parametrize("listed", [(GENERAL,), ()], ids=["on the list", "off the list"])
-def test_a_thread_renamed_to_words_that_are_withheld_later(
-    archive: Archive, start: Runner, check: CheckRunner, listed: tuple[int, ...]
-) -> None:
-    """During the stop a thread got its message's words as a name, and then the message's member
-    opted out and edited it. The new name must be stored before the message is compared, or it
-    looks like a rename that came after. Off the list, the backfill is what stores it later."""
-    thread = Channel(1, GUILD, "plan", "thread", GENERAL, private=False, owner_id=ROBIN.id)
-    server = make_server(GENERAL_CH, thread)
-    server.post(message(50, author=ROBIN, channel=1))
-    start(server)
-    start(server, listed)
-    assert archive.channel_name(1) == "plan"
-    first = server.current(GENERAL)[0]
-    assert first.author == SAM
-    server._channels[1] = replace(thread, name=first.content)
-    archive.opt_out(SAM.id)
-    server.edit(first, "new words")
-    # Really a channel's ID is lower than its threads', so its check comes first. Not here.
-    Checks(archive).owe([GENERAL])
-    check(server, listed)
-    start(server, listed)
-    assert archive.read_message(1) == {"withheld": True}
-    archive.opt_in(SAM.id)
-    server.edit(first, "newer words", at=datetime.now(UTC) + timedelta(minutes=1))
-    check(server, listed)
-    assert contents(archive, GENERAL)[1] == "newer words"
-    assert archive.channel_name(1) is None
+    assert archive.places(GENERAL) == [0, 2, 4, 6]
 
 
 def test_a_name_that_could_not_be_stored(
@@ -652,6 +621,35 @@ def test_a_name_that_could_not_be_stored(
     assert not owed(archive, THREAD.id)
 
 
+def test_who_left_is_forgotten_in_what_others_wrote(
+    archive: Archive, start: Runner, check: CheckRunner
+) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, content=f"thanks <@{SAM.id}>"))
+    start(server)
+    archive.opt_out(SAM.id)
+    check(server)
+    assert contents(archive, GENERAL) == {1: "thanks <@someone>"}
+    assert archive.forget_mentions() == 0  # the check did that
+
+
+@pytest.mark.parametrize("page", [1, 2, 100])
+def test_a_check_settles_who_wrote_where(
+    archive: Archive, start: Runner, check: CheckRunner, page: int
+) -> None:
+    """Sam's were 1, 3 and 5. One of them is deleted on Discord, and so is what stood between two
+    others."""
+    server = make_server()
+    start(server)
+    archive.opt_out(SAM.id)
+    assert archive.places(GENERAL) == [0, 2, 4]
+    remove(server, 1, 4)
+    server.short_pages = page
+    check(server)
+    assert archive.stored_ids(GENERAL) == [2, 6]
+    assert archive.places(GENERAL) == [2, 4]  # the record of 4 stays, and 5 came after it
+
+
 # ---------- after a restore ----------
 
 
@@ -660,6 +658,7 @@ def test_a_threads_name_after_a_restore(
     archive: Archive, start: Runner, check: CheckRunner, now: str
 ) -> None:
     server = raw_server(GENERAL_CH, THREAD)
+    server.post(message(THREAD.id))
     server.post(message(odd_id(THREAD.id, 50), author=ROBIN, channel=THREAD.id))
     start(server, (GENERAL,))
     start(server, (GENERAL,))

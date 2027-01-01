@@ -22,13 +22,38 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 A = "src/icearchive/store/archive.py"
 C = "src/icearchive/store/checks.py"
+M = "src/icearchive/store/migrations/0012_live_capture.sql"
 
 # name: (file, what stands there once, what stands there instead)
 BREAKS = {
     "deleted is stored again": (
         A,
-        "if self._removed(msg.id):\n                self._settle",
-        "if False:\n                self._settle",
+        "if self._removed(msg.id):\n            self._settle",
+        "if False:\n            self._settle",
+    ),
+    "a position nobody can place": (
+        A,
+        "and (m.author.is_bot or m.author.webhook or self._is_entry(channel_id, m.id))",
+        "",
+    ),
+    "posted in a gap, and taken": (
+        A,
+        "not row[4] or self._in_gap(channel_id, None if row[3] else row[2], created_at)",
+        "not row[4]",
+    ),
+    "a reply keeps a leaver's ID": (
+        M,
+        "    UPDATE messages SET reply_to_id = NULL WHERE reply_to_id = ANY(p_ids);\n",
+        "",
+    ),
+    "no reply is linked": (A, "            return answered.id\n", "            return None\n"),
+    "not taken, so not there": (A, "and not (last and unsure_above)", ""),
+    "nothing above was read": (A, "unsure: bool = True", "unsure: bool = False"),
+    "above is newer than the answer": (A, "else not known[0][1]", "else False"),
+    "a key whose member is missing": (
+        M,
+        "wrapped_key = NULL, author_id = NULL,",
+        "wrapped_key = NULL,",
     ),
     "no early deletion": (A, "            if not was_stored:\n", "            if False:\n"),
     "older over newer": (A, "or (row[1] is not None and msg.edited_at <= row[1])", ""),
@@ -44,30 +69,14 @@ BREAKS = {
     ),
     "refusal only if stored": (
         A,
-        "if self._takes(channel_id, mid, snowflake_time(mid)) or mid in stored:",
-        "if mid in stored:",
+        "if self._takes(channel_id, mid, snowflake_time(mid)) or stored:",
+        "if stored:",
     ),
     "written while out is taken": (
         A,
-        "or self._written_while_out(\n                msg.author.id, msg.created_at",
-        "or False and self._written_while_out(\n                msg.author.id, msg.created_at",
+        "if not admitted or self._written_before_return(msg.author.id, msg.created_at):",
+        "if not admitted:",
     ),
-    "no mark": (
-        A,
-        "if edited_at is not None and not (author.is_bot or author.webhook):",
-        "if False:",
-    ),
-    "mark lifted by anything": (
-        A,
-        "return bool(row and row[0])\n\n    def _lift_mark",
-        "return False\n\n    def _lift_mark",
-    ),
-    "mark never lifted": (
-        A,
-        "SELECT is_withheld(%s) AND NOT coalesce(",
-        "SELECT is_withheld(%s) AND NOT false AND NOT coalesce(false AND ",
-    ),
-    "name kept by a mark": (A, "if new.rowcount > 0:", "if False:"),
     "files of hidden messages": (A, "row[0] is None or row[3]:", "row[0] is None:"),
     "removed files stay": (
         A,
@@ -79,26 +88,109 @@ BREAKS = {
         'CASE WHEN deleted_at IS NULL THEN now() END, now()"',
         'CASE WHEN deleted_at IS NULL THEN now() END, NULL::timestamptz"',
     ),
-    "restore brings names back": (C, "AND c.name_hidings < h.hidings", "AND false"),
     "words taken in against a wish": (
         A,
-        " OR EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s),",
-        " OR (false AND EXISTS (SELECT 1 FROM rights.opt_outs WHERE author_hash = %s)),",
+        '            " AND returned_at IS NULL),"\n            " (SELECT count(*) FROM keystore',
+        '            " AND returned_at IS NULL AND false),"\n'
+        '            " (SELECT count(*) FROM keystore',
     ),
-    "a name beside words nobody understands": (
-        A,
-        "AND NOT c.name_hidden AND NOT is_hidden(c.channel_id)",
-        "AND NOT c.name_hidden",
-    ),
+    "a name beside words nobody understands": (A, ' AND NOT is_hidden(c.channel_id)"', '"'),
     "a restored name before its check": (
         A,
         '" AND NOT is_unchecked(c.channel_id) WHERE c.channel_id = %s"',
         '" WHERE c.channel_id = %s"',
     ),
-    "a name hidden for ever": (
+    "answers never lag": (
         A,
-        "name_hidden = c.name_hidden AND NOT %s",
-        "name_hidden = c.name_hidden AND (NOT %s OR true)",
+        "return None if read_at is None else read_at - self.answers_lag",
+        "return read_at",
+    ),
+    "new messages off the list": (
+        A,
+        "            not row[4] or self._in_gap(",
+        "            self._in_gap(",
+    ),
+    "deleted on request, and restored": (
+        C,
+        "JOIN messages USING (message_id) ORDER BY message_id",
+        "JOIN messages USING (message_id) WHERE false",
+    ),
+    "leaving hides nothing": (
+        A,
+        "            paths = self._remove_member(author_id)\n",
+        "            paths: list[str] = []\n",
+    ),
+    "a placeholder is missing": (
+        M,
+        "        WHERE g.said OR EXISTS (",
+        "        WHERE false OR EXISTS (",
+    ),
+    "the entry above is gone, a little further up": (
+        A,
+        "above_is_gone = edge.above is not None and",
+        "above_is_gone = edge.above == edge.before is not None and",
+    ),
+    "what it hung on is gone": (
+        M,
+        "    DELETE FROM someone_wrote w USING",
+        "    DELETE FROM someone_wrote w USING (SELECT WHERE false) AS never,",
+    ),
+    "no placeholder from an event": (
+        A,
+        "                if read_at is None:\n"
+        "                    self._place(msg.channel_id, [msg])\n",
+        "",
+    ),
+    "no placeholder from a page": (A, "            if inside & theirs or (", "            if ("),
+    "a late message moves nothing": (
+        A,
+        "                not_there.append(entry)\n",
+        "                pass\n",
+    ),
+    "an old answer takes a placeholder away": (A, "bool(r[1]) or int(r[0]) in read", "True"),
+    "carried over to no page": (A, "or (last and someone_above):", "or False:"),
+    "the place to go on is gone": (
+        A,
+        "edge.someone or (above_is_gone and not at_entry)",
+        "edge.someone",
+    ),
+    "it stays at the beginning": (
+        A,
+        "elif stretch.first_time and someone_above and known and not unsure_below:",
+        "elif False:",
+    ),
+    "an old cursor keeps their ID": (
+        M,
+        "UPDATE capture_cursors SET oldest_message_id = entry_after(channel_id,"
+        " oldest_message_id)\n"
+        "        WHERE",
+        "UPDATE capture_cursors SET oldest_message_id = entry_after(channel_id,"
+        " oldest_message_id)\n"
+        "        WHERE false AND",
+    ),
+    "back after an erasure": (
+        A,
+        " AND NOT for_good AND returned_at IS NULL",
+        " AND returned_at IS NULL",
+    ),
+    "the return by another clock": (
+        A,
+        "SET returned_at = coalesce(%s, now())",
+        "SET returned_at = coalesce(%s - interval '1 year', now())",
+    ),
+    "a restore brings them back": (C, "        a.remove_who_left()\n", ""),
+    "a thread's name stays": (
+        M,
+        "    UPDATE channels c SET sealed_name = NULL, name_key_id = NULL\n"
+        "        WHERE c.channel_id = OLD.message_id",
+        "    UPDATE channels c SET sealed_name = NULL, name_key_id = NULL\n"
+        "        WHERE false AND c.channel_id = OLD.message_id",
+    ),
+    "a name without the first message": (A, "if not parent[2] or expired", "if expired"),
+    "the name of whoever left": (
+        A,
+        "                or self._written_before_return(author.id, started)\n",
+        "",
     ),
 }
 

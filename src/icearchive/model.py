@@ -56,6 +56,8 @@ BLANK_BY_NATURE = frozenset(
         "user_join",
     }
 )
+# Kinds that a person writes. Only for these is there a placeholder once their author has left.
+SAID = frozenset({"default", "reply"})
 # What a message can hold that the archive doesn't keep. A book names it in its place.
 FORWARD, POLL, STICKER, BUTTONS = "forwarded message", "poll", "sticker", "buttons"
 # Discord leaves these out without the message content intent; where one is, the intent was there.
@@ -84,6 +86,7 @@ class Message:
     content: str = field(default="", repr=False)
     kind: str = "default"
     reply_to_id: int | None = None
+    reply_to_author_id: int | None = None  # whose message that is, if Discord says so; not stored
     pinned: bool = False
     edited_at: datetime | None = None
     embeds: tuple[dict[str, Any], ...] = field(default=(), repr=False)

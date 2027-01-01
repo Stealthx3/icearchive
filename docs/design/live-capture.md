@@ -24,12 +24,9 @@ and backfill is needed:**
 | whose wish counts | the opt-out or erasure in the store at the moment of the write, not of the event | built |
 | the text | Discord's later edit time. An equal one changes nothing | built |
 | whether a refused message can be shown again | the time read (section 3). An event never does it | built, without the margin |
-| a thread's name | how often it was hidden (section 5) | **new** |
+| a thread's name | whether the message it was started from is stored ([leaving](leaving.md), section 4) | built |
 
-**The one exception** the review found: a page with old words is on its way, the member opts out, edits, and opts in again
-before the page is written. Nothing would know of the edit. So when an edit is refused for its member's wish, and the
-message isn't stored but was written outside every opt-out, **its ID is noted as refused**: the page then stores it hidden.
-Never for an erased member.
+Somebody who left is refused by the time a message was written, so a page that was on its way changes nothing.
 
 ## 2. Every event
 
@@ -37,8 +34,8 @@ Never for an erased member.
 | --- | --- |
 | **New message** | `save_message`. The store itself refuses one that isn't stored yet if its channel isn't on the list, in the same write, beside the rule for gaps |
 | **Edit** | also `save_message`: it is judged by when the message was written, so list, gap, opt-out and retention count. `save_edit` and `early_edits` know none of that, and go. This needs an event that **holds the whole message**. Until the test server confirms it, or when one doesn't, only the ID is noted, and the reader asks |
-| **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers, and notes of the exception above, expire between two pages and only while no older event waits, so none ends while something older is on its way. An event that has waited longer than an hour* (the longest pause) doesn't hold them back for ever: it counts as a stop, and what waits is turned into the two sets of section 4 |
-| **Blank message**, without proof that the content could be seen | `save_message` first, so that an opted-out member's edit still sets its mark; then as one nobody understands |
+| **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers expire between two pages and only while no older event waits, so none ends while something older is on its way. An event that has waited longer than an hour* (the longest pause) doesn't hold them back for ever: it counts as a stop, and what waits is turned into the two sets of section 4 |
+| **Blank message**, without proof that the content could be seen | `save_message`, then as one nobody understands. |
 | **Channel or thread deleted** | the reader confirms it as today. If it can't, it tries again with the next list |
 | **Channel, thread or permission changed**, or an unknown channel | the content is dropped, and the list is read again. A channel is **saved first, then read**, so nothing dropped is missed. IDs seen and not chosen are remembered until the next list, so a private thread doesn't cause a new one with every message |
 | **`Gap`** | every channel owes a check. Every channel on the list is caught up first, empty ones too |
@@ -74,7 +71,7 @@ An edit that was understood needs none of this: a stale page has the older edit 
 message again. While the database is gone, the queue waits in its order.
 
 What waits is bounded: 10,000 events* or 64 MB* of text. When it is full, **only the texts are dropped**. Two sets stay:
-IDs of deleted messages, and IDs of edited ones (with their member, so that nothing is noted for an erased one). They are
+IDs of deleted messages, and IDs of edited ones (with their member, so that nothing is noted for somebody who left). They are
 written before any later event: **deletions, then hidden IDs, then a `Gap`**, which brings back new messages. The sets are
 bounded, too, at 1,000,000 IDs*. Beyond that they are dropped, the `Gap` stays, and `status` says so loudly.
 
@@ -82,28 +79,15 @@ The connection to Discord is never held up.
 
 ## 5. Thread names
 
-The count of hidings that exists (`name_hidings`) decides; no clock does.
-
-1. **Every** new mark on the message hides its thread's name, **removes the stored one**, and raises the count. So does
-   every further refused edit that changes the words while the mark stands: somebody may have named the thread after the
-   words it replaced. It counts for names read before it; a name given in between is hidden, too. The same version read
-   again isn't a further edit. (Today only a name that wasn't hidden yet is counted.)
-2. The reader notes every thread's count before it asks for the list, and hands it over with the name. If the count is
-   higher by then, the name is ignored.
-3. A hidden thread without a stored name takes the name and stays hidden. A hidden one with **another** name stored shows
-   the new one.
-4. A thread that is new to the store while its message is marked, or that `rights.hidden_names` knows, begins hidden and
-   without a name.
-
-So one reading after the mark is never enough to call it a rename. `restored()` works this way already.
+A name is stored only while the message the thread was started from is, or for a post in a forum:
+[leaving](leaving.md), section 4. This replaces counting how often a name was hidden.
 
 ## 6. A member's wish while an event waits
 
 | Between arrival and write | Result |
 | --- | --- |
-| opt-out | not stored, also if it was written before. If it was an edit of a stored message, the old words are hidden |
-| opt-out and opt-in again | stored if neither writing nor edit time lies in between; else as above |
-| erasure | not stored, and nothing is noted |
+| opt-out or erasure | not stored, also if it was written before. A new message leaves a placeholder ([leaving](leaving.md)) |
+| opt-out and opt-in again | stored only if the message was written after the return, by Discord's time; an edit changes nothing about that |
 | taken off the list | nothing new is stored; edits and deletions of stored messages still count |
 
 **Deleted on request,** by a member or a moderator, while the message is still on Discord: its ID goes on a list in
@@ -134,7 +118,7 @@ took: at least 10 minutes* and at most 1 hour* for a check, at least 1 minute* f
 | Every | What |
 | --- | --- |
 | hour* | channel list (names, and `listed_at`, so a gap never reaches back further); `sweep`; `finish_deleted_channels`; `expire_early` |
-| day* | `apply_retention`; `sweep_orphans`; `expire_marks` with `[backups] archive_days` |
+| day* | `apply_retention`; `sweep_orphans`; `forget_mentions` |
 | 7 days | the routine check, and catching up before it |
 
 If Discord gives all active threads in one request, that is enough for events and every hour. The whole list, archived
@@ -146,7 +130,11 @@ meanwhile, and Discord reports no gap for it.
 **Cursors:** events never move them. Catching up reads again what events have stored, which costs little beside the check.
 
 **Stop:** receive nothing more, finish the write in progress, turn what still waits into the two sets of section 4 and write
-them, for a few seconds* at most. After a crash the next start owes every check.
+them, for a few seconds* at most. Renew `listed_at` once more, so that a gap begins at the stop, and after a crash at most an
+hour* early. After a crash the next start owes every check.
+
+**The admins' list changes only with a start, and no event outlives one:** only the IDs in those two sets do, and Discord is
+asked for these messages anew. The judge relies on both ([leaving](leaving.md), section 7).
 
 ## 8. Limits
 
@@ -155,15 +143,14 @@ them, for a few seconds* at most. After a crash the next start owes every check.
 - If the bot loses a channel and gets it back between two lists, nothing notices. The routine check finds what was deleted,
   within 7 days.
 - An edit that changes no edit time isn't seen.
-- **A thread's name can still show hidden words** in two cases, both accepted: its message was marked and the mark lifted
-  again before the thread was first saved; or somebody renames it to the old words after the mark.
-- A thread renamed once, before the first list after the mark, stays without a name until its next rename.
+- A thread's name can show its first message's old words after that message was edited, until it is renamed.
 
 ## 9. What the test server has to answer
 
 The new questions are in its [checklist](../owner/test-server.md#5-what-the-session-checks-first). The design depends on
 these: does an edit's event hold the whole message; how long do answers lag behind events; what arrives when the bot loses
-a channel and gets it back; can all active threads be had in one request.
+a channel and gets it back; can all active threads be had in one request; does the edit time move only when a message's
+words are edited, not with link previews, pins or flags.
 
 ## 10. How it is built and tested
 
@@ -175,8 +162,8 @@ deletion on request, markers that expire.
 - **After every commit:** nothing is shown that the model forbids.
 - **At the end, without any check:** after the events, and after asking for what was noted, everything is there whose newest
   version was let in. Only then the channels are read: that would repair a lost event, like a check, and hide the mistake.
-- **At the end:** no refusal is left without a reason, and a name is shown after two readings that differ. Hidden for ever
-  is a mistake, too.
+- **At the end:** no refusal is left without a reason, a name that may be shown is, and placeholders stand where they must
+  ([leaving](leaving.md), section 6). Hidden for ever is a mistake, too.
 - **One fixed scenario per rule** as well, each broken on purpose once: seeds don't say which rule they cover.
 
 Every later part has to pass the same test, with its own steps added:
@@ -185,4 +172,10 @@ Every later part has to pass the same test, with its own steps added:
    `save_edit` and `early_edits` go.
 2. The writer: a full queue, a database that is gone, a stop at any point.
 3. The reader's order, the pause and the jobs: a flood of malformed events, with a limit on requests.
-4. Start and stop: a start while Discord is out.
+4. Start and stop:
+   - a start while Discord is out;
+   - a run over several days, and then a channel is taken off the list: the gap begins at the stop, or after a crash at the
+     last hourly list;
+   - after that the channel is put back, and a backup is restored that lacks the messages of those days: the check brings back
+     all that were posted before the gap;
+   - the list changes only with a start, and no event outlives one.

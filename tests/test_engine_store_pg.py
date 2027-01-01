@@ -30,8 +30,20 @@ from icearchive.store.archive import (
     SweepRefusedError,
 )
 from tests.breaking_proxy import BreakingProxy
-from tests.pg import KEYRING, PAYLOAD, Conn, blob_files, blocked, count, in_thread
-from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, ROBIN, SAM, T0, image, message
+from tests.pg import KEYRING, Conn, blob_files, blocked, count, in_thread
+from tests.synthetic import (
+    ALEX,
+    BOT,
+    GENERAL,
+    GUILD,
+    MEDIA,
+    ROBIN,
+    SAM,
+    T0,
+    edited_at,
+    image,
+    message,
+)
 
 pytestmark = pytest.mark.pg
 THREAD = Channel(
@@ -49,6 +61,12 @@ def know(archive: Archive, *members: Author) -> None:
     """Make members known as people, as their first stored item does."""
     for member in members:
         assert archive.save_profile(member, T0)
+
+
+def start_thread(archive: Archive, *threads: int) -> None:
+    """Store the message a thread was started from. Without it, a thread has no name."""
+    for thread in threads:
+        assert archive.save_message(message(thread), "live")
 
 
 def dump(conn: Conn) -> str:
@@ -70,6 +88,7 @@ def make_old(path: Path) -> None:
 
 def test_thread_name_is_sealed(archive: Archive, pg_conn: Conn) -> None:
     know(archive, ROBIN)
+    start_thread(archive, THREAD.id)
     archive.save_channel(THREAD, archived=True)
     assert "private title" not in dump(pg_conn)
     assert archive.channel_name(THREAD.id) == THREAD.name
@@ -80,7 +99,9 @@ def test_thread_name_is_sealed(archive: Archive, pg_conn: Conn) -> None:
 
 def test_thread_name_goes_with_its_owner(archive: Archive, pg_conn: Conn) -> None:
     know(archive, ROBIN)
+    start_thread(archive, THREAD.id)
     archive.save_channel(THREAD)
+    assert archive.channel_name(THREAD.id) is not None
     archive.erase(ROBIN.id)
     assert archive.channel_name(THREAD.id) is None
     row = pg_conn.execute(
@@ -97,6 +118,7 @@ def test_thread_name_left_out_when_the_owner_is_unknown_or_opted_out(
     archive: Archive, pg_conn: Conn
 ) -> None:
     know(archive, SAM)
+    start_thread(archive, THREAD.id, THREAD.id + 1)
     archive.save_channel(replace(THREAD, owner_id=None))
     assert archive.channel_name(THREAD.id) is None
     archive.opt_out(SAM.id)
@@ -113,6 +135,7 @@ def test_database_refuses_a_thread_name_in_clear(archive: Archive, pg_conn: Conn
             (GUILD,),
         )
     know(archive, ROBIN)
+    start_thread(archive, THREAD.id)
     archive.save_channel(THREAD)
     with pytest.raises(psycopg.errors.CheckViolation):
         pg_conn.execute(
@@ -124,6 +147,7 @@ def test_database_refuses_a_thread_name_in_clear(archive: Archive, pg_conn: Conn
 
 def test_no_name_until_the_starter_is_known_as_a_person(archive: Archive) -> None:
     """A ticket bot's thread "help-sam" is about Sam, and would outlive Sam's erasure."""
+    start_thread(archive, THREAD.id, THREAD.id + 1)
     archive.save_channel(replace(THREAD, name="help-sam", owner_id=BOT.id))
     assert archive.channel_name(THREAD.id) is None
     other = replace(THREAD, id=THREAD.id + 1)
@@ -137,12 +161,14 @@ def test_no_name_until_the_starter_is_known_as_a_person(archive: Archive) -> Non
 def test_captured_bots_still_name_no_thread(archive: Archive) -> None:
     archive.policy = CapturePolicy(capture_bots=True)
     archive.save_message(message(1, author=BOT), "live")
+    start_thread(archive, THREAD.id)
     archive.save_channel(replace(THREAD, name="help-sam", owner_id=BOT.id))
     assert archive.channel_name(THREAD.id) is None
 
 
 def test_thread_names_and_descriptions_hold_no_member_id(archive: Archive, pg_conn: Conn) -> None:
     know(archive, ROBIN)
+    start_thread(archive, THREAD.id)
     archive.save_channel(replace(THREAD, name=f"for <@{SAM.id}>"))
     assert archive.channel_name(THREAD.id) == f"for <@~{KEYRING.mention(SAM.id)}>"
     pic = replace(image(5001), description=f"drawn by <@!{SAM.id}>")
@@ -159,6 +185,7 @@ def test_unlisted_private_thread_leaves_no_name_or_owner(
     archive: Archive, pg_conn: Conn, private: bool | None
 ) -> None:
     know(archive, ROBIN)
+    start_thread(archive, THREAD.id)
     thread = replace(THREAD, private=private)
 
     def owner() -> object:
@@ -254,8 +281,8 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: a.attach_file(1, 5001, b"D" * 1024),
         lambda a: a.read_attachment(5001) == b"D" * 1024 and len(blob_files(a.blobs.root)) == 1,
     ),
-    "save_edit": (
-        lambda a: a.save_edit(1, ALEX, T0 + timedelta(hours=1), PAYLOAD),
+    "save_message, edited": (
+        lambda a: a.save_message(edited_at(T0 + timedelta(hours=1)), "live"),
         lambda a: (a.read_message(1) or {})["content"] == "edited" and a.revisions(1) == 1,
     ),
     "delete_message": (
@@ -263,6 +290,13 @@ REPEATED: dict[str, tuple[Callable[[Archive], object], Callable[[Archive], objec
         lambda a: (
             count(a.conn, "SELECT count(*) FROM redactions") == 1
             and count(a.conn, "SELECT count(*) FROM early_deletions") == 0
+        ),
+    ),
+    "delete_on_request": (
+        lambda a: a.delete_on_request(1, "member_request"),
+        lambda a: (
+            a.read_message(1) is None
+            and count(a.conn, "SELECT count(*) FROM rights.deleted_messages") == 1
         ),
     ),
     "save_profile": (
@@ -304,6 +338,8 @@ def test_every_write_can_be_repeated_after_an_unknown_commit(
     msg, data = with_file(1, 5001)
     archive.save_message(msg, "live", None if name == "attach_file" else data)
     archive.opt_out(ROBIN.id)
+    if name == "save_channel":
+        start_thread(archive, THREAD.id)
     if name == "save_channel, back on the list":
         general = Channel(GENERAL, GUILD, "general")
         archive.save_channel(general, True, Listing(T0 - timedelta(days=1), True))
@@ -340,7 +376,7 @@ def test_later_commits_of_a_long_removal_can_be_unknown_too(
 ) -> None:
     """Both take several transactions; any of their first five commits may go unreported."""
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     for mid in (1, 2, 3):
         msg, data = with_file(mid, 5000 + mid)
         archive.save_message(msg, "live", data)
@@ -413,7 +449,7 @@ def test_newer_version_replaces_the_text(archive: Archive, tmp_path: Path) -> No
 
 def test_same_or_older_version_changes_nothing(archive: Archive) -> None:
     archive.save_message(message(1, content="posted"), "live")
-    archive.save_edit(1, ALEX, T0 + timedelta(hours=2), PAYLOAD)
+    archive.save_message(edited_at(T0 + timedelta(hours=2)), "live")
     for when in (None, T0 + timedelta(hours=1), T0 + timedelta(hours=2)):
         assert not archive.save_message(
             replace(message(1, content="stale page"), edited_at=when), "backfill"
@@ -426,15 +462,12 @@ def test_same_or_older_version_changes_nothing(archive: Archive) -> None:
 # ---------- expiry, timeouts, sweeps, key caches ----------
 
 
-def test_early_markers_and_edits_expire(archive: Archive, pg_conn: Conn) -> None:
+def test_early_markers_expire(archive: Archive, pg_conn: Conn) -> None:
     archive.delete_message(1, GENERAL)
-    archive.save_edit(2, ALEX, T0, PAYLOAD)
     assert archive.expire_early() == 0
     pg_conn.execute("UPDATE early_deletions SET seen_at = now() - interval '25 hours'")
-    pg_conn.execute("UPDATE early_edits SET seen_at = now() - interval '25 hours'")
     archive.delete_message(3, GENERAL)
-    assert archive.expire_early() == 2
-    assert count(pg_conn, "SELECT count(*) FROM early_edits") == 0
+    assert archive.expire_early() == 1
     assert not archive.save_message(message(3), "backfill")  # the fresh marker still works
 
 
@@ -532,14 +565,15 @@ def test_erasure_and_deletion_of_the_same_message_do_not_deadlock(
         second.delete_message(1, GENERAL)  # … and goes on while the erasure runs or waits
     t.join(5)
     assert out == [0]
-    assert count(pg_conn, "SELECT count(*) FROM redactions") == 2
+    assert archive.stored_ids(GENERAL) == []
+    assert count(pg_conn, "SELECT count(*) FROM redactions") <= 1  # if the deletion was first
 
 
 def test_retention_in_batches(
     archive: Archive, pg_conn: Conn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(Channel(MEDIA, GUILD, "media"))
+    archive.save_channel(Channel(MEDIA, GUILD, "media"), True)
     now = T0 + timedelta(days=100)
     for mid in range(1, 6):
         archive.save_message(replace(message(mid), created_at=now - timedelta(days=40)), "live")
@@ -560,24 +594,25 @@ def test_deleted_channel_goes_with_its_threads(
     archive: Archive, pg_conn: Conn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(Channel(MEDIA, GUILD, "media", parent_id=GENERAL))  # not a thread
+    archive.save_channel(Channel(MEDIA, GUILD, "media", parent_id=GENERAL), True)  # not a thread
     know(archive, ROBIN)
-    archive.save_channel(THREAD)
+    start_thread(archive, THREAD.id)
+    archive.save_channel(THREAD, True)
     assert archive.channel_name(THREAD.id) is not None
     for mid in (1, 2, 3):
         archive.save_message(message(mid), "live")
     archive.save_message(*_live(4, 5001))
     archive.save_message(message(5, channel=THREAD.id), "live")
     archive.save_message(message(6, channel=MEDIA), "live")
-    assert archive.redact_channel(GENERAL) == 5
+    assert archive.redact_channel(GENERAL) == 6
     assert archive.stored_ids(MEDIA) == [6]
-    assert count(pg_conn, "SELECT count(*) FROM redactions") == 5
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == 6
     assert archive.channel_name(THREAD.id) is None
     assert blob_files(tmp_path / "blobs") == []
     # A page that was on its way, and a late sighting of the thread, bring nothing back.
     assert not archive.save_message(message(7), "backfill")
     assert not archive.save_message(message(8, channel=THREAD.id), "backfill")
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     assert archive.channel_name(THREAD.id) is None
     assert archive.redact_channel(GENERAL) == 0
 
@@ -639,7 +674,7 @@ def test_interrupted_channel_deletion_is_finished(
 ) -> None:
     """The process stopped between two batches; the next one starts up."""
     monkeypatch.setattr(store, "_BATCH", 2)
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     for mid in range(1, 6):
         archive.save_message(message(mid), "live")
     archive.save_message(message(6, channel=THREAD.id), "live")
@@ -658,31 +693,19 @@ def test_interrupted_channel_deletion_is_finished(
 
 def test_retention_covers_threads_and_their_names(archive: Archive, pg_conn: Conn) -> None:
     know(archive, ROBIN)
-    archive.save_channel(THREAD)
+    start_thread(archive, THREAD.id)
+    archive.save_channel(THREAD, True)
+    assert archive.channel_name(THREAD.id) is not None
     now = T0 + timedelta(days=100)  # THREAD's ID is from years earlier
     for mid, days in ((1, 40), (2, 5)):
         old = replace(message(mid, channel=THREAD.id), created_at=now - timedelta(days=days))
         archive.save_message(old, "live")
     pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
-    assert archive.apply_retention(now) == 1
+    assert archive.apply_retention(now) == 2  # and the message it was started from
     assert archive.stored_ids(THREAD.id) == [2]
     assert archive.channel_name(THREAD.id) is None
-    archive.save_channel(THREAD)  # listed again: the old name stays away
+    archive.save_channel(THREAD, True)  # listed again: the old name stays away
     assert archive.channel_name(THREAD.id) is None
-
-
-def test_an_erasures_redactions_show_only_the_day(archive: Archive, pg_conn: Conn) -> None:
-    archive.save_message(message(1), "live")
-    archive.save_message(message(2, author=SAM), "live")
-    archive.erase(ALEX.id)
-    archive.delete_message(2, GENERAL)
-    rows: dict[int, bool] = dict(
-        pg_conn.execute(
-            "SELECT message_id, redacted_at = date_trunc('day', redacted_at, 'UTC')"
-            " AND redacted_at <= now() AND redacted_at > now() - interval '1 day' FROM redactions"
-        ).fetchall()
-    )
-    assert rows == {1: True, 2: False}
 
 
 def test_saving_a_thread_does_not_wait_for_its_readers(archive: Archive, second: Archive) -> None:
@@ -708,7 +731,7 @@ def test_unknown_channels_are_reported(archive: Archive) -> None:
 def test_message_of_a_channel_not_stored_yet(archive: Archive) -> None:
     with pytest.raises(ChannelNotStoredError):
         archive.save_message(message(1, channel=MEDIA), "live")
-    archive.save_channel(Channel(MEDIA, GUILD, "media"))
+    archive.save_channel(Channel(MEDIA, GUILD, "media"), True)
     assert archive.save_message(message(1, channel=MEDIA), "live")
 
 
@@ -717,7 +740,8 @@ def test_message_of_a_channel_not_stored_yet(archive: Archive) -> None:
 def test_a_batch_and_an_erasure_at_the_same_time(
     archive: Archive, second: Archive, pg_conn: Conn, batch: str, first: str
 ) -> None:
-    """Whichever comes first, the other waits, and both finish with every message gone once."""
+    """Whichever comes first, the other waits, and both finish with every message gone once. Who
+    leaves first leaves no record."""
     now = T0 + timedelta(days=100)
     for mid, author in ((1, ALEX), (2, SAM), (3, ALEX), (4, SAM)):
         archive.save_message(message(mid, author=author), "live")
@@ -737,7 +761,7 @@ def test_a_batch_and_an_erasure_at_the_same_time(
     t.join(8)
     assert len(out) == 1, "it must finish, without an error"
     assert archive.stored_ids(GENERAL) == []
-    assert count(pg_conn, "SELECT count(*) FROM redactions") == 4
+    assert count(pg_conn, "SELECT count(*) FROM redactions") == (2 if first == "erasure" else 4)
     assert archive.is_excluded(ALEX.id)
 
 
@@ -770,7 +794,7 @@ def test_messages_past_the_retention_are_not_stored(
     archive: Archive, pg_conn: Conn, where: int
 ) -> None:
     """A backfill doesn't write what the next retention run removes."""
-    archive.save_channel(THREAD)
+    archive.save_channel(THREAD, True)
     pg_conn.execute("UPDATE channels SET retention_days = 30 WHERE channel_id = %s", (GENERAL,))
     now = datetime.now(UTC)
     old = replace(message(1, channel=where), created_at=now - timedelta(days=31))

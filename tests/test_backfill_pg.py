@@ -145,6 +145,7 @@ def test_empty_channel_then_its_first_message(archive: Archive, start: Runner) -
 
 def test_threads_and_the_names_of_known_starters(archive: Archive, start: Runner) -> None:
     server = make_server(GENERAL_CH, THREAD)
+    server.post(message(THREAD.id))  # the message the thread was started from
     server.post(message(20, author=ROBIN, channel=THREAD.id))
     start(server)
     assert_complete(archive, server, THREAD.id)
@@ -207,7 +208,7 @@ def test_edited_before_its_page_is_stored(archive: Archive, start: Runner) -> No
     def meanwhile() -> None:
         new = server.edit(msg, "the new words")
         assert new.edited_at is not None
-        archive.save_edit(msg.id, msg.author, new.edited_at, new.payload(), set())
+        archive.save_message(new, "live")
 
     server.during(FIRST_PAGE, meanwhile)
     start(server)
@@ -222,7 +223,7 @@ def test_edited_and_deleted_before_its_page_is_stored(archive: Archive, start: R
     def meanwhile() -> None:
         new = server.edit(msg, "the last words")
         assert new.edited_at is not None
-        archive.save_edit(msg.id, msg.author, new.edited_at, new.payload(), set())
+        archive.save_message(new, "live")
         server.delete(new)
         archive.delete_message(msg.id, GENERAL)
 
@@ -240,7 +241,8 @@ def test_opt_out_in_the_middle(archive: Archive, start: Runner) -> None:
     # Each message of the first page (6 and 5) also asks for its file: requests 5 and 6.
     server.during(6, lambda: archive.opt_out(SAM.id))
     start(server)
-    assert archive.stored_ids(GENERAL) == [2, 4, 5, 6]  # 5 was SAM's, from before the opt-out
+    assert archive.stored_ids(GENERAL) == [2, 4, 6]  # 5 was SAM's, and stored before
+    assert archive.places(GENERAL) == [0, 2, 4]
     assert "file 5003" not in server.log
     assert "file 5001" not in server.log
 
@@ -250,6 +252,7 @@ def test_erasure_in_the_middle(archive: Archive, start: Runner, pg_conn: Conn) -
     server.during(FIRST_PAGE + 1, lambda: archive.erase(SAM.id))
     start(server)
     assert archive.stored_ids(GENERAL) == [2, 4, 6]
+    assert archive.places(GENERAL) == [0, 2, 4]
     assert count(pg_conn, "SELECT count(*) FROM authors WHERE author_id = %s", SAM.id) == 0
     assert archive.read_profile(SAM.id) is None
 
@@ -803,20 +806,20 @@ def test_a_channel_back_on_the_list_starts_from_that_moment(
     assert archive.stored_ids(late.id) == [33]
 
 
-def test_words_from_an_opt_out_are_never_read(archive: Archive, start: Runner) -> None:
-    server = make_server(messages=1)
+def test_words_from_before_a_return_are_never_read(archive: Archive, start: Runner) -> None:
+    server = make_server(messages=0)
+    server.post(message(1, author=ALEX))
     start(server)
+    back = T0 + timedelta(days=9)
     archive.opt_out(SAM.id)
-    archive.opt_in(SAM.id)
-    (row,) = archive.conn.execute(
-        "SELECT opted_out_at, opted_in_at FROM rights.opt_out_periods"
-    ).fetchall()
-    before, during, after = row[0] - timedelta(hours=1), row[0], row[1] + timedelta(hours=1)
-    for mid, when in ((2, before), (3, during), (4, after)):
+    archive.opt_in(SAM.id, back)
+    during = back - timedelta(hours=1)
+    for mid, when in ((2, during), (3, back), (4, back + timedelta(seconds=1))):
         server.post(replace(message(mid, author=SAM), created_at=when))
     server.post(replace(message(5, author=ALEX), created_at=during))
     start(server)
-    assert archive.stored_ids(GENERAL) == [1, 2, 4, 5]
+    assert archive.stored_ids(GENERAL) == [1, 4, 5]
+    assert archive.places(GENERAL) == [1]
 
 
 def _outage(server: FixtureSource, request: int) -> None:
@@ -993,40 +996,12 @@ def test_a_public_thread_stays_listed_while_its_channel_is_unseen(
     assert archive.stored_ids(THREAD.id) == [7, 25]
 
 
-def _was_out(conn: Conn, member: int, start: datetime, end: datetime) -> None:
-    conn.execute(
-        "INSERT INTO rights.opt_out_periods (author_hash, opted_out_at, opted_in_at)"
-        " VALUES (%s, %s, %s)",
-        (KEYRING.author_hash(member), start, end),
-    )
-
-
-def test_an_edit_made_during_an_opt_out_is_never_stored(
-    archive: Archive, start: Runner, pg_conn: Conn
-) -> None:
-    server = make_server(messages=0)
-    stored = server.post(message(1, author=SAM, content="from before"))
-    archive.save_message(stored, "live")
-    unread = server.post(message(2, author=SAM, content="from before"))
-    minute = timedelta(minutes=1)
-    _was_out(pg_conn, SAM.id, T0 + 60 * minute, T0 + 120 * minute)
-    for msg in (stored, unread):
-        server.edit(msg, "words from the opt-out", at=T0 + 90 * minute)
-    start(server)
-    assert contents(archive, GENERAL) == {1: None}  # withheld: see test_withheld_pg
-    new = server.edit(stored, "arrived late", at=T0 + 100 * minute)
-    assert new.edited_at is not None
-    assert not archive.save_edit(1, SAM, new.edited_at, new.payload(), set())
-    assert count(pg_conn, "SELECT count(*) FROM message_revisions") == 1
-
-
-def test_a_thread_started_during_an_opt_out_has_no_name(
-    archive: Archive, start: Runner, pg_conn: Conn
-) -> None:
+def test_a_thread_started_during_an_opt_out_has_no_name(archive: Archive, start: Runner) -> None:
     server = make_server(GENERAL_CH, THREAD)
+    server.post(message(THREAD.id))
     server.post(message(7, author=ROBIN, channel=THREAD.id))
-    started = snowflake_time(THREAD.id)
-    _was_out(pg_conn, ROBIN.id, started - timedelta(hours=1), started + timedelta(hours=1))
+    archive.opt_out(ROBIN.id)
+    archive.opt_in(ROBIN.id, snowflake_time(THREAD.id) + timedelta(hours=1))
     start(server)
     assert archive.stored_ids(THREAD.id) == [7]  # written later
     assert archive.channel_name(THREAD.id) is None
@@ -1069,9 +1044,9 @@ def test_intent_lost_in_the_middle_deletes_nothing(
     assert archive.file_counts() == {"waiting": 1}
     blank = replace(msg, content="", attachments=(), edited_at=T0 + timedelta(days=1))
     assert blank.edited_at is not None
-    assert not archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set())
+    assert not archive.save_message(blank, "live")
     assert not archive.save_message(message(2, content=""), "live")
-    assert archive.save_edit(1, ALEX, blank.edited_at, blank.payload(), set(), content_known=True)
+    assert archive.save_message(blank, "live", content_known=True)
     assert contents(archive, GENERAL) == {1: ""}
 
 
@@ -1122,7 +1097,7 @@ def test_an_edit_that_leaves_only_a_poll(archive: Archive, start: Runner) -> Non
     new = replace(message(1, content=""), left_out=("poll",), edited_at=T0 + timedelta(days=1))
     assert new.edited_at is not None
     assert not new.is_blank
-    assert archive.save_edit(1, new.author, new.edited_at, new.payload(), set())
+    assert archive.save_message(new, "live")
     assert (archive.read_message(1) or {}).get("content") == ""
 
 
@@ -1465,6 +1440,7 @@ def test_an_unseen_channel_can_be_taken_off_the_list(
     archive: Archive, start: Runner, pg_conn: Conn
 ) -> None:
     server = make_server(GENERAL_CH, THREAD)
+    server.post(message(THREAD.id))
     server.post(message(20, author=ROBIN, channel=THREAD.id))
     start(server)
     for channel in (GENERAL, THREAD.id):
@@ -1482,11 +1458,12 @@ def test_a_listed_thread_keeps_its_name_while_its_channel_is_unseen(
     archive: Archive, start: Runner
 ) -> None:
     server = FixtureSource(Guild(GUILD, "Example Server"), [MEDIA_CH, PRIVATE])
+    server.post(message(PRIVATE.id, channel=MEDIA))
     server.post(message(2, author=ROBIN, channel=PRIVATE.id))
-    start(server, [PRIVATE.id])
+    start(server, [MEDIA, PRIVATE.id])
     assert archive.channel_name(PRIVATE.id) == "a circle"
     server.lose_access(MEDIA)
-    assert start(server, [PRIVATE.id]).missing == (PRIVATE.id,)
+    assert set(start(server, [MEDIA, PRIVATE.id]).missing) == {MEDIA, PRIVATE.id}
     assert archive.channel_name(PRIVATE.id) == "a circle"
 
 
@@ -1519,6 +1496,7 @@ LISTED = (GENERAL, PRIVATE.id)
 def _busy_server() -> FixtureSource:
     server = make_server(GENERAL_CH, THREAD, MEDIA_CH, PRIVATE, messages=3)
     server.post(message(4, attachments=(image(5001),)))
+    server.post(message(THREAD.id))
     server.post(message(5, author=ROBIN, channel=THREAD.id))
     server.post(message(6, author=ROBIN, channel=PRIVATE.id, content=""))  # a sticker, say
     return server
@@ -1539,6 +1517,7 @@ def _result(conn: Conn, archive: Archive) -> object:
         "messages": {c: contents(archive, c) for c in channels},
         "names": {c: archive.channel_name(c) for c in channels},
         "cursors": {c: archive.cursor(c) for c in channels},
+        "places": {c: archive.places(c) for c in channels},
         "files": conn.execute(
             "SELECT attachment_id, message_id, fetch_state, fetch_reason FROM attachments"
             " ORDER BY 1"
@@ -1553,8 +1532,7 @@ def _result(conn: Conn, archive: Archive) -> object:
         ).fetchall(),
         "left over": count(
             conn,
-            "SELECT (SELECT count(*) FROM blob_garbage) + (SELECT count(*) FROM early_edits)"
-            " + (SELECT count(*) FROM early_deletions)",
+            "SELECT (SELECT count(*) FROM blob_garbage) + (SELECT count(*) FROM early_deletions)",
         ),
         "listed": conn.execute("SELECT channel_id, archived FROM channels ORDER BY 1").fetchall(),
         "profiles": conn.execute("SELECT author_id FROM author_profiles ORDER BY 1").fetchall(),
@@ -1568,7 +1546,11 @@ def _nothing_claimed_falsely(archive: Archive, server: FixtureSource) -> None:
         if channel in server.channel_ids and archive.cursor(channel).backfill_done:
             stored = archive.stored_ids(channel)
             read = archive.cursor(channel).newest or 0
-            claimed = {m.id for m in server.current(channel) if m.id <= read}
+            claimed = {
+                m.id
+                for m in server.current(channel)
+                if m.id <= read and not archive.is_excluded(m.author.id)
+            }
             assert claimed <= set(stored)  # more may be stored: noting it comes after
 
 
@@ -1623,6 +1605,13 @@ def test_a_stop_at_every_request_and_every_write(archive: Archive, pg_conn: Conn
     _stop_everywhere(pg_conn, archive, lambda start: _busy_server())
 
 
+def test_a_stop_at_every_step_while_somebody_is_out(archive: Archive, pg_conn: Conn) -> None:
+    """What was settled before the stop isn't forgotten, nor settled twice."""
+    archive.opt_out(SAM.id)
+    _stop_everywhere(pg_conn, archive, lambda start: _busy_server())
+    assert archive.places(GENERAL) != []
+
+
 def test_a_stop_at_every_step_of_a_second_run(archive: Archive, pg_conn: Conn) -> None:
     """After a first run, while nothing was running: a deleted thread, new messages with a file,
     expired links, a file from the first run still missing, and one that is gone for good."""
@@ -1639,8 +1628,8 @@ def test_a_stop_at_every_step_of_a_second_run(archive: Archive, pg_conn: Conn) -
         with server.disconnected():
             server.delete_channel(THREAD.id)
             server.edit(with_two, with_two.content, at=with_two.created_at, keep=[5002])
-            server.post(message(8, author=SAM, attachments=(image(5004),)))
-            server.post(message(9, author=ROBIN, channel=PRIVATE.id))
+            server.post(message(THREAD.id + 1, author=SAM, attachments=(image(5004),)))
+            server.post(message(THREAD.id + 2, author=ROBIN, channel=PRIVATE.id))
         server.expire_links()
         return server
 
@@ -1724,9 +1713,15 @@ def test_three_odd_messages_on_a_page_stop_the_channel(
     """Then it is rather Discord's format that changed, and the cursor would pass everything."""
     server = raw_server()
     odd = spoil(server, GENERAL, 1, 3, 5)
-    report = start(server, (GENERAL, MEDIA))
-    for mid in odd:  # which ones and why: what the operator has to pass on
-        assert f"message {mid} can't be understood: no mentions" in caplog.text
+    with caplog.at_level("INFO"):
+        report = start(server, (GENERAL, MEDIA))
+    why = f"a message in channel {GENERAL} can't be understood: no mentions"
+    assert caplog.text.count(why) == 3
+    assert not any(str(mid) in caplog.text for mid in odd)  # a number can lead to who wrote it
+    caplog.clear()
+    with caplog.at_level("DEBUG"):
+        start(server, (GENERAL, MEDIA))
+    assert all(str(mid) in caplog.text for mid in odd)
     assert report.ended_early is None
     assert report.channels == {GENERAL: Outcome.FAILED, MEDIA: Outcome.FINISHED}
     assert report.messages_refused == {GENERAL: 3}
@@ -1862,6 +1857,7 @@ def test_a_member_who_is_out_ends_the_wait(archive: Archive, start: Runner, pg_c
     pg_conn.execute("DELETE FROM capture_cursors")
     assert start(server).messages_not_stored == {}
     assert archive.stored_ids(GENERAL) == [2]
+    assert archive.places(GENERAL) == [0]
 
 
 def test_what_is_deleted_is_not_missed(archive: Archive, start: Runner) -> None:
@@ -1908,6 +1904,19 @@ def test_a_refused_message_in_a_gap(archive: Archive, start: Runner) -> None:
     assert report.messages_not_stored == {GENERAL: (mid,)}
 
 
+def test_odd_messages_that_were_passed_count_once(archive: Archive, start: Runner) -> None:
+    """Each is its channel's newest, so every run reads it again. Together they'd look like a new
+    format, and stop these channels for ever."""
+    quiet = [Channel(GENERAL + n, GUILD, f"quiet-{n}") for n in range(20, 24)]
+    server = raw_server(*quiet, messages=2)
+    server.spoiled.update(odd_id(c.id, 2) for c in quiet)
+    ids = tuple(c.id for c in quiet)
+    for _ in range(3):
+        report = start(server, ids)
+        assert set(report.channels.values()) == {Outcome.FINISHED}
+        assert report.messages_not_stored == {c: (odd_id(c, 2),) for c in ids}
+
+
 def test_odd_messages_in_a_row_across_channels(archive: Archive, start: Runner) -> None:
     """Quiet channels: one new message each, and Discord's format has changed."""
     quiet = [Channel(GENERAL + n, GUILD, f"quiet-{n}") for n in range(20, 25)]
@@ -1952,7 +1961,9 @@ def test_a_newer_version_nobody_understands(archive: Archive, start: Runner, pg_
     assert report.messages_outdated == {GENERAL: tuple(odd)}
     assert report.messages_not_stored == {}
     assert contents(archive, GENERAL)[odd[0]] is None
-    assert count(pg_conn, "SELECT count(*) FROM capture_checks WHERE owed_since IS NOT NULL") == 1
+    # It was just asked for, so asking again would bring the same.
+    assert count(pg_conn, "SELECT count(*) FROM refused_messages WHERE asked_at IS NULL") == 0
+    assert count(pg_conn, "SELECT count(*) FROM capture_checks WHERE owed_since IS NOT NULL") == 0
     server.spoiled.clear()
     pg_conn.execute("DELETE FROM capture_cursors")
     assert start(server, (GENERAL, MEDIA)).messages_outdated == {}

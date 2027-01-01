@@ -19,8 +19,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from icearchive.store.archive import Cause
+
 if TYPE_CHECKING:
-    from icearchive.store.archive import Archive
+    from icearchive.store.archive import Archive, Edge, Stretch
 
 ROUTINE = timedelta(days=7)
 
@@ -57,14 +59,19 @@ class Checks:
             return self._archive._owe(channel_ids)
 
     def unclear(
-        self, channel_id: int | None, message_ids: Sequence[int], deleted: bool = False
+        self,
+        channel_id: int | None,
+        message_ids: Sequence[int],
+        cause: Cause = Cause.NOT_UNDERSTOOD,
+        more: bool = False,
     ) -> bool:
-        """An event nobody understands, or one the database refused: something changed. What it
-        names isn't shown any more, and the channel owes a check, in one step.
+        """An event nobody understands, or one that couldn't be written: something changed. The
+        messages it names aren't shown any more, stored or not, and :meth:`to_ask` names them. A
+        deletion counts the same: removing is final, so Discord has to confirm it.
 
-        ``channel_id``: None if the event didn't say. The store knows where its own messages are;
-        if that isn't enough, every channel owes a check. ``deleted``: a message that isn't stored
-        isn't missing then.
+        ``channel_id``: None if the event didn't say. The store knows where its own messages are.
+        ``more``: the event named others as well, but not usably. Then, and if it names none, or
+        one that nobody can place, its channel owes a check; without a channel, every one does.
 
         Returns False if the store doesn't know the channel: then list the channels again."""
         a = self._archive
@@ -78,18 +85,67 @@ class Checks:
             ):
                 placed.setdefault(int(where), []).append(int(mid))
             unplaced = sorted(set(ids) - {mid for found in placed.values() for mid in found})
-            channel = a._execute(
-                "SELECT archived FROM channels WHERE channel_id = %s", (channel_id,)
-            ).fetchone()
-            # Off the admin's list, a new message isn't wanted, so it isn't missing.
-            if channel_id is not None and channel and channel[0] and not deleted:
+            known = channel_id is not None and (
+                a._execute("SELECT 1 FROM channels WHERE channel_id = %s", (channel_id,)).fetchone()
+                is not None
+            )
+            if channel_id is not None and known and unplaced:
                 placed.setdefault(channel_id, []).extend(unplaced)
-            everywhere = channel_id is None and (bool(unplaced) or not ids)
-            for where, found in sorted(placed.items()):
-                a._note_refused(where, found, (), None)
-            named = set(placed) if channel_id is None else {*placed, channel_id}
-            a._owe(None if everywhere else sorted(named))
-        return channel_id is None or channel is not None
+            owed = {
+                where
+                for where, found in sorted(placed.items())
+                if a._note_refused(where, found, (), None, cause=cause)
+            }
+            if channel_id is None and (more or unplaced or not ids):
+                a._owe(None)
+            else:
+                if channel_id is not None and (more or not ids):
+                    owed.add(channel_id)
+                a._owe(sorted(owed))
+        return channel_id is None or known
+
+    def to_ask(self, limit: int = 20) -> list[tuple[int, int]]:
+        """(channel, message) to ask Discord for, one by one, the longest waiting first. Only what
+        waited long enough for Discord to know of it."""
+        a = self._archive
+        return [
+            (int(r[0]), int(r[1]))
+            for r in a._execute(
+                "SELECT r.channel_id, r.message_id FROM refused_messages r"
+                " JOIN channels c USING (channel_id)"
+                " WHERE r.asked_at IS NULL AND r.refused_at < clock_timestamp() - %s"
+                " AND c.deleted_at IS NULL ORDER BY r.refused_at, r.message_id LIMIT %s",
+                (a.answers_lag, limit),
+            )
+        ]
+
+    def asked(self, message_id: int, read_at: datetime) -> None:
+        """Discord was asked for this message, and gave no usable answer. It stays hidden, and isn't
+        asked for again before another event names it, or a check comes by."""
+        a = self._archive
+        with a._write():
+            a._execute(
+                "UPDATE refused_messages SET asked_at = now()"
+                " WHERE message_id = %s AND refused_at < %s",
+                (message_id, a._certain(read_at)),
+            )
+
+    def could_be_deleted(self, message_ids: Sequence[int], read_at: datetime) -> list[int]:
+        """Which of these messages Discord must have known when it was asked at ``read_at``. One
+        that was stored or refused only just before could be missing from the answer because it was
+        too new, and removing it would be final."""
+        a = self._archive
+        return [
+            int(r[0])
+            for r in a._execute(
+                "SELECT message_id FROM unnest(%s::bigint[]) AS t(message_id)"
+                " LEFT JOIN messages m USING (message_id)"
+                " LEFT JOIN refused_messages r USING (message_id)"
+                " WHERE greatest(m.captured_at, r.refused_at) < %s"
+                " ORDER BY message_id DESC",
+                (list(message_ids), a._certain(read_at)),
+            )
+        ]
 
     def restored(self) -> None:
         """The archive was restored from a backup. Call it once the data is in place, before
@@ -98,39 +154,25 @@ class Checks:
         backup owes no check; it stays hidden while its messages go.
 
         A check that was running in the backup starts again. Its position would skip the newest
-        messages, and that is where the newest deletions are."""
+        messages, and that is where the newest deletions are.
+
+        What was deleted here on request is removed again at once: it is still on Discord, so no
+        check would find it. So is everything of people who left."""
         a = self._archive
+        a.remove_who_left()
+        paths: list[str] = []
         with a._write():
-            a._execute("INSERT INTO restores VALUES (now()) ON CONFLICT DO NOTHING")
-            # Names that were hidden after the backup was made. The stored one goes as well: it may
-            # be older than the hidden one, and then that would look like a rename and be shown.
-            # First, as in migration 0007, by the mark: for a row that was never counted.
-            a._execute(
-                "UPDATE channels c SET name_hidden = true, sealed_name = NULL, name_key_id = NULL"
-                " WHERE c.kind = 'thread' AND c.name_hidings = 0"
-                " AND is_withheld(c.channel_id) AND NOT EXISTS (SELECT 1"
-                " FROM channels p WHERE p.channel_id = c.parent_id AND p.kind = 'forum')"
-            )
-            # Then by the count, with or without a mark. A row with the full count is from after,
-            # and right: the thread may have been renamed since. This counts as a hiding, too, or a
-            # second restore could find a row with the same count. For a name that wasn't hidden
-            # the trigger adds the one.
-            a._execute(
-                "UPDATE channels c SET name_hidden = true,"
-                " name_hidings = h.hidings + CASE WHEN c.name_hidden THEN 1 ELSE 0 END,"
-                " sealed_name = NULL, name_key_id = NULL"
-                " FROM rights.hidden_names h WHERE h.thread_id = c.channel_id"
-                " AND c.name_hidings < h.hidings"
-            )
-            # And back: the archive can be newer than the rights backup.
-            a._execute(
-                "INSERT INTO rights.hidden_names AS h"
-                " SELECT channel_id, name_hidings, (now() AT TIME ZONE 'UTC')::date"
-                " FROM channels WHERE name_hidings > 0 ORDER BY channel_id"
-                " ON CONFLICT (thread_id) DO UPDATE SET hidings = EXCLUDED.hidings,"
-                " hidden_on = greatest(h.hidden_on, EXCLUDED.hidden_on)"
-                " WHERE h.hidings < EXCLUDED.hidings"
-            )
+            for mid, reason in a._execute(
+                "SELECT message_id, d.reason FROM rights.deleted_messages d"
+                " JOIN messages USING (message_id) ORDER BY message_id"
+            ).fetchall():
+                a._lock_message(int(mid))
+                paths += [
+                    str(r[0])
+                    for r in a._execute("SELECT * FROM redact_message(%s, %s)", (mid, reason))
+                ]
+            # The backup names them still, in what others wrote.
+            a._execute("UPDATE rights.leavers SET mentions_gone = false")
             a._execute(
                 "INSERT INTO capture_checks AS k (channel_id, owed_since, restored_at)"
                 " SELECT channel_id, CASE WHEN deleted_at IS NULL THEN now() END, now()"
@@ -141,6 +183,7 @@ class Checks:
                 " restored_at = EXCLUDED.restored_at, unreadable_since = NULL,"
                 " owed_again = NULL, started_at = NULL, before_id = NULL, covered_until = NULL"
             )
+        a.sweep(paths)
 
     def begin(self, channel_id: int) -> CheckState:
         """Start a check, or go on with the one that is running."""
@@ -154,30 +197,34 @@ class Checks:
             )
         return self.state(channel_id)
 
-    def advance(self, channel_id: int, before_id: int) -> None:
-        """Everything from ``before_id`` up was compared. It never moves up again."""
+    def advance(self, channel_id: int, stretch: Stretch) -> Edge:
+        """This was compared. Settles where somebody who left wrote, and returns where to go on.
+        The stored position never moves up again, and never is the ID of somebody who left."""
         a = self._archive
         with a._write():
-            a._execute(
-                "UPDATE capture_checks SET before_id = least(before_id, %s)"
-                " WHERE channel_id = %s AND started_at IS NOT NULL",
-                (before_id, channel_id),
-            )
+            edge, kept = a._settle(channel_id, stretch)
+            if stretch.low > 0 and kept:
+                a._execute(
+                    "UPDATE capture_checks SET before_id = least(before_id, %s)"
+                    " WHERE channel_id = %s AND started_at IS NOT NULL",
+                    (min(kept), channel_id),
+                )
+        return edge
 
     def finish(self, channel_id: int, name_seen: bool) -> CheckState:
         """The running check reached the channel's first message. If there was another gap
         meanwhile, a check stays owed, since that gap. What a restore hid is shown again.
 
         ``name_seen``: whether the channel's current name was stored in this pass. After a restore
-        the stored name of a thread may be an old one, and then it stays hidden until the thread
-        is renamed."""
+        the stored name of a thread may be an old one, and then it is dropped."""
         a = self._archive
         with a._write():
             if not name_seen:
                 a._execute(
-                    "UPDATE channels c SET name_hidden = true FROM capture_checks k"
+                    "UPDATE channels c SET sealed_name = NULL, name_key_id = NULL"
+                    " FROM capture_checks k"
                     " WHERE c.channel_id = %s AND k.channel_id = c.channel_id"
-                    " AND c.kind = 'thread' AND NOT c.name_hidden"
+                    " AND c.kind = 'thread'"
                     " AND k.started_at IS NOT NULL AND k.restored_at IS NOT NULL",
                     (channel_id,),
                 )
@@ -241,6 +288,16 @@ class Checks:
                 (channel_id, before_id, before_id),
             )
         ]
+
+    def someone_below(self, channel_id: int, before_id: int | None) -> bool:
+        """Whether a placeholder stands below ``before_id``: after an older entry, or at the
+        channel's beginning."""
+        row = self._archive._execute(
+            "SELECT EXISTS (SELECT 1 FROM someone_wrote WHERE channel_id = %s"
+            " AND (%s::bigint IS NULL OR after_id < %s::bigint))",
+            (channel_id, before_id, before_id),
+        ).fetchone()
+        return bool(row and row[0])
 
     def stored_versions(
         self, channel_id: int, before_id: int | None, limit: int = 1000

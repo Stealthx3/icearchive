@@ -76,26 +76,46 @@ def test_stop_and_start(stored: Archive, run: Command, pg_conn: Conn) -> None:
     status, said = run("stop", SAM.id, SAM.id)
     assert status == 0
     assert "2 messages" in said
+    assert "1 file" in said
+    assert "35 days" in said
+    assert said.index("can't be undone") < said.index("once more")
     assert stored.is_excluded(SAM.id)
+    assert not stored.member(SAM.id).erased
     assert not stored.save_message(message(5, SAM), "live")
-    assert messages_of(pg_conn, SAM.id) == 2  # what is stored stays
+    assert messages_of(pg_conn, SAM.id) == 0
+    assert messages_of(pg_conn, ALEX.id) == 1
+    assert blob_files(stored.blobs.root) == []
     status, said = run("start", SAM.id, SAM.id)
     assert status == 0
     assert "never read" in said
+    assert messages_of(pg_conn, SAM.id) == 0
     assert not stored.is_excluded(SAM.id)
 
 
 def test_twice(stored: Archive, run: Command) -> None:
     run("stop", SAM.id, SAM.id)
-    since = stored.member(SAM.id).out_since
-    status, said = run("stop", SAM.id, SAM.id)
+    status, said = run("stop", SAM.id)
     assert status == 0
     assert "already" in said
-    assert stored.member(SAM.id).out_since == since
+    assert stored.member(SAM.id).out
     run("start", SAM.id, SAM.id)
     status, said = run("start", SAM.id, SAM.id)
     assert status == 0
     assert "isn't out" in said
+
+
+def test_erased_after_a_stop(stored: Archive, run: Command) -> None:
+    """Nothing is stored any more, so the ID is checked another way. But now it is for good."""
+    run("stop", SAM.id, SAM.id)
+    assert run("erase", SAM.id, "yes", SAM.id)[0] == 0
+    assert stored.member(SAM.id).erased
+
+
+def test_others_mentions_go_at_once(stored: Archive, run: Command) -> None:
+    stored.save_message(message(7, ALEX, content=f"ask <@{SAM.id}>"), "live")
+    run("stop", SAM.id, SAM.id)
+    assert (stored.read_message(7) or {})["content"] == "ask <@someone>"
+    assert stored.forget_mentions() == 0
 
 
 def test_erase(stored: Archive, run: Command, pg_conn: Conn) -> None:
@@ -112,11 +132,12 @@ def test_erase(stored: Archive, run: Command, pg_conn: Conn) -> None:
     assert blob_files(stored.blobs.root) == []
 
 
+@pytest.mark.parametrize("action", ["stop", "erase"])
 @pytest.mark.parametrize("second", [(ALEX.id,), ("",), ("yes",), ()])
-def test_erase_needs_the_same_id_twice(
-    stored: Archive, run: Command, pg_conn: Conn, second: tuple[object, ...]
+def test_leaving_needs_the_same_id_twice(
+    stored: Archive, run: Command, pg_conn: Conn, second: tuple[object, ...], action: str
 ) -> None:
-    status, said = run("erase", SAM.id, *second)
+    status, said = run(action, SAM.id, *second)
     assert status == 1
     assert "nothing was changed" in said
     assert messages_of(pg_conn, SAM.id) == 2
@@ -127,14 +148,14 @@ def test_erase_needs_the_same_id_twice(
 
 def test_an_erased_member(stored: Archive, run: Command) -> None:
     run("erase", SAM.id, SAM.id)
-    for action in ("stop", "start"):
-        status, said = run(action, SAM.id, SAM.id)
-        assert status == 1
-        assert "erased" in said
-        assert stored.member(SAM.id).out_since is None
-    status, said = run("erase", SAM.id)
-    assert status == 0
-    assert "already" in said
+    status, said = run("start", SAM.id, SAM.id)
+    assert status == 1
+    assert "erased" in said
+    for action in ("stop", "erase"):
+        status, said = run(action, SAM.id)
+        assert status == 0
+        assert "already erased" in said
+    assert stored.member(SAM.id).erased
 
 
 def test_an_erased_member_whose_data_came_back(
@@ -142,7 +163,8 @@ def test_an_erased_member_whose_data_came_back(
 ) -> None:
     """As after a restore. Then "already erased" would be wrong."""
     pg_conn.execute(
-        "INSERT INTO rights.erasures (author_hash) VALUES (%s)", (KEYRING.author_hash(SAM.id),)
+        "INSERT INTO rights.leavers (author_hash, for_good) VALUES (%s, true)",
+        (KEYRING.author_hash(SAM.id),),
     )
     status, _ = run("erase", SAM.id, SAM.id)
     assert status == 0
@@ -151,13 +173,13 @@ def test_an_erased_member_whose_data_came_back(
 
 def test_an_id_nothing_is_stored_from(stored: Archive, run: Command) -> None:
     """Perhaps a typing error. But a member may ask before they ever wrote."""
-    for action, *ids in (("stop", NOBODY, NOBODY), ("erase", NOBODY)):
-        status, said = run(str(action), *ids, "no")
+    for action in ("stop", "erase"):
+        status, said = run(action, NOBODY, "no")
         assert status == 1
         assert "nothing is stored" in said
         assert not stored.is_excluded(NOBODY)
-    assert run("stop", NOBODY, NOBODY, "yes")[0] == 0
-    assert stored.member(NOBODY).out_since is not None
+    assert run("stop", NOBODY, "yes", NOBODY)[0] == 0
+    assert stored.member(NOBODY).out
     assert run("erase", NOBODY, "yes", NOBODY)[0] == 0
     assert stored.member(NOBODY).erased
 
@@ -176,8 +198,13 @@ def test_not_a_members_id(stored: Archive, run: Command, wrong: object) -> None:
 
 def test_nothing_printed_names_anybody(stored: Archive, run: Command) -> None:
     said = "".join(
-        run(action, *[SAM.id] * times)[1]
-        for action, times in (("stop", 2), ("start", 2), ("erase", 2), ("erase", 1))
+        run(action, *answers)[1]
+        for action, *answers in (
+            ("stop", SAM.id, SAM.id),
+            ("start", SAM.id, SAM.id),
+            ("erase", SAM.id, "yes", SAM.id),
+            ("erase", SAM.id),
+        )
     )
     assert str(SAM.id)[-4:] not in said  # in a small server four digits are enough
     for word in (SAM.username, SAM.display_name, "synthetic"):
@@ -221,13 +248,14 @@ def test_a_member_who_is_writing(stored: Archive, second: Archive, run: Command)
     assert not stored.is_excluded(SAM.id)
 
 
-def test_erase_where_the_files_are_not(stored: Archive, run: Command, pg_conn: Conn) -> None:
+@pytest.mark.parametrize("action", ["stop", "erase"])
+def test_where_the_files_are_not(stored: Archive, run: Command, pg_conn: Conn, action: str) -> None:
     """In a container without the file volume the member's files would stay there, forgotten."""
     root = stored.blobs.root
     root.rename(root.with_name("elsewhere"))
-    status, said = run("erase")
+    status, said = run(action)
     assert status == 1
     assert "container" in said
     assert messages_of(pg_conn, SAM.id) == 2
     root.with_name("elsewhere").rename(root)
-    assert run("erase", SAM.id, SAM.id)[0] == 0
+    assert run(action, SAM.id, SAM.id)[0] == 0

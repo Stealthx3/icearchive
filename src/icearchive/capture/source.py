@@ -92,7 +92,8 @@ class MessageGoneError(SourceError):
     """This one message was certainly deleted: Discord doesn't know it, in a channel it knows."""
 
     def __init__(self, message_id: int) -> None:
-        super().__init__(f"message {_number(message_id)} was deleted")
+        super().__init__("a message was deleted")
+        _number(message_id)
         self.message_id = message_id
 
 
@@ -100,7 +101,8 @@ class AttachmentGoneError(SourceError):
     """The file was deleted, or its message was."""
 
     def __init__(self, attachment_id: int) -> None:
-        super().__init__(f"attachment {_number(attachment_id)} was deleted")
+        super().__init__("a file was deleted")
+        _number(attachment_id)
         self.attachment_id = attachment_id
 
 
@@ -109,7 +111,8 @@ class AttachmentLinkExpiredError(SourceError):
     ``history_before(channel_id, message_id + 1, 1)``."""
 
     def __init__(self, attachment_id: int) -> None:
-        super().__init__(f"the link to attachment {_number(attachment_id)} has expired")
+        super().__init__("the link to a file has expired")
+        _number(attachment_id)
         self.attachment_id = attachment_id
 
 
@@ -117,16 +120,22 @@ class AttachmentTooLargeError(SourceError):
     """The file is larger than asked for; reading stopped there."""
 
     def __init__(self, attachment_id: int) -> None:
-        super().__init__(f"attachment {_number(attachment_id)} is too large")
+        super().__init__("a file is too large")
+        _number(attachment_id)
         self.attachment_id = attachment_id
 
 
 class UnexpectedDataError(SourceError):
     """Discord sent something that doesn't have the documented shape. ``problem`` names a field or a
-    kind of error, never a value: that could be what a member wrote."""
+    kind of error, never a value: that could be what a member wrote. The text has an ID only if it
+    is a channel's or the server's: a message's or an event's could lead to who wrote it."""
 
     def __init__(self, what: str, item_id: int | None, problem: str) -> None:
-        super().__init__(f"unexpected {what} {item_id or 'without an ID'}: {problem}")
+        if item_id is None:
+            what += " without an ID"
+        elif what in ("server", "channel", "page"):
+            what += f" {item_id}"
+        super().__init__(f"unexpected {what}: {problem}")
         self.item_id = item_id
         self.problem = problem
 

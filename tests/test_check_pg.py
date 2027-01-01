@@ -204,6 +204,27 @@ def test_a_page_with_a_hole(archive: Archive, start: Runner, check: CheckRunner)
     assert not owed(archive)
 
 
+def test_a_start_that_fails_at_once_is_remembered(
+    archive: Archive, start: Runner, check: CheckRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever happened before it was missed. If only a backfill runs next, it must still know."""
+
+    def fails(self: Archive) -> int:
+        raise StoreError("no")
+
+    server = make_server()
+    start(server)
+    remove(server, 6)
+    with monkeypatch.context() as broken:
+        broken.setattr(Archive, "remove_who_left", fails)
+        assert check(server).ended_early == "no"
+    assert owed(archive)
+    start(server)
+    assert owed(archive)
+    assert check(server).messages_deleted == {GENERAL: 1}
+    assert not owed(archive)
+
+
 @pytest.mark.parametrize("how", ["lose_access", "hide_history"])
 @pytest.mark.parametrize("request_no", [FIRST_PAGE, FIRST_PAGE + 1])
 def test_the_permission_goes_before_or_after_the_question(

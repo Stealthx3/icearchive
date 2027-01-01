@@ -178,12 +178,35 @@ def test_who_left_goes_first_on_every_connection(writer: Writer, store: Store) -
     store.fails = {"remove_who_left": [LOCKED], "save 2": [LOST]}
     writer.put(new(1))
     assert writer.step() > 0
-    assert store.written() == []
+    assert store.written() == ["owe"]
     writer.put(new(2))
     for _ in range(4):
         writer.step()
     again = ["open", "remove_who_left"]
-    assert store.calls == ["open", *again, "save 1", *again, "save 2"]
+    assert store.calls == ["open", "owe", *again, "save 1", *again, "save 2"]
+
+
+def test_a_gap_is_noted_even_if_who_left_can_t_be_removed(
+    writer: Writer, store: Store, clock: Clock
+) -> None:
+    """The program may stop before that works, and then nobody would know of the gap. The note
+    holds only channels and a time."""
+    store.fails = {"remove_who_left": LOCKED}
+    for event in (new(1), gone(2), Gap()):
+        writer.put(event)
+    for _ in range(3):
+        assert writer.step() > 0
+    assert store.written() == ["owe"]  # once
+    writer.stop()
+    run(writer)
+    assert store.written() == ["owe"]
+    assert writer.for_reader.catch_up
+
+
+def test_what_is_owed_already_is_noted_first(writer: Writer, store: Store, clock: Clock) -> None:
+    clock.now += 301
+    writer.step()
+    assert store.calls == ["open", "owe", "remove_who_left"]
 
 
 def test_an_event_after_a_gap_isn_t_caught_up_before_the_check_is_owed(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -10,14 +9,9 @@ from typing import Any
 import psycopg
 import pytest
 
-from icearchive.model import Channel
 from icearchive.store.archive import Archive
-from icearchive.store.migrate import migrate
 from tests.breaking_proxy import BreakingProxy
-from tests.pg import KEYRING, Conn, make_archive
-from tests.synthetic import GENERAL, GUILD
-
-TEST_DSN = os.environ.get("ICEARCHIVE_TEST_DSN", "")
+from tests.pg import KEYRING, TEST_DSN, Conn, empty_database, new_archive
 
 
 def write_secret(path: Path, value: str) -> Path:
@@ -68,24 +62,14 @@ def pg_conn() -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
     """A connection to an empty scratch database (schemas dropped and recreated per test)."""
     if not TEST_DSN:
         pytest.skip("set ICEARCHIVE_TEST_DSN to run PostgreSQL tests")
-
-    with psycopg.connect(TEST_DSN, autocommit=True) as admin:
-        admin.execute("DROP SCHEMA IF EXISTS keystore CASCADE")
-        admin.execute("DROP SCHEMA IF EXISTS rights CASCADE")
-        admin.execute("DROP SCHEMA public CASCADE")
-        admin.execute("CREATE SCHEMA public")
+    empty_database()
     with psycopg.connect(TEST_DSN) as conn:
         yield conn
 
 
 @pytest.fixture
 def archive(pg_conn: Conn, tmp_path: Path) -> Archive:
-    migrate(pg_conn)
-    Archive.initialize_rights(pg_conn, KEYRING)
-    a = make_archive(pg_conn, tmp_path / "blobs")
-    a.ensure_guild(GUILD, "Example Server")
-    a.save_channel(Channel(GENERAL, GUILD, "general"), archived=True)
-    return a
+    return new_archive(pg_conn, tmp_path / "blobs")
 
 
 @pytest.fixture

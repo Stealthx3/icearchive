@@ -37,7 +37,7 @@ Never for an erased member.
 | --- | --- |
 | **New message** | `save_message`. The store itself refuses one that isn't stored yet if its channel isn't on the list, in the same write, beside the rule for gaps |
 | **Edit** | also `save_message`: it is judged by when the message was written, so list, gap, opt-out and retention count. `save_edit` and `early_edits` know none of that, and go. This needs an event that **holds the whole message**. Until the test server confirms it, or when one doesn't, only the ID is noted, and the reader asks |
-| **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers expire between two pages, so none ends while an older page is on its way |
+| **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers, and notes of the exception above, expire between two pages and only while no older event waits, so none ends while something older is on its way. An event that has waited longer than an hour* (the longest pause) doesn't hold them back for ever: it counts as a stop, and what waits is turned into the two sets of section 4 |
 | **Blank message**, without proof that the content could be seen | `save_message` first, so that an opted-out member's edit still sets its mark; then as one nobody understands |
 | **Channel or thread deleted** | the reader confirms it as today. If it can't, it tries again with the next list |
 | **Channel, thread or permission changed**, or an unknown channel | the content is dropped, and the list is read again. A channel is **saved first, then read**, so nothing dropped is missed. IDs seen and not chosen are remembered until the next list, so a private thread doesn't cause a new one with every message |
@@ -84,8 +84,10 @@ The connection to Discord is never held up.
 
 The count of hidings that exists (`name_hidings`) decides; no clock does.
 
-1. **Every** new mark on the message hides its thread's name, **removes the stored one**, and raises the count. (Today only
-   a name that wasn't hidden yet is counted.)
+1. **Every** new mark on the message hides its thread's name, **removes the stored one**, and raises the count. So does
+   every further refused edit that changes the words while the mark stands: somebody may have named the thread after the
+   words it replaced. It counts for names read before it; a name given in between is hidden, too. The same version read
+   again isn't a further edit. (Today only a name that wasn't hidden yet is counted.)
 2. The reader notes every thread's count before it asks for the list, and hands it over with the name. If the count is
    higher by then, the name is ignored.
 3. A hidden thread without a stored name takes the name and stays hidden. A hidden one with **another** name stored shows
@@ -171,8 +173,8 @@ single answers that are written late or are stale; opt-out, opt-in, erasure, a r
 deletion on request, markers that expire.
 
 - **After every commit:** nothing is shown that the model forbids.
-- **At the end, without any check:** after events, catching up and backfill alone, everything is there that must be. A check
-  would repair a lost event, and hide the mistake.
+- **At the end, without any check:** after the events, and after asking for what was noted, everything is there whose newest
+  version was let in. Only then the channels are read: that would repair a lost event, like a check, and hide the mistake.
 - **At the end:** no refusal is left without a reason, and a name is shown after two readings that differ. Hidden for ever
   is a mistake, too.
 - **One fixed scenario per rule** as well, each broken on purpose once: seeds don't say which rule they cover.

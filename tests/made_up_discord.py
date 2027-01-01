@@ -44,7 +44,7 @@ KINDS = {
     "write": 6,
     "edit": 8,
     "delete": 2,
-    "name": 6,
+    "name": 10,  # most threads start in a gap or with somebody who leaves, and get none
     "event": 22,
     "page": 5,
     "row": 14,

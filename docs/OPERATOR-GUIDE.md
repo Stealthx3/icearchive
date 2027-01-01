@@ -13,22 +13,22 @@ check that. Copy the ID there: right-click the member → **Copy User ID** (need
 
 | Command | What it does |
 | --- | --- |
-| `icearchive member stop` | nothing new of the member is archived; what is stored stays |
-| `icearchive member start` | archives them again from now on; what they wrote meanwhile is never read |
-| `icearchive member erase` | removes everything of theirs and never archives them again. **Can't be undone** |
+| `icearchive member stop` | removes everything of theirs and archives nothing more of them. **What is removed can't be brought back** |
+| `icearchive member start` | archives what they write from now on; what they wrote before stays removed |
+| `icearchive member erase` | the same as `stop`, and they can't come back |
 
 - With Docker: `docker compose run --rm bot member erase`, for example. Always the `bot` service, because only it has
-  the file volume; elsewhere `erase` refuses.
+  the file volume; elsewhere `stop` and `erase` refuse.
 - They run beside the bot and ask for the ID, twice. You don't see it while you type or paste: a container's terminal ends
   up in Docker's log, and a command line in your shell's history. Both would keep the ID after an erasure.
-- They show how much is stored before anything happens, never an ID, a name or words. That much can be in Docker's log.
+- They show how much is stored and what leaving means before anything happens, never an ID, a name or words. That much can be in Docker's log.
 - If nothing is stored from an ID, they ask whether it is the right one. A member may ask before they ever wrote.
 - **Back up the `rights` schema right after each of them.** A restore with an older one wouldn't know of it.
-- Backups made before an erasure still hold the data until they age out.
+- Backups made before that still hold the data until they age out.
 
-A member who left the archive keeps what was stored before, unless they ask for it to be erased. If they **edit**
-one of those messages on Discord while they are out, the archive doesn't keep the new words and stops showing the
-old ones. After they come back, editing the message once more brings it back.
+Where a member who left wrote something, before or after, the archive shows only "Someone wrote something here." Others'
+mentions of them say "someone". Words of theirs that others quoted stay. An **old message stays removed even if they come
+back and edit it**. All of it: [the design](design/leaving.md).
 
 ## Channels on and off the list
 
@@ -72,11 +72,9 @@ Set `[backups] archive_days` **before the first real message**. It is the age, i
 archive that could still be restored. If your backup service counts backups instead of days, or cleans up less than
 once a day, take the oldest one there can ever be. `icearchive config check` says so if nothing is set.
 
-- The archive uses it to decide when it may forget that a message must not come back. It adds three days: one because
-  some records hold only the day, one for a service that cleans up once a day, one for the time a backup takes.
-- If the number is too small, a restore can show words that a member has replaced.
-- Raising it later doesn't bring back marks that already ended. Raise it here before the service keeps more, and lower
-  it only once the older backups are gone.
+- The commands tell members how long backups still hold their data, and the privacy policy says it, too. Both are wrong if
+  the number is too small.
+- Raise it here before the service keeps more, and lower it only once the older backups are gone.
 
 ## What a run needs
 

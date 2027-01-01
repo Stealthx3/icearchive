@@ -25,20 +25,11 @@ From the channels the server's admins choose to archive, and only those:
 We don't collect messages from other channels, direct messages, messages posted by bots or webhooks,
 your server membership list, your presence or activity, or anything from other servers.
 
-If you leave the archive and then edit an older message, we don't keep your new words, and we remove your old ones for
-good, with the message's files. To see that they changed, the archive compares them for a moment; it stores nothing
-about that. Your message keeps its place and shows "[text removed: edited by the member]". For that
-the archive notes that this message was changed, not when or how. If you come back, that alone restores nothing. If you
-then edit the message once more, the new text appears.
-
 A thread started from one of your messages often has your words as its name, even if somebody else started it. The
-archive removes that name too when your words are removed like this, when you delete the message, or when you erase your
-data.
+archive removes that name when the message goes.
 
 When someone mentions you, we store the mention as a code that only the archive can link to you, never
-your ID or name. If you erase your data, the archive no longer holds anything that links that code to
-you; only someone with both the archive's secret key and your Discord ID could work it out. Your words that
-another member quoted in their own message stay, as part of their message.
+your ID or name. Your words that another member quoted in their own message stay, as part of their message.
 
 ## Why
 
@@ -64,13 +55,39 @@ else: no advertising, no profiling, no training of AI models, no sale.
 - **Before each yearly book**, we announce it in the server at least seven days ahead.
 - **Delete a message:** delete it on Discord, or use [the deletion command]. It's removed from the archive
   and from the next edition of the books; a blank marker stays where it was, without your name or words.
-- **Erase everything:** use [the erasure command]. All your messages are removed, your key is destroyed,
-  and the bot stops archiving you. Erasure can't be undone. Your messages leave the live archive at
-  once. Within [7] days the last copy of your key is gone, so even older backups can't be read. Within
-  [35] days the last backups holding your Discord ID and when you posted (never what you wrote) are
-  deleted.
+- **Leave the archive:** use [the command]. Everything we have from you is deleted; the next section says what that means.
 - **Download:** any member can download a published year with [the download command].
 - Questions or requests: [role contact address]. We answer within [30] days.
+
+## Leaving the archive
+
+You can leave the archive at any time with [the command]. We then delete everything we have from you: your messages with
+their files, your names and avatar, your Discord ID, and the key your data was encrypted with. Where others mentioned you,
+the archive shows "someone". A thread started from a message of yours loses its name.
+
+So that conversations stay readable, the archive shows "Someone wrote something here" in those places, also for what you
+write later. For that we keep only the place: which channel, and after which message. We don't keep what you wrote, the exact
+time, how often, or that it was you; the times of the messages around it do show roughly when. To put the placeholder there,
+the bot does receive your new messages; it drops them at once.
+
+We also keep a scrambled code made from your Discord ID. We need it to recognise that you left; only somebody with the
+archive's secret key and your Discord ID could match it to you. If you come back, we add when that was.
+
+**This can't be undone.** If you come back, we archive what you write from then on. What you wrote before stays removed, also if
+you edit it. You can also ask us to make it final; then you can't come back.
+
+In a few cases the number of a message of yours stays, without your name or words, and without a note that it was yours: if a
+thread was started from it, because the thread has the same number; if it was deleted before you left, as the marker for a
+deleted message; and if we deleted it at your request. If the bot receives a deletion, or a change it can't read, it notes that
+message's number for a short time: a day, or until Discord has answered.
+
+What we can't promise: your words stay where somebody else typed or quoted them, and so does your name where somebody typed
+it out. Books and copies made before stay as they are. Anyone who can still read the channel on Discord can see who wrote
+in a place, and in a small server people may guess.
+
+Backups: your texts and files can't be opened any more after [7] days. Within [35] days the last backup with your Discord
+ID and the times of your messages is deleted. If we restore the archive from a backup before that, your data is removed
+again before anything is shown.
 
 ## How long we keep it
 
@@ -79,27 +96,13 @@ If the archive closes, every key is destroyed and the archive deleted.
 
 Backups are kept for [35] days. If the archive is ever restored from one:
 
-- the newest list of members who opted out or erased their data always applies: opted-out members aren't
-  archived again, and erased members' data is removed again before the archive starts;
+- the newest list of members who left always applies: their data is removed again before anything is shown;
 - a message we deleted here at your request stays deleted (below);
-- a single message you deleted on Discord after that backup was made can come back, because the backup still holds
-  it. [Owner: how members are told about a restore, so they can delete such a message again.] Once the
-  backup is [35] days old it's gone, and so is that copy.
+- a single message you deleted on Discord after that backup was made is in the restored data at first. Nothing is shown
+  before the archive was compared with Discord, and then it is removed again.
 
 If we delete a message here at your request while it's still on Discord, we keep the message's number, without your name
 or words, so that it stays deleted.
-
-If you edit an archived message while you're opted out, we remove its old text and note the message's number, so that
-no backup brings the text back. Backups made before that hold the old text, encrypted, until they are [35] days old; if
-the archive is restored from one, the text is removed again before anything is shown. Once the message is removed, by you or with an erasure, that note is deleted within
-[39] days. If the archive is restored from a backup in the meantime, it can take that long again.
-
-If you edit, while you're opted out, a message that the archive doesn't hold yet, it notes that message's number for 24
-hours, so that an older version still on its way isn't shown. No backup holds that note.
-
-If we remove the name of a thread started from your message, the archive also notes the thread's number, how often its
-name was hidden, and the day it last was. That note is deleted [39] days after
-that day at the latest, or after the last restore from a backup if that was later.
 
 ## Children
 

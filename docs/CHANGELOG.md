@@ -9,29 +9,25 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - The store is ready for live events (migration 0012): a message that an event named but nobody understood is asked for
-  by itself instead of checking its channel; Discord's answers may lag; thread names go by the count of hidings; a
+  by itself instead of checking its channel; Discord's answers may lag; a
   message can be deleted here for good while it stays on Discord (`Archive.delete_on_request`).
-- An archived message that its member edits while opted out loses its old words and files for good, instead of only
-  hiding them. A thread started from a message loses its name with that, and when the message is deleted or its member
-  erased (migration 0012).
+- **Leaving the archive removes everything of a member** (migration 0012), for good or until they come back: messages, files,
+  names, profile, mentions of them, and their key. "Someone wrote something here" stands where they wrote, also for what they
+  write later (`Archive.places`). `rights.leavers` replaces the lists of erasures and opt-outs.
+- A thread has a name only while the message it was started from is stored.
 - `icearchive member stop`, `start` and `erase`: the operator does what a member asked for. The member's ID is asked for
   and never part of the command line.
 - The check after a stop (`icearchive.capture.check`): everything stored is compared with Discord, and what was deleted
   there is removed. Each message is asked for on its own before it counts as deleted.
-- `[backups] archive_days`: how long archive backups are kept. The marks of withheld messages end three days after the
-  last backup that could bring them back (migration 0010). An unknown section in the settings is an error now.
-- A hidden thread name stays hidden after a restore of a backup that is older than that (migration 0011).
+- `[backups] archive_days`: how long archive backups are kept. An unknown section in the settings is an error now.
 - After a restore every channel is hidden until it was compared with Discord (`Checks.restored`).
 - A stored message whose newer version nobody understands isn't shown until it was read properly, and its channel
   owes a check. The report names it (`messages_outdated`).
 - The store part for checks (`icearchive.store.checks`, migration 0009): which channels are owed a comparison with
   Discord after a gap, and how far each has come.
 - Messages that can't be stored are remembered, and every report names them until they are (migration 0008).
-- The name of a thread started from a withheld message stays hidden until the thread is renamed (migration 0007).
 - Discord's messages, channels, events and refusals turned into the archive's records
   (`icearchive.capture.discord_data`), without a connection.
-- Withheld words (migration 0006): a stored message that its member edits while opted out appears nowhere any
-  more.
 - Before any real data (migration 0005): nothing is read without the message content intent, a file counts as
   gone only by its message, taking a channel off counts even when Discord is out or an old backup is
   restored, and gaps can be read after all. If the intent is lost during a run, the run ends before it stores

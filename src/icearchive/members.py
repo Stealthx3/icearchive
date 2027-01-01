@@ -106,7 +106,10 @@ def _leave(archive: Archive, backup_days: int, for_good: bool) -> None:
         return
     _show(state)
     print(_WHAT_LEAVING_MEANS)
-    print("And they can't come back." if for_good else "They can come back: `icearchive start`.")
+    if for_good:
+        print("And they can't come back.")
+    else:
+        print("They can come back: `icearchive member start`.")
     _again(member, "To go on, enter the member's ID once more: ")
     if for_good:
         archive.erase(member)

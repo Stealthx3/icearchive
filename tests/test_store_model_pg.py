@@ -836,9 +836,12 @@ def test_leaving_between_two_pages(world: World, sam: Member, alex: Member) -> N
     world.settle()
 
 
+@pytest.mark.parametrize("earlier", [False, True])
 def test_an_answer_from_before_a_placeholder_takes_nothing_away(
-    world: World, sam: Member, alex: Member
+    world: World, sam: Member, alex: Member, earlier: bool
 ) -> None:
+    if earlier:
+        world.write(sam, GENERAL)
     first = world.write(alex, GENERAL)
     world.catch_up()
     world.opt_out(sam)
@@ -847,7 +850,7 @@ def test_an_answer_from_before_a_placeholder_takes_nothing_away(
     world.write(sam, GENERAL)
     world.write(alex, GENERAL)
     world.catch_up()
-    assert world.archive.places(GENERAL) == _at(world, first)
+    assert world.archive.places(GENERAL) == _at(world, *([None] if earlier else []), first)
     world.settle()
 
 

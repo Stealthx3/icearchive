@@ -256,11 +256,6 @@ WRITER_BREAKS = {
         "missing = bool(left) and cause is Cause.NOT_WRITTEN",
         "missing = False",
     ),
-    "an unknown commit isn't repeated": (
-        W,
-        "ConnectionLostError | CommitUnknownError | RightsNotReadyError",
-        "ConnectionLostError | RightsNotReadyError",
-    ),
     "a bad event is the database": (W, "    return Fault.EVENT\n", "    return Fault.DATABASE\n"),
     "a bad event leaves no number": (
         W,
@@ -282,8 +277,8 @@ WRITER_BREAKS = {
     "markers end too early": (W, "return not self.waiting.too_old()", "return True"),
     "a text waits for ever": (
         Q,
-        "self._clock() - oldest.arrived > self._max[2]:",
-        "self._clock() - oldest.arrived > 1e9:",
+        "self._clock() - oldest.arrived <= self._max[2]:",
+        "self._clock() - oldest.arrived <= 1e9:",
     ),
     "a failed deletion is given up": (W, "                self._try_later(row)\n", ""),
     "no end to a standstill": (
@@ -294,18 +289,56 @@ WRITER_BREAKS = {
         "        task = self.waiting.next()\n",
     ),
     "errors in a row mean nothing": (W, "self._in_a_row + 1 >= IN_A_ROW", "False"),
-    "one standstill after the other": (
+    "one standstill after the other": (W, "            self._may_stand = False\n", ""),
+    "a deletion allows another standstill": (
         W,
-        "self._standing, self._may_stand, self._in_a_row = None, False, 0",
-        "self._standing, self._may_stand, self._in_a_row = None, True, 0",
+        "            self._standing, self._in_a_row = None, 0\n        if stored:",
+        "            self._standing, self._in_a_row, self._may_stand = None, 0, True\n"
+        "        if stored:",
+    ),
+    "a deletion says that all is well": (W, "        if stored:  #", "        if True:  #"),
+    "a hanging write keeps its text": (W, "overdue |= self.waiting.expire()", "overdue = False"),
+    "a hanging write holds up a stop": (W, "stopping > STOPPING", "False"),
+    "their ID stays in memory": (W, "            self._profiled.discard(author_id)\n", ""),
+    "their key stays in memory": (
+        W,
+        "                self._archive.forget_cached_keys(author_id)\n",
+        "                pass\n",
+    ),
+    "their changed messages stay in memory": (
+        W,
+        "            self.waiting.forget_member(author_id)\n",
+        "",
+    ),
+    "who left elsewhere stays in memory": (W, "if now >= self._forget_at:", "if False:"),
+    "connections are left open": (
+        W,
+        "            except BaseException:\n                self._hang_up(conn)\n",
+        "            except BaseException:\n",
     ),
     "an error is quoted": (
         W,
         "return str(exc) if isinstance(exc, StoreError) else type(exc).__name__",
         "return str(exc)",
     ),
-    "silence owes nothing": (W, "now - self._heard > SILENCE", "False"),
-    "no heartbeat": (W, "        self._heard = self._clock()\n", ""),
+    "silence owes nothing at first": (W, "now - self._heard > SILENCE and not", "False and not"),
+    "the end of a silence owes nothing": (
+        W,
+        "        if now - self._heard > SILENCE:\n",
+        "        if False:\n",
+    ),
+    "only a silence that nobody noticed": (
+        W,
+        "        if now - self._heard > SILENCE:\n",
+        "        if now - self._heard > SILENCE and not self._silence_counted:\n",
+    ),
+    "a check that is owed meanwhile is lost": (
+        W,
+        "                self._owe_all(archive)\n            except BaseException:\n",
+        "                self._owe_all(archive)\n                self._owe = False\n"
+        "            except BaseException:\n",
+    ),
+    "no heartbeat": (W, "        self._heard = now\n", ""),
     "a long time without the database": (W, "and now - self._gone_since > SILENCE", "and False"),
     "a stop writes texts": (W, "        self.waiting.drop_texts()\n", ""),
 }

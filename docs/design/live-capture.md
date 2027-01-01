@@ -194,8 +194,8 @@ next. It asks Discord nothing. To the reader it leaves only "something was noted
 "this channel is said to be deleted". A crash may forget all four, because every start reads the list and owes every check.
 
 **What waits** is bounded as in section 4. A deletion of many messages counts as many, and no text waits longer than an
-hour\*. That hour also passes while the machine sleeps. Early markers may end only while nothing older waits; an event in hand
-counts as waiting.
+hour\*. That hour also passes while the machine sleeps. Early markers may end only while nothing older waits; an event in
+hand counts as waiting. The writer looks at the hour also while a write is going on.
 
 **When a write fails,** it is one of three things:
 
@@ -205,21 +205,33 @@ counts as waiting.
 | A lock that isn't free, a deadlock | bad luck | three tries\*, then as a bad event |
 | A value the database refuses; any error in our own code | this event | its number is noted, the reader asks, and the next event follows |
 
-Such a list is never complete. So if the number can't be noted either, it is the database. And if 5 events\* fail in a row, it
-isn't the events: **the writer stands still** and tries the last one again, at most a minute\* apart. `status` shows that from its
-first moment. It ends when that event can be written, or when it has waited for an hour: then the rule for texts applies as
-always, and the writer goes on. After that it doesn't stand still again until an event was written, or a lasting mistake in
-our own code would hold up every hour's events for another one.
+Such a list is never complete. So if the number can't be noted either, it is the database. And if 5 events\* fail in a row,
+it isn't the events: **the writer stands still** and tries the last one again, at most a minute\* apart. `status` shows that
+from its first moment. It ends when that event can be written, or when it has waited for an hour: then the rule for texts
+applies as always, and the writer goes on. After that it doesn't stand still again until a message was stored (a deletion or
+an ignored message doesn't count), or a lasting mistake in our own code would hold up every hour's events for another one.
+
+**When a write hangs,** nothing comes back, not even an error. Connecting may take 5 seconds\*, a dead connection is noticed
+after about 30\*, and the server ends every write after 5 minutes. None of that helps with a server that is there but
+frozen. So the writer cuts its own connection when the text in hand has waited for an hour, and 5 seconds\* after a stop was
+asked for. Then the write has failed like any other.
+
+**Silence** of more than 5 minutes owes every check twice: when it is noticed, and when it ends. A check that came to its
+end in between can't know of what was lost after it.
 
 **A deletion is never given up.** If it can't be written, it is tried again every minute\* while other events go on. Nothing is
 lost by that: whatever version is stored meanwhile goes with it. One that nobody understood stays as in section 2: hidden at
 once, and Discord is asked, because removing is final.
 
-**Nothing is noted for somebody who left.** The store looks at the author in the same write, which the event names or the store
-knows. If their new message can't be written, its channel owes a check, because a placeholder could be missing.
+**Nothing is noted for somebody who left.** The store looks at the author in the same write, which the event names or the
+store knows. If their new message can't be written, its channel owes a check, because a placeholder could be missing. When
+somebody leaves, the writer is told and forgets their ID, their key and the numbers of their changed messages within a
+minute. If another program did it, such as the operator's command, their ID and key go within the hour. Their name after a
+return is stored with their next message, or in the second case with the next one after that hour.
 
 **Nothing of an event is said:** no content and no message number is in a log or an error, only the kind of error and the channel.
 The process makes no memory dumps.
 
-**`status` gets from it:** how many events wait and for how long the oldest has, how many texts and numbers were dropped, whether
-the writer stands still or the database is gone and since when, and how many deletions are still to be written.
+**`status` gets from it:** how many events wait and for how long the oldest has, how many texts and numbers were dropped,
+whether the writer stands still or the database is gone and since when, since when events fail and how many (also after a
+standstill, until a message is stored again), and how many deletions are still to be written.

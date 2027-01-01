@@ -14,7 +14,10 @@ the reader: a message to ask for, a channel list to read again, channels to catc
 Which one it is can't be listed completely. So if the number can't be noted either, it is the
 database. And if :data:`IN_A_ROW` events fail one after the other, it is none of them: the writer
 stands still. That ends when the event in hand can be written, or when it has waited for an hour and
-its text is dropped; after that, nothing stands still again until an event was written.
+its text is dropped; after that, nothing stands still again until a message was stored.
+
+**And it may hang.** A thread can't be ended from outside, but it ends when its connection is cut.
+:meth:`Writer.run` does that when a text has waited for too long, or at a stop.
 
 No event's content is in any message, log or traceback from here: an error is named by its kind.
 """
@@ -23,10 +26,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import socket
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any, TypeVar
 
 import psycopg
 
@@ -40,6 +47,7 @@ from icearchive.capture.source import (
 )
 from icearchive.capture.waiting import (
     AT_ONCE,
+    MAX_AGE,
     MAX_NUMBERS,
     Changed,
     Deleted,
@@ -68,10 +76,15 @@ IN_A_ROW = 5  # so many failed events are no coincidence; an assumption
 TRIES = 3  # for a lock that isn't free
 MAX_WAIT = 60.0  # seconds between two tries
 SILENCE = 300.0  # seconds without Discord or the database, after which every channel owes a check
-STOPPING = 5.0  # seconds for what is left at a stop
+STOPPING = 5.0  # seconds for what is in hand at a stop, and again for what is left
+WATCH = 1.0  # seconds between two looks at a step that takes long
 # Classes of SQLSTATE that say something about the database, not about the values: no such schema or
 # table, no permission, read-only, disk full, too many connections, stopping, broken files.
 _DATABASE = ("08", "25", "28", "3D", "3F", "42", "53", "55", "57", "58", "F0", "XX")
+
+
+T = TypeVar("T")
+Conn = psycopg.Connection[tuple[Any, ...]]
 
 
 class Fault(Enum):
@@ -115,27 +128,33 @@ class State:
     texts_dropped: int
     numbers_dropped: int  # more than that were changed or deleted, and only the check finds them
     standing_still: float | None  # seconds, if too many events failed in a row
+    failing: float | None  # seconds since an event failed, if no message was stored since
+    failed: int  # events since then; also those after a standstill
     database_gone: float | None  # seconds
     deletions_to_retry: int
 
 
 class Writer:
-    """``open_archive`` makes an :class:`Archive` on a new connection of its own.
+    """``connect`` opens a connection of its own (:func:`icearchive.store.connect.connect`), and
+    ``archive`` makes an :class:`Archive` on it.
 
     :meth:`put` and :meth:`heard` are for the connection to Discord. :meth:`step` does one thing and
     never raises; :meth:`run` calls it in a thread until :meth:`stop`."""
 
     def __init__(
         self,
-        open_archive: Callable[[], Archive],
+        connect: Callable[[], Conn],
+        archive: Callable[[Conn], Archive],
         waiting: Waiting | None = None,
         clock: Callable[[], float] = boot_time,
     ) -> None:
         self.waiting = Waiting(clock) if waiting is None else waiting
         self.for_reader = ForReader()
-        self._open_archive = open_archive
+        self._connect = connect
+        self._make_archive = archive
         self._clock = clock
         self._archive: Archive | None = None
+        self._line: socket.socket | None = None  # its connection, to cut it from outside
         self._owe = False  # every channel, before anything else is written
         self._heard = clock()
         self._silence_counted = False
@@ -145,11 +164,14 @@ class Writer:
         self._standing: tuple[float, Entry] | None = None
         self._may_stand = True
         self._in_a_row = 0
+        self._failing_since: float | None = None
+        self._failed_since = 0
         self._tries = 0  # of what is in hand
         self._retry = Numbers(2)  # deletions that failed: message, channel
         self._retry_at = 0.0
         self._profiled: set[int] = set()
-        self._profiled_at = clock()
+        self._forget_at = clock() + MAX_AGE
+        self._left: deque[int] = deque()  # members who left, for the next step
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
 
@@ -161,21 +183,47 @@ class Writer:
 
     def heard(self) -> None:
         """Any sign of life from Discord, the connection's own heartbeat included."""
-        self._heard = self._clock()
+        now = self._clock()
+        if now - self._heard > SILENCE:
+            # Also if it was counted when it began: a check may have come to its end meanwhile.
+            self._owe = True
+            self._wake.set()
+        self._heard = now
         self._silence_counted = False
+
+    def forget(self, author_id: int) -> None:
+        """A member left the archive (``Archive.opt_out`` is through). The next step, a minute from
+        now at most, forgets their ID and key. If another program did it, they go within the
+        hour."""
+        self._left.append(author_id)
+        self._wake.set()
 
     # ---------- running ----------
 
     async def run(self) -> None:
         while not self._stop.is_set():
             self._wake.clear()
-            wait = await asyncio.to_thread(self.step)
+            wait = await self._watched(self.step)
             if wait > 0 and not self._stop.is_set():
                 # After a failed try, something new changes nothing.
                 alarm = self._wake if self._idle else self._stop
                 with suppress(TimeoutError):
                     await asyncio.wait_for(alarm.wait(), wait)
-        await asyncio.to_thread(self._finish)
+        await self._watched(self._finish)
+
+    async def _watched(self, work: Callable[[], T]) -> T:
+        """Do it in a thread, and cut the connection if it hangs on a text that has waited for too
+        long, or for :data:`STOPPING` seconds at a stop."""
+        thread = asyncio.ensure_future(asyncio.to_thread(work))
+        overdue, stopping = False, 0.0
+        while not (await asyncio.wait({thread}, timeout=WATCH))[0]:
+            overdue |= self.waiting.expire()
+            stopping += WATCH if self._stop.is_set() else 0.0
+            line = self._line
+            if line is not None and (overdue or stopping > STOPPING):
+                with suppress(OSError):  # closed meanwhile
+                    line.shutdown(socket.SHUT_RDWR)
+        return thread.result()
 
     def stop(self) -> None:
         """Write what is left of the events that wait, for a few seconds at most. What isn't written
@@ -194,9 +242,7 @@ class Writer:
             log.warning("stopped with %s numbers not written; the next start checks", left)
         if self._archive is not None:
             self._archive.forget_cached_keys()
-            with suppress(Exception):
-                self._archive.conn.close()
-            self._archive = None
+            self._hang_up(self._archive.conn)
 
     @property
     def _idle(self) -> bool:
@@ -210,6 +256,8 @@ class Writer:
             texts_dropped=self.waiting.texts_dropped,
             numbers_dropped=self.waiting.numbers_dropped,
             standing_still=None if self._standing is None else now - self._standing[0],
+            failing=None if self._failing_since is None else now - self._failing_since,
+            failed=self._failed_since,
             database_gone=None if self._gone_since is None else now - self._gone_since,
             deletions_to_retry=len(self._retry),
         )
@@ -229,6 +277,7 @@ class Writer:
 
     def _step(self) -> float:
         now = self._clock()
+        self._forget_members(now)
         if now - self._heard > SILENCE and not self._silence_counted:
             self._owe = self._silence_counted = True
         if (
@@ -240,7 +289,7 @@ class Writer:
         task = self.waiting.next()
         if self._standing is not None and not self.waiting.holds(self._standing[1]):
             log.warning("the writer goes on; the texts that waited too long were dropped")
-            self._standing, self._may_stand, self._in_a_row = None, False, 0
+            self._standing, self._in_a_row = None, 0
             self._tries = 0
         retry = bool(self._retry) and now >= self._retry_at
         if task is None and not self._owe and not retry:
@@ -256,20 +305,38 @@ class Writer:
             self._database_is_back()
             return 0.0
         try:
-            self._write(archive, task)
+            stored = self._write(archive, task)
         except Exception as exc:
             return self._failed(archive, task, exc)
-        self._written(task)
+        self._written(task, stored)
         return 0.0
+
+    def _forget_members(self, now: float) -> None:
+        while self._left:
+            author_id = self._left.popleft()
+            self.waiting.forget_member(author_id)
+            self._profiled.discard(author_id)
+            if self._archive is not None:
+                self._archive.forget_cached_keys(author_id)
+        if now >= self._forget_at:
+            self._profiled.clear()
+            if self._archive is not None:
+                self._archive.forget_cached_keys()
+            self._forget_at = now + MAX_AGE
 
     def _ready(self) -> Archive:
         if self._archive is None or self._archive.conn.closed:
-            self._archive = None
+            if self._archive is not None:
+                self._hang_up(self._archive.conn)
             try:
-                archive = self._open_archive()
+                conn = self._connect()
             except psycopg.Error as exc:  # its text names the host and the user
                 raise StoreError.of(exc) from None
             try:
+                # A handle of our own: the connection's could be closed while another thread uses
+                # it, and its number be somebody else's by then.
+                self._line = socket.socket(fileno=os.dup(conn.fileno()))
+                archive = self._make_archive(conn)
                 self._note_what_is_owed(archive)
                 # Before anything else is written: see ``Reader.run``. Also on every new connection,
                 # because a database that was gone may have been restored.
@@ -282,11 +349,18 @@ class Writer:
                         self._waiting_noted = True
                     raise
             except BaseException:
-                with suppress(Exception):
-                    archive.conn.close()
+                self._hang_up(conn)
                 raise
             self._archive = archive
         return self._archive
+
+    def _hang_up(self, conn: Conn) -> None:
+        self._archive = None
+        with suppress(Exception):
+            conn.close()
+        if self._line is not None:
+            self._line.close()
+            self._line = None
 
     def _database_is_gone(self, exc: Exception) -> float:
         if self._gone_since is None:
@@ -301,11 +375,14 @@ class Writer:
             log.warning("events are written again")
         self._tries = 0
 
-    def _written(self, task: Task) -> None:
+    def _written(self, task: Task, stored: bool) -> None:
         self.waiting.done(task)
         self._database_is_back()
         if isinstance(task, Entry):
-            self._standing, self._may_stand, self._in_a_row = None, True, 0
+            self._standing, self._in_a_row = None, 0
+        if stored:  # nothing else says that messages can be written again
+            self._may_stand = True
+            self._failing_since, self._failed_since = None, 0
 
     def _failed(self, archive: Archive, task: Task, exc: Exception) -> float:
         kind = fault(exc)
@@ -327,19 +404,28 @@ class Writer:
         self.waiting.done(task)
         self._database_is_back()
         self._in_a_row += 1
+        self._one_more_failed()
         return 0.0
 
     def _stand_still(self, entry: Entry, exc: Exception) -> float:
         if self._standing is None:
             self._standing = (self._clock(), entry)
+            self._may_stand = False
+            self._one_more_failed()
             self._tries = 0
             log.error("%s failed events in a row, so the writer waits: %s", IN_A_ROW, _said(exc))
         self._tries += 1
         return min(MAX_WAIT, 2.0 ** min(self._tries - 1, 30))
 
+    def _one_more_failed(self) -> None:
+        if self._failing_since is None:
+            self._failing_since = self._clock()
+        self._failed_since += 1
+
     # ---------- writing ----------
 
-    def _write(self, archive: Archive, task: Task) -> None:
+    def _write(self, archive: Archive, task: Task) -> bool:
+        """Returns whether a message was stored."""
         if isinstance(task, Deleted):
             for mid, channel in task.rows:
                 archive.delete_message(mid, channel)
@@ -347,13 +433,20 @@ class Writer:
             self._note(archive, task.rows, Cause.DROPPED)
         elif isinstance(task, Lost):
             self._owe_all(archive)
+        elif isinstance(task.event, MessageCreated | MessageEdited):
+            return self._message(archive, task.event.message)
         else:
             self._event(archive, task.event)
+        return False
 
     def _note_what_is_owed(self, archive: Archive) -> None:
         if self._owe:
-            self._owe_all(archive)
-            self._owe = False
+            self._owe = False  # first: the connection's thread may set it again meanwhile
+            try:
+                self._owe_all(archive)
+            except BaseException:
+                self._owe = True
+                raise
 
     def _owe_all(self, archive: Archive) -> None:
         """A channel with nothing in it owes no check, so catching up has to follow."""
@@ -361,9 +454,7 @@ class Writer:
         self.for_reader.catch_up = True
 
     def _event(self, archive: Archive, event: Event) -> None:
-        if isinstance(event, MessageCreated | MessageEdited):
-            self._message(archive, event.message)
-        elif isinstance(event, MessagesDeleted):
+        if isinstance(event, MessagesDeleted):
             if len(event.message_ids) > AT_ONCE:
                 self.waiting.only_numbers(event)
                 return
@@ -378,13 +469,13 @@ class Writer:
         elif isinstance(event, Gap):
             self._owe_all(archive)
 
-    def _message(self, archive: Archive, message: Message) -> None:
+    def _message(self, archive: Archive, message: Message) -> bool:
         try:
             stored = archive.save_message(message, "live")
         except ChannelNotStoredError:
             # The channel is saved first and then read, so this message isn't missed.
             self.for_reader.relist = True
-            return
+            return False
         if not stored and message.is_blank:
             # Nobody knows whether its member left it blank, or the bot can't see the content.
             self._unclear(
@@ -392,13 +483,11 @@ class Writer:
             )
         elif stored:
             self._profile(archive, message)
+        return stored
 
     def _profile(self, archive: Archive, message: Message) -> None:
         """The member's names, once an hour at most and only if they changed. The message is stored,
         so an error here costs no more than the names."""
-        now = self._clock()
-        if now - self._profiled_at > 3600:
-            self._profiled, self._profiled_at = set(), now
         if message.author.id in self._profiled:
             return
         try:

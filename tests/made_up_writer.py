@@ -12,8 +12,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 
-import psycopg
-
 from icearchive.capture.source import (
     Event,
     Gap,
@@ -33,10 +31,11 @@ from icearchive.store.archive import (
     StoreError,
 )
 from icearchive.store.checks import Checks
+from icearchive.store.connect import connect
 from tests import store_model as judge
-from tests.made_up_discord import CHANNELS, ROUNDS, Step, World, plan
+from tests.made_up_discord import CHANNELS, PEOPLE, ROUNDS, Step, World, plan
 from tests.pg import KEYRING, Conn
-from tests.store_model import Post
+from tests.store_model import Member, Post
 
 FAULTS = ("lost", "unknown", "locked", "refused", "a mistake")
 MORE = {
@@ -165,11 +164,14 @@ class WriterWorld(World):
     def _new_writer(self) -> Writer:
         self.put.clear()
         self.saved.clear()
-        return Writer(self._open, Waiting(self.clock, max_events=8), self.clock)
+        return Writer(self._open, self._archive_on, Waiting(self.clock, max_events=8), self.clock)
 
-    def _open(self) -> Archive:
+    def _open(self) -> Conn:
         conn = self._connect()
         self._connections.append(conn)
+        return conn
+
+    def _archive_on(self, conn: Conn) -> Archive:
         archive = Watched(conn, KEYRING, self.archive.blobs)
         archive.answers_lag = self.archive.answers_lag
         archive.world = self
@@ -187,12 +189,12 @@ class WriterWorld(World):
             # Each fails, and then its number can be noted.
             self.faults += ["a mistake", ""] * IN_A_ROW + ["a mistake"] * more[0]
         elif kind == "hour":
-            self.clock.now += 3601
+            for _ in range(13):
+                self.clock.now += 277
+                self.writer.heard()
             self.note("an hour passes")
         elif kind == "silence":
-            self.clock.now += 301
-            self.note("nothing is heard for five minutes")
-            self.work(heard=False)
+            self.silence(noticed=n % 2 == 0)
         elif kind == "lost events":
             self.lose_events()
         elif kind == "crash":
@@ -267,6 +269,19 @@ class WriterWorld(World):
         self.delivered.clear()
         self.needs_check |= set(CHANNELS)
         self.writer.put(Gap())
+
+    def silence(self, noticed: bool) -> None:
+        """The connection is dead, and nobody says so. That events are lost is known here only by
+        the check that the writer owes. ``noticed``: it looks before the silence ends."""
+        self.note(f"nothing is heard for five minutes; {len(self.events)} events are lost")
+        self.events.clear()
+        self.delivered.clear()
+        self.clock.now += 301
+        self.work(heard=not noticed)
+
+    def _left(self, member: Member) -> None:
+        super()._left(member)
+        self.writer.forget(PEOPLE[member.name].id)
 
     def crash(self) -> None:
         self.note("the program dies, and starts again")
@@ -353,4 +368,4 @@ class WriterWorld(World):
 
 
 def connector(dsn: str) -> Callable[[], Conn]:
-    return lambda: psycopg.connect(dsn)
+    return lambda: connect(dsn)

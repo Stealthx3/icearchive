@@ -1529,9 +1529,13 @@ class Archive:
         self._txn_keys[author.id] = (key_id, data_key)
         return key_id, data_key
 
-    def forget_cached_keys(self) -> None:
-        """Drop unwrapped keys from memory (after an erasure elsewhere, or on shutdown)."""
-        self._keys.clear()
+    def forget_cached_keys(self, author_id: int | None = None) -> None:
+        """Drop unwrapped keys from memory (after somebody left elsewhere, or on shutdown).
+        ``author_id``: only that member's."""
+        if author_id is None:
+            self._keys.clear()
+        else:
+            self._keys.pop(author_id, None)
 
     def _open(self, key_id: str, wrapped: Any) -> bytes:
         return crypto.unwrap_key(

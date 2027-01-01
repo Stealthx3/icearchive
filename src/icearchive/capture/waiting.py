@@ -31,7 +31,9 @@ from icearchive.capture.source import (
 
 MAX_EVENTS = 10_000  # an assumption. A deletion of many counts as many
 MAX_BYTES = 64 * 1024 * 1024  # of text; an assumption
-MAX_AGE = 3600.0  # seconds; an assumption. Far below the life of an early marker (EARLY_KEPT)
+# Seconds; an assumption. A minute less than the hour that members are told, because a writer with
+# nothing to do looks once a minute. Far below the life of an early marker (EARLY_KEPT).
+MAX_AGE = 3540.0
 MAX_NUMBERS = 1_000_000  # of deleted and changed messages together
 AT_ONCE = 200  # numbers written in one go
 _LARGEST = 2**63 - 1  # no ID is larger, and the database takes none that is
@@ -61,6 +63,14 @@ class Numbers:
     def first(self, n: int) -> list[tuple[int, ...]]:
         end = self._done + n
         return list(zip(*(c[self._done : end] for c in self._columns), strict=True))
+
+    def drop(self, column: int, value: int) -> None:
+        """Forget every row with that value there. Not while the first ones are being written."""
+        keep = [
+            i for i in range(self._done, len(self._columns[0])) if self._columns[column][i] != value
+        ]
+        self._columns = [array("Q", (c[i] for i in keep)) for c in self._columns]
+        self._done = 0
 
     def forget(self, n: int) -> None:
         """The first ``n`` are written. Meanwhile others may have been added behind them."""
@@ -153,12 +163,7 @@ class Waiting:
         """What to write now; the same again until it is :meth:`done`. An event in hand is dropped
         like the others when something has waited too long."""
         with self._lock:
-            oldest = self._hand or (self._events[0] if self._events else None)
-            if oldest is not None and self._clock() - oldest.arrived > self._max[2]:
-                if self._hand is not None:
-                    self._give_up(self._hand.event)
-                    self._hand = None
-                self._drop_texts()
+            self._expire()
             # Deletions first: whatever else is known of those messages doesn't matter any more.
             if self._deleted:
                 return Deleted(self._deleted.first(AT_ONCE))
@@ -171,6 +176,23 @@ class Waiting:
                 self._weight -= self._hand.weight
                 self._size -= self._hand.size
             return self._hand
+
+    def expire(self) -> bool:
+        """Drop the texts if one has waited too long; also while something is being written. Returns
+        whether the one in hand was dropped: then whoever writes it still holds it."""
+        with self._lock:
+            return self._expire()
+
+    def _expire(self) -> bool:
+        hand = self._hand
+        oldest = hand or (self._events[0] if self._events else None)
+        if oldest is None or self._clock() - oldest.arrived <= self._max[2]:
+            return False
+        if hand is not None:
+            self._give_up(hand.event)
+            self._hand = None
+        self._drop_texts()
+        return hand is not None
 
     def done(self, task: Task) -> None:
         with self._lock:
@@ -200,6 +222,12 @@ class Waiting:
                 self._give_up(self._hand.event)
                 self._hand = None
             self._drop_texts()
+
+    def forget_member(self, author_id: int) -> None:
+        """They left. The numbers of their changed messages go; nothing would be noted for them.
+        What they wrote keeps its turn: it is refused then, and leaves its placeholder."""
+        with self._lock:
+            self._changed.drop(2, author_id)
 
     def _drop_texts(self) -> None:
         for entry in self._events:

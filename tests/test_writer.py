@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import socket
+import threading
 import time
 import tracemalloc
 from collections.abc import Sequence
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -33,11 +35,32 @@ from icearchive.store.archive import (
     ConnectionLostError,
     StoreError,
 )
-from tests.synthetic import BOT, GENERAL, SAM, T0, edited_at, message
+from tests.synthetic import ALEX, BOT, GENERAL, SAM, T0, edited_at, message
 
 SECRET = "the planted words"  # of a member
 LOCKED = StoreError("database error 55P03", "55P03", retryable=True)
 LOST = ConnectionLostError("database connection lost")
+
+
+class FakeConn:
+    """A connection, as far as the writer cares. Reading from it hangs until somebody cuts it."""
+
+    def __init__(self) -> None:
+        self._here, self._there = socket.socketpair()
+        self.closed = False
+
+    def fileno(self) -> int:
+        return self._here.fileno()
+
+    def hang(self) -> None:
+        self._here.settimeout(10)
+        assert self._here.recv(1) == b""
+        self.closed = True
+
+    def close(self) -> None:
+        self.closed = True
+        self._here.close()
+        self._there.close()
 
 
 class Store:
@@ -48,16 +71,34 @@ class Store:
         self.fails: dict[str, Exception | list[Exception]] = {}
         self.opened = 0
         self.stored = True
-        self.conn = SimpleNamespace(closed=False, close=lambda: None)
+        self.forgotten: list[int | None] = []
+        self.hangs = ""  # this call, once
+        self.hanging = threading.Event()
+        self.conns: list[FakeConn] = []
 
-    def open(self) -> Archive:
+    @property
+    def conn(self) -> FakeConn:
+        return self.conns[-1]
+
+    def connect(self) -> Any:
         self.opened += 1
-        self.conn = SimpleNamespace(closed=False, close=lambda: None)
+        self.conns.append(FakeConn())
         self.call("open")
+        return self.conn
+
+    def archive(self, conn: Any) -> Archive:
+        self.call("archive")
         return self  # type: ignore[return-value]
 
     def call(self, name: str, *about: object) -> None:
         note = " ".join([name, *map(str, about)])
+        if note == self.hangs:
+            self.hangs = ""
+            self.hanging.set()
+            self.conn.hang()
+            raise LOST
+        if self.conn.closed:
+            raise LOST
         for key in (note, name):
             failure = self.fails.get(key)
             if isinstance(failure, list):
@@ -65,7 +106,8 @@ class Store:
             if failure is not None:
                 self.conn.closed = isinstance(failure, ConnectionLostError | CommitUnknownError)
                 raise failure
-        self.calls.append(note)
+        if note != "archive":
+            self.calls.append(note)
 
     def written(self) -> list[str]:
         """Without what every connection begins with."""
@@ -90,8 +132,8 @@ class Store:
         self.call("profile")
         return True
 
-    def forget_cached_keys(self) -> None:
-        pass
+    def forget_cached_keys(self, author_id: int | None = None) -> None:
+        self.forgotten.append(author_id)
 
 
 class NotedChecks:
@@ -134,7 +176,7 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Store:
 
 @pytest.fixture
 def writer(store: Store, clock: Clock) -> Writer:
-    w = Writer(store.open, Waiting(clock, max_events=50), clock)
+    w = Writer(store.connect, store.archive, Waiting(clock, max_events=50), clock)
     w._profiled.add(SAM.id)  # profiles have a test of their own
     return w
 
@@ -156,6 +198,14 @@ def drain(writer: Writer, steps: int = 200) -> None:
         if writer.step() > 0:
             return
     raise AssertionError("it never ends")
+
+
+def later(writer: Writer, clock: Clock, seconds: float) -> None:
+    """Time passes, and Discord's heartbeat is heard all the while."""
+    end = clock.now + seconds
+    while clock.now < end:
+        clock.now = min(end, clock.now + 41)
+        writer.heard()
 
 
 def noted(mid: int, cause: Cause) -> str:
@@ -295,8 +345,7 @@ def test_a_text_waits_for_an_hour_at_most(writer: Writer, store: Store, clock: C
     writer.put(edit(1))
     writer.put(new(2))
     writer.step()  # it is in hand
-    clock.now += 3601
-    writer.heard()
+    later(writer, clock, 3601)
     assert not writer.markers_may_end()
     store.fails = {}
     drain(writer)
@@ -305,7 +354,9 @@ def test_a_text_waits_for_an_hour_at_most(writer: Writer, store: Store, clock: C
 
 
 def test_more_numbers_than_fit(store: Store, clock: Clock) -> None:
-    writer = Writer(store.open, Waiting(clock, max_events=1, max_numbers=3), clock)
+    writer = Writer(
+        store.connect, store.archive, Waiting(clock, max_events=1, max_numbers=3), clock
+    )
     writer.put(gone(1, 2, 3, 4, 5))
     drain(writer)
     assert store.written() == ["delete 1", "delete 2", "delete 3", "owe"]
@@ -439,12 +490,10 @@ def test_a_standstill_has_an_end(writer: Writer, store: Store, clock: Clock) -> 
     assert writer.state().database_gone is None
     given_up = [noted(n, Cause.NOT_WRITTEN) for n in range(1, IN_A_ROW)]
     assert store.written() == given_up
-    clock.now += 1800
-    writer.heard()
+    later(writer, clock, 1800)
     writer.step()
     assert writer.state().standing_still == 1800
-    clock.now += 1801
-    writer.heard()
+    later(writer, clock, 1801)
     writer.put(new(9))  # the texts go, and this one with them
     writer.step()
     writer.put(new(6))
@@ -494,14 +543,119 @@ def test_no_second_standstill_for_the_same_mistake(
         writer.put(new(mid))
     while writer.step() == 0:
         pass
-    clock.now += 3601
-    writer.heard()
+    later(writer, clock, 3601)
     writer.step()
     for mid in range(11, 31):
         writer.put(new(mid))
+    # None of these says that messages can be written again.
+    writer.put(gone(1))
+    writer.put(Gap())
+    writer.put(NotUnderstood(GENERAL, (2,), False, "a field"))
+    for mid in range(31, 41):
+        writer.put(new(mid))
     drain(writer)
     assert writer.state().standing_still is None
-    assert store.written()[-1] == noted(30, Cause.NOT_WRITTEN)
+    assert store.written()[-1] == noted(40, Cause.NOT_WRITTEN)
+
+
+def test_it_goes_on_saying_that_events_fail(writer: Writer, store: Store, clock: Clock) -> None:
+    """Also after the standstill, when nothing stands still any more: until a message is stored."""
+    store.fails = {"save": RuntimeError("a mistake")}
+    for mid in range(1, 6):
+        writer.put(new(mid))
+    while writer.step() == 0:
+        pass
+    assert (writer.state().failing, writer.state().failed) == (0, 5)
+    for _ in range(3):  # tried again, but it is the same one
+        writer.step()
+    assert writer.state().failed == 5
+    later(writer, clock, 3601)
+    writer.step()
+    for mid in range(11, 14):
+        writer.put(new(mid))
+    writer.put(gone(1))
+    writer.waiting.only_numbers(gone(2))  # numbers aren't an event
+    store.fails["delete 1"] = RuntimeError("a mistake")
+    drain(writer)
+    assert writer.state().standing_still is None
+    assert (writer.state().failing, writer.state().failed) == (3601, 9)
+    store.fails = {}
+    store.stored = False
+    writer.put(gone(3))
+    writer.put(new(4))  # not wanted, so it says nothing either
+    drain(writer)
+    assert (writer.state().failing, writer.state().failed) == (3601, 9)
+    store.stored = True
+    writer.put(new(20))
+    drain(writer)
+    assert (writer.state().failing, writer.state().failed) == (None, 0)
+
+
+def test_a_stored_message_allows_a_standstill_again(
+    writer: Writer, store: Store, clock: Clock
+) -> None:
+    store.fails = {"save": RuntimeError("a mistake")}
+    for mid in range(1, 6):
+        writer.put(new(mid))
+    while writer.step() == 0:
+        pass
+    later(writer, clock, 3601)
+    writer.step()
+    store.fails = {}
+    writer.put(new(10))
+    drain(writer)
+    store.fails = {"save": RuntimeError("another mistake")}
+    for mid in range(11, 16):
+        writer.put(new(mid))
+    while writer.step() == 0:
+        pass
+    assert writer.state().standing_still is not None
+
+
+# ---------- who left ----------
+
+
+def test_who_left_is_forgotten_at_once(writer: Writer, store: Store, clock: Clock) -> None:
+    """Also if nothing more is written. And if they come back, their name is stored again."""
+    writer._profiled.clear()
+    writer.put(new(1))
+    drain(writer)
+    writer.forget(SAM.id)
+    writer.step()
+    assert SAM.id not in writer._profiled
+    assert store.forgotten == [SAM.id]
+    writer.put(new(2))
+    drain(writer)
+    assert store.written() == ["save 1", "profile", "save 2", "profile"]
+
+
+def test_who_left_leaves_no_number_that_waits(writer: Writer, store: Store, clock: Clock) -> None:
+    """Without the database, what is left of their edits would wait for as long as it is gone."""
+    store.fails = {"save": LOST}
+    writer.put(edit(1))
+    writer.put(MessageEdited(edited_at(T0, 2, ALEX, "words")))
+    writer.step()
+    later(writer, clock, 3601)
+    store.fails = {"open": LOST}
+    writer.step()
+    writer.forget(SAM.id)
+    writer.step()
+    store.fails = {}
+    drain(writer)
+    assert f"unclear 2 dropped {{2: {ALEX.id}}}" in store.written()
+    assert not [c for c in store.written() if str(SAM.id) in c]
+
+
+def test_who_left_elsewhere_is_forgotten_within_the_hour(
+    writer: Writer, store: Store, clock: Clock
+) -> None:
+    """The operator's command is another program, and can't tell the writer."""
+    writer.put(new(1))
+    drain(writer)
+    later(writer, clock, 3600)
+    writer.step()
+    assert not writer._profiled
+    assert store.forgotten == [None]
 
 
 # ---------- silence ----------
@@ -510,13 +664,43 @@ def test_no_second_standstill_for_the_same_mistake(
 def test_five_minutes_of_silence_owe_every_check(
     writer: Writer, store: Store, clock: Clock
 ) -> None:
+    """When it begins, and again when it ends: a check may have come to its end meanwhile."""
     clock.now += 301
-    writer.step()
-    writer.step()
-    assert store.written() == ["owe"]  # once
+    for _ in range(3):
+        writer.step()
+    assert store.written() == ["owe"]
     writer.heard()
+    for _ in range(3):
+        writer.step()
+    assert store.written() == ["owe", "owe"]
+
+
+def test_a_silence_that_ends_before_anybody_looked(
+    writer: Writer, store: Store, clock: Clock
+) -> None:
+    """The machine slept, and the first to wake is the connection."""
     clock.now += 301
+    writer.heard()
     writer.step()
+    assert store.written() == ["owe"]
+
+
+def test_a_silence_ends_while_a_check_is_being_owed(
+    writer: Writer, store: Store, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The connection and the writer are two threads."""
+    owe = NotedChecks.owe
+
+    def and_heard(self: NotedChecks) -> int:
+        n = owe(self)
+        if store.written() == ["owe"]:
+            writer.heard()
+        return n
+
+    monkeypatch.setattr(NotedChecks, "owe", and_heard)
+    clock.now += 301
+    for _ in range(3):
+        writer.step()
     assert store.written() == ["owe", "owe"]
 
 
@@ -576,6 +760,72 @@ def test_a_stop_while_it_waits(writer: Writer, store: Store, caplog: Any) -> Non
     writer.put(edit(1))
     assert run(writer, 0.2) < 2
     assert "the next start checks" in caplog.text
+
+
+@pytest.fixture
+def impatient(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(writer_module, "WATCH", 0.02)
+    monkeypatch.setattr(writer_module, "STOPPING", 0.2)
+
+
+HANGS = ["archive", "remove_who_left", "save 1"]
+
+
+@pytest.mark.parametrize("where", HANGS)
+@pytest.mark.usefixtures("impatient")
+def test_a_hanging_database_keeps_no_text(
+    writer: Writer, store: Store, clock: Clock, where: str
+) -> None:
+    store.hangs = where
+    writer.put(new(1))
+    writer.put(edit(2))
+
+    async def go() -> None:
+        task = asyncio.create_task(writer.run())
+        await asyncio.to_thread(store.hanging.wait, 5)
+        await asyncio.sleep(0.1)
+        assert writer.state().database_gone is None  # it hangs, and nobody has noticed
+        later(writer, clock, 3601)
+        async with asyncio.timeout(5):
+            while writer.state().database_gone is None:
+                await asyncio.sleep(0.01)
+        assert writer.state().oldest is None
+        assert writer.state().texts_dropped == 2
+        writer.stop()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(go())
+    assert store.written() == [noted(2, Cause.DROPPED), "owe"]
+
+
+@pytest.mark.parametrize("where", HANGS)
+@pytest.mark.usefixtures("impatient")
+def test_a_hanging_database_holds_up_no_stop(writer: Writer, store: Store, where: str) -> None:
+    store.hangs = where
+    writer.put(edit(1))
+    assert run(writer, 0.2) < 2
+    assert store.written() == [noted(1, Cause.DROPPED), "owe"]
+
+
+@pytest.mark.usefixtures("impatient")
+def test_nor_if_it_hangs_at_the_stop(writer: Writer, store: Store) -> None:
+    store.hangs = "owe"
+    writer.put(new(1))
+    writer.stop()
+    assert run(writer) < 2
+
+
+def test_connections_are_closed(writer: Writer, store: Store) -> None:
+    """Also if something fails before there is an archive on it."""
+    before = len(os.listdir("/proc/self/fd"))
+    store.fails = {"archive": [LOST] * 5, "remove_who_left": [LOCKED] * 5, "save": [LOST] * 5}
+    writer.put(new(1))
+    for _ in range(20):
+        writer.step()
+    writer.stop()
+    writer._finish()
+    assert store.opened == 16
+    assert len(os.listdir("/proc/self/fd")) == before
 
 
 # ---------- nothing of an event is said ----------

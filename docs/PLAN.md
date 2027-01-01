@@ -196,6 +196,10 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [x] The writer, too, begins only after `remove_who_left` is through (`Reader.run` does it for everything that reads).
   - [ ] Logs and `status` name no message by its ID, only at DEBUG; the setting for the log's level says so. The restore
     command calls `Checks.restored()` also when only the keys were restored.
+  - [ ] Step 3, the judge: in `places_at_the_end` a placeholder is excused only by a reason from when its message was stored,
+    not by any further up; and `catch_up` in `tests/made_up_writer.py` ends once the channels were caught up.
+  - [ ] Step 3, the model: channels that are deleted, and steps that hang. Later: channels that are moved, and clocks that jump.
+  - [ ] Only one writer at a time: a lock in the database, held for as long as it runs. Before anything starts the writer.
   - [ ] Step 4, start and stop: "last seen listed" (`listed_at`) is renewed with the hourly list and at an orderly stop, so a
     gap doesn't cover days that were captured. Two tests: a run over several days with a channel taken off the list at the
     end, and then a restore from a backup that lacks the messages of those days. The check brings them back.

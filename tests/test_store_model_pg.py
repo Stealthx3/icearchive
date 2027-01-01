@@ -296,6 +296,18 @@ def test_an_old_event_after_it_was_off_the_list(world: World, sam: Member) -> No
     assert world.archive.read_message(world.ids[post.number][0]) is None
 
 
+def test_a_deletion_nobody_understands_off_the_list(world: World, sam: Member) -> None:
+    """Nothing notes it, and the old event after that would bring the message back."""
+    world.put_on_list(GENERAL, False)
+    post = world.write(sam, GENERAL)
+    world.delete(post, understood=False)
+    world.catch_up()
+    world.put_on_list(GENERAL, True)
+    world.deliver_again(1)
+    assert world.archive.read_message(world.ids[post.number][0]) is None
+    world.settle()
+
+
 def test_an_old_event_from_before_the_last_start(world: World, sam: Member) -> None:
     """The one case left (docs/design/leaving.md, section 7): posted before the gap, not stored, and
     edited in the gap, of which nothing is noted. So its old version shows until it is read."""

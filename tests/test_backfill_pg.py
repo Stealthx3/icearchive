@@ -1713,9 +1713,15 @@ def test_three_odd_messages_on_a_page_stop_the_channel(
     """Then it is rather Discord's format that changed, and the cursor would pass everything."""
     server = raw_server()
     odd = spoil(server, GENERAL, 1, 3, 5)
-    report = start(server, (GENERAL, MEDIA))
-    for mid in odd:  # which ones and why: what the operator has to pass on
-        assert f"message {mid} can't be understood: no mentions" in caplog.text
+    with caplog.at_level("INFO"):
+        report = start(server, (GENERAL, MEDIA))
+    why = f"a message in channel {GENERAL} can't be understood: no mentions"
+    assert caplog.text.count(why) == 3
+    assert not any(str(mid) in caplog.text for mid in odd)  # a number can lead to who wrote it
+    caplog.clear()
+    with caplog.at_level("DEBUG"):
+        start(server, (GENERAL, MEDIA))
+    assert all(str(mid) in caplog.text for mid in odd)
     assert report.ended_early is None
     assert report.channels == {GENERAL: Outcome.FAILED, MEDIA: Outcome.FINISHED}
     assert report.messages_refused == {GENERAL: 3}

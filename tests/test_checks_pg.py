@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
 
 from icearchive.model import Author, Channel, Message
 from icearchive.store import archive as archive_module
-from icearchive.store.archive import MANY_QUESTIONS, Archive, CommitUnknownError, Stretch
+from icearchive.store.archive import MANY_QUESTIONS, Archive, CommitUnknownError, Listing, Stretch
 from icearchive.store.checks import Checks, CheckState
 from tests.breaking_proxy import BreakingProxy
 from tests.pg import KEYRING, Conn
@@ -119,6 +120,64 @@ def test_unlisted_channels_are_checked_and_deleted_ones_not(
     archive.redact_channel(MEDIA)
     assert checks.owe() == 1
     assert [c.channel_id for c in checks.due()] == [GENERAL]
+
+
+def test_back_on_the_list_without_saying_when(checks: Checks, archive: Archive) -> None:
+    """Then what was posted meanwhile would be taken, and nobody would notice."""
+    general = Channel(GENERAL, GUILD, "general")
+    archive.save_channel(general, True, Listing(T0, itself=True))
+    archive.unlist(GENERAL)
+    with pytest.raises(ValueError, match="listing"):
+        archive.save_channel(general, archived=True)
+    assert not next(c for c in archive.stored_channels() if c.id == GENERAL).listed
+    archive.save_channel(general, True, Listing(T0 + timedelta(days=1), itself=True))
+    assert len(archive.gaps()) == 1
+
+
+@pytest.mark.parametrize("what", ["text", "file"])
+@pytest.mark.parametrize("then", ["an edit", "leaving"])
+def test_nothing_slips_through_between_two_queries(
+    archive: Archive,
+    second: Archive,
+    monkeypatch: pytest.MonkeyPatch,
+    what: str,
+    then: str,
+) -> None:
+    """The refusal goes just after the reader's first query was answered. Whoever asks whether a
+    message is hidden, and then for its words, shows the old ones here."""
+    old = message(7, author=SAM, content="the old words", attachments=(image(5001),))
+    archive.save_message(old, "live", {5001: b"x" * 1024})
+    Checks(archive).unclear(GENERAL, [7])
+    now = archive.now() + timedelta(seconds=1)
+    new = edited_at(now, mid=7, author=SAM, content="the new words")
+    real, asked = Archive._execute, 0
+
+    def and_then(self: Archive, *args: Any) -> Any:
+        nonlocal asked
+        answer = real(self, *args)
+        if self is archive:
+            asked += 1
+            if asked == 1 and then == "an edit":
+                assert second.save_message(new, "backfill", read_at=now)
+            elif asked == 1:
+                second.opt_out(SAM.id)
+        return answer
+
+    monkeypatch.setattr(Archive, "_execute", and_then)
+    if what == "text":
+        assert "the old words" not in str(archive.read_message(7))
+    else:
+        assert archive.read_attachment(5001) is None
+    assert asked >= 1
+
+
+def test_what_hides_a_message_sees_what_the_query_sees(pg_conn: Conn, archive: Archive) -> None:
+    """As VOLATILE each of them would take a newer snapshot than the query that reads the words."""
+    rows = pg_conn.execute(
+        "SELECT proname, provolatile::text FROM pg_proc"
+        " WHERE proname IN ('is_outdated', 'is_hidden', 'is_unchecked') ORDER BY 1"
+    ).fetchall()
+    assert rows == [("is_hidden", "s"), ("is_outdated", "s"), ("is_unchecked", "s")]
 
 
 def test_unreadable_keeps_what_is_owed(checks: Checks) -> None:

@@ -15,7 +15,7 @@ import pytest
 
 from icearchive import crypto
 from icearchive.model import Author, Channel, Message
-from icearchive.store.archive import Archive, Cursor, Edge, Stretch, snowflake_time
+from icearchive.store.archive import Archive, Cursor, Edge, Stretch, snowflake_at, snowflake_time
 from icearchive.store.checks import Checks
 from icearchive.store.migrate import LEDGER_DDL, discover, migrate
 from tests.pg import KEYRING, Conn, blocked, count, in_thread
@@ -110,6 +110,36 @@ def test_leaving_again_and_a_restore_start_it_again(archive: Archive) -> None:
     assert row == (False,)
 
 
+def test_a_mention_in_flight_while_they_leave(
+    archive: Archive, second: Archive, pg_conn: Conn
+) -> None:
+    """It was sealed before they left and is stored after. The job waits for it, or it would count
+    as done."""
+    text = f"ask <@{SAM.id}>"
+    with second._write():
+        second.save_message(message(1, content=text), "live")
+        archive.opt_out(SAM.id)
+        t, _ = in_thread(archive.forget_mentions)
+        assert blocked(t)
+    t.join(5)
+    assert KEYRING.mention(SAM.id) not in sealed_text(archive, pg_conn, 1)
+
+
+def test_a_mention_beside_a_file_after_they_left(archive: Archive, pg_conn: Conn) -> None:
+    archive.opt_out(SAM.id)
+    archive.forget_mentions()
+    picture = replace(image(5001), description=f"for <@{SAM.id}>")
+    archive.save_message(message(1, attachments=(picture,)), "live")
+    row = pg_conn.execute(
+        "SELECT k.key_id::text, k.wrapped_key, a.sealed_meta FROM attachments a"
+        " JOIN keystore.author_keys k USING (key_id)"
+    ).fetchone()
+    assert row is not None
+    key = crypto.unwrap_key(KEYRING.kek, bytes(row[1]), row[0])
+    meta = crypto.open_sealed(key, bytes(row[2]), b"attachment:5001:meta").decode()
+    assert SOMEONE in meta
+
+
 def test_replies_to_them(archive: Archive, pg_conn: Conn) -> None:
     """A reply holds the ID of the message it answers."""
     archive.save_message(message(1, author=SAM), "live")
@@ -132,6 +162,32 @@ def test_a_reply_in_flight_while_they_leave(
         t, _ = in_thread(lambda: archive.opt_out(SAM.id))
         assert blocked(t), "or the reply would keep the ID"
     t.join(5)
+    assert reply_to(pg_conn, 2) is None
+
+
+@pytest.mark.parametrize("why", ["past the retention", "in a gap"])
+def test_a_reply_to_what_is_never_taken(archive: Archive, pg_conn: Conn, why: str) -> None:
+    """Nothing would say later that the ID is theirs, so it isn't kept to begin with."""
+    now = archive.now()
+    old, new = snowflake_at(now - timedelta(days=60)), snowflake_at(now)
+    if why == "past the retention":
+        pg_conn.execute("UPDATE channels SET retention_days = 30")
+    else:
+        pg_conn.execute(
+            "INSERT INTO rights.capture_gaps VALUES (%s, %s, %s)",
+            (GENERAL, now - timedelta(days=90), now - timedelta(days=30)),
+        )
+    answer = replace(reply(new, to=old, answered=SAM), created_at=now)
+    assert archive.save_message(answer, "live")
+    assert reply_to(pg_conn, new) is None
+
+
+def test_a_reply_read_before_what_it_answers(archive: Archive, pg_conn: Conn) -> None:
+    """Reading goes backwards, so that is how most of them come."""
+    archive.save_message(reply(2, to=1, answered=SAM), "backfill")
+    assert reply_to(pg_conn, 2) == 1
+    archive.opt_out(SAM.id)
+    archive.save_message(message(1, author=SAM), "backfill", read_at=archive.now())
     assert reply_to(pg_conn, 2) is None
 
 
@@ -248,6 +304,54 @@ def test_a_position_with_nothing_else_around(archive: Archive) -> None:
     archive.opt_out(SAM.id)
     cursor = archive.cursor(GENERAL)
     assert (cursor.oldest, cursor.newest, cursor.backfill_done) == (None, None, False)
+
+
+# ---------- keys ----------
+
+
+def test_a_destroyed_key_tells_only_the_day(archive: Archive, pg_conn: Conn) -> None:
+    """When it was made is about when they first wrote, and together with the moment they left that
+    could point to them."""
+    archive.save_profile(SAM)
+    pg_conn.execute("UPDATE keystore.author_keys SET created_at = now() - interval '40 days'")
+    archive.opt_out(SAM.id)
+    row = pg_conn.execute(
+        "SELECT created_at = destroyed_at, destroyed_at ="
+        " date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        " FROM keystore.author_keys"
+    ).fetchone()
+    assert row == (True, True)
+
+
+LIVE_KEYS = "SELECT count(*) FROM keystore.author_keys WHERE wrapped_key IS NOT NULL"
+
+
+def test_an_old_backup_of_the_keys_after_the_return(archive: Archive, pg_conn: Conn) -> None:
+    """It has the key from before they left. With that, older backups of the archive could be read."""
+    archive.save_profile(SAM)
+    pg_conn.execute("CREATE TEMP TABLE kept AS TABLE keystore.author_keys")
+    archive.opt_out(SAM.id)
+    archive.opt_in(SAM.id, archive.now())
+    with pg_conn.transaction():
+        pg_conn.execute("SET LOCAL session_replication_role = replica")
+        pg_conn.execute("DELETE FROM keystore.author_keys")
+        pg_conn.execute("INSERT INTO keystore.author_keys SELECT * FROM kept")
+    Checks(archive).restored()
+    assert count(pg_conn, LIVE_KEYS) == 0
+    archive.save_profile(SAM)
+    assert archive.read_profile(SAM.id) is not None  # under a new one
+
+
+def test_the_key_from_after_the_return_stays(archive: Archive, pg_conn: Conn) -> None:
+    """Even if it looks older than the return, because Discord's clock is ahead."""
+    archive.save_profile(SAM)
+    archive.opt_out(SAM.id)
+    back = archive.now() + timedelta(hours=1)
+    archive.opt_in(SAM.id, back)
+    post = replace(message(1, author=SAM), created_at=back + timedelta(hours=1))
+    assert archive.save_message(post, "live")
+    Checks(archive).restored()
+    assert count(pg_conn, LIVE_KEYS) == 1
 
 
 # ---------- names, profiles, lists ----------
@@ -374,6 +478,61 @@ def test_the_migration_takes_over_the_old_lists(pg_conn: Conn) -> None:
         "leavers",
         "off_list",
     }
+
+
+def test_the_migration_takes_over_marks(pg_conn: Conn) -> None:
+    """Withheld words stay hidden until Discord was asked, hidden names go, and so do edits that
+    waited for their message."""
+    pg_conn.execute(LEDGER_DDL)
+    for m in (m for m in discover() if m.version < 12):
+        pg_conn.execute(m.sql.encode())
+        pg_conn.execute(
+            "INSERT INTO icearchive_migrations (version, name, checksum) VALUES (%s, %s, %s)",
+            (m.version, m.name, m.checksum),
+        )
+    pg_conn.execute("INSERT INTO guilds (guild_id, name) VALUES (%s, 'Example')", (GUILD,))
+    pg_conn.execute(
+        "INSERT INTO channels (channel_id, guild_id, kind, name, archived)"
+        " VALUES (%s, %s, 'text', 'general', true)",
+        (GENERAL, GUILD),
+    )
+    pg_conn.execute("INSERT INTO authors (author_id) VALUES (%s)", (ALEX.id,))
+    key = pg_conn.execute(
+        "INSERT INTO keystore.author_keys (author_id, kek_id, wrapped_key)"
+        " VALUES (%s, 'kek', 'x') RETURNING key_id",
+        (ALEX.id,),
+    ).fetchone()
+    assert key is not None
+    for mid in (1, 2, 3):
+        pg_conn.execute(
+            "INSERT INTO messages (message_id, channel_id, author_id, created_at, capture_source)"
+            " VALUES (%s, %s, %s, %s, 'live')",
+            (mid, GENERAL, ALEX.id, T0),
+        )
+        pg_conn.execute(  # the threads started from them; the second one's name is hidden
+            "INSERT INTO channels (channel_id, guild_id, parent_id, kind, owner_id, name_key_id,"
+            " sealed_name, name_hidden) VALUES (%s, %s, %s, 'thread', %s, %s, 'x', %s)",
+            (mid, GUILD, GENERAL, ALEX.id, key[0], mid == 2),
+        )
+    pg_conn.execute("INSERT INTO rights.withheld VALUES (1), (99)")  # 99: not in this archive
+    pg_conn.execute(
+        "INSERT INTO early_edits (message_id, author_id, edited_at, key_id, sealed)"
+        " VALUES (4, %s, now(), %s, 'x')",
+        (ALEX.id, key[0]),
+    )
+    assert count(pg_conn, "SELECT count(*) FROM rights.hidden_names") == 1
+    pg_conn.commit()
+    migrate(pg_conn)
+    hidden = pg_conn.execute(
+        "SELECT message_id, cause, asked_at IS NULL FROM refused_messages"
+    ).fetchall()
+    assert hidden == [(1, "not_written", True)]
+    named = pg_conn.execute(
+        "SELECT channel_id FROM channels WHERE sealed_name IS NOT NULL ORDER BY 1"
+    ).fetchall()
+    assert named == [(1,), (3,)]  # the first is hidden with its message until Discord was asked
+    for table in ("rights.withheld", "rights.hidden_names", "early_edits"):
+        assert count(pg_conn, "SELECT count(to_regclass(%s))", table) == 0
 
 
 def test_the_migration_beside_newer_rights(archive: Archive, pg_conn: Conn) -> None:

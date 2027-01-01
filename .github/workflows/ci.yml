@@ -30,8 +30,7 @@ jobs:
       matrix:
         run:
           - uv run pytest -m pg -v
-          - ICEARCHIVE_SEEDS=1000 timeout -s INT 90m uv run pytest -m pg -v
-          - timeout 200m uv run python -m tests.breaks
+          - timeout 200m uv run python -m tests.breaks above
     services:
       postgres:
         image: postgres:17

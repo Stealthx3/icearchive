@@ -145,7 +145,8 @@ def test_nothing_is_stored_before_who_left_is_gone(
 
     monkeypatch.setattr(Archive, "remove_who_left", fails)
     assert start(make_server()).ended_early == "no"
-    assert archive.stored_channels() == []
+    assert count(pg_conn, "SELECT count(*) FROM messages") == 0
+    assert count(pg_conn, "SELECT count(*) FROM keystore.author_keys") == 0
     assert count(pg_conn, "SELECT count(*) FROM capture_cursors") == 0
 
 

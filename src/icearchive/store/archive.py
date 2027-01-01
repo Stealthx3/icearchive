@@ -1645,8 +1645,8 @@ class Archive:
 
         Nor after the entry where the newest ones begin that were stored only after the question, as
         when a channel is read for the first time. Somebody may have written since, above them all,
-        and before these were stored that was the place for it. If somebody who left is found further
-        down, or leaves, it was theirs."""
+        and before these were stored that was the place for it. If somebody who left is found
+        further down, or leaves, it was theirs."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)

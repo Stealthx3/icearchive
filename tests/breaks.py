@@ -23,6 +23,10 @@ ROOT = Path(__file__).parents[1]
 A = "src/icearchive/store/archive.py"
 C = "src/icearchive/store/checks.py"
 M = "src/icearchive/store/migrations/0012_live_capture.sql"
+W = "src/icearchive/capture/writer.py"
+Q = "src/icearchive/capture/waiting.py"
+STORE = ("tests/test_store_model_pg.py",)
+WRITER = ("tests/test_writer.py", "tests/test_writer_pg.py")
 
 # name: (file, what stands there once, what stands there instead)
 BREAKS = {
@@ -199,6 +203,91 @@ BREAKS = {
     ),
 }
 
+# The same for the writer. Its tests notice these.
+WRITER_BREAKS = {
+    "who left is still there when it writes": (W, "archive.remove_who_left()", "pass"),
+    "a gap owes nothing": (
+        W,
+        "        elif isinstance(event, Gap):\n            Checks(archive).owe()\n",
+        "        elif isinstance(event, Gap):\n",
+    ),
+    "a gap before the deletions": (
+        Q,
+        "            if self._deleted:\n",
+        "            if self._lost:\n                return Lost()\n"
+        "            if self._deleted:\n",
+    ),
+    "a dropped edit keeps no number": (
+        Q,
+        "self._note(self._changed, m.id, m.channel_id, m.author.id)",
+        "pass",
+    ),
+    "hidden before deleted": (
+        Q,
+        "            if self._deleted:\n",
+        "            if self._changed:\n"
+        "                return Changed(self._changed.first(AT_ONCE))\n"
+        "            if self._deleted:\n",
+    ),
+    "a dropped deletion is a change": (
+        Q,
+        "self._note(self._deleted, mid, event.channel_id)",
+        "self._note(self._changed, mid, event.channel_id, 0)",
+    ),
+    "the number of somebody who left": (C, "if mid not in left]", "]"),
+    "their number once they are back": (
+        C,
+        "            if author in out or a._written_before_return(author, snowflake_time(mid))\n",
+        "            if author in out\n",
+    ),
+    "no check for a missing placeholder": (
+        C,
+        "missing = bool(left) and cause is Cause.NOT_WRITTEN",
+        "missing = False",
+    ),
+    "an unknown commit isn't repeated": (
+        W,
+        "ConnectionLostError | CommitUnknownError | RightsNotReadyError",
+        "ConnectionLostError | RightsNotReadyError",
+    ),
+    "a bad event is the database": (W, "    return Fault.EVENT\n", "    return Fault.DATABASE\n"),
+    "a bad event leaves no number": (
+        W,
+        "            self._give_up(archive, task.event)\n",
+        "            pass\n",
+    ),
+    "markers end too early": (W, "return not self.waiting.too_old()", "return True"),
+    "a text waits for ever": (
+        Q,
+        "self._clock() - oldest.arrived > self._max[2]:",
+        "self._clock() - oldest.arrived > 1e9:",
+    ),
+    "a failed deletion is given up": (W, "                self._try_later(row)\n", ""),
+    "no end to a standstill": (
+        W,
+        "        task = self.waiting.next()\n",
+        "        if self._standing is not None:\n"
+        "            return MAX_WAIT\n"
+        "        task = self.waiting.next()\n",
+    ),
+    "errors in a row mean nothing": (W, "self._in_a_row + 1 >= IN_A_ROW", "False"),
+    "one standstill after the other": (
+        W,
+        "self._standing, self._may_stand, self._in_a_row = None, False, 0",
+        "self._standing, self._may_stand, self._in_a_row = None, True, 0",
+    ),
+    "an error is quoted": (
+        W,
+        "return str(exc) if isinstance(exc, StoreError) else type(exc).__name__",
+        "return str(exc)",
+    ),
+    "silence owes nothing": (W, "now - self._heard > SILENCE", "False"),
+    "no heartbeat": (W, "        self._heard = self._clock()\n", ""),
+    "a long time without the database": (W, "and now - self._gone_since > SILENCE", "and False"),
+    "a stop writes texts": (W, "        self.waiting.drop_texts()\n", ""),
+}
+BREAKS |= WRITER_BREAKS
+
 
 def broken(name: str) -> str:
     """The file with that break in it."""
@@ -220,7 +309,7 @@ def noticed(name: str) -> tuple[int, list[str]]:
         env = {**os.environ, "PYTHONPATH": str(copy / "src"), "ICEARCHIVE_SHORTEN_SECONDS": "0"}
         run = [sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider"]
         out = subprocess.run(  # noqa: S603  (our own tests)
-            [*run, "tests/test_store_model_pg.py"],
+            [*run, *(WRITER if name in WRITER_BREAKS else STORE)],
             cwd=copy,
             env=env,
             capture_output=True,

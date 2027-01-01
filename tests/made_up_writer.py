@@ -334,6 +334,7 @@ class WriterWorld(World):
         self.note(f"the writer notes message {post.number}: {cause.value}")
         if judge.noted_nowhere(post, channel in self.listed):
             self.needs_check.add(channel)
+            self.saved |= {(post.number, v) for _, v in came}  # not taken, and not missed
         judge.told_unclear(post, max(v for _, v in came), deletion, channel in self.listed)
         self.seen[f"noted: {cause.value}"] += 1
 

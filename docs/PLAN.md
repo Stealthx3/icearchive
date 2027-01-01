@@ -193,7 +193,7 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
   - [ ] Clean up what migration 0012 left of the time before it, or start with a new, empty archive: replies to messages that
     were never stored, and deletion records with the reason `member_erasure`. Only made-up data has any so far.
-  - [ ] The writer, too, begins only after `remove_who_left` is through (`Reader.run` does it for everything that reads).
+  - [x] The writer, too, begins only after `remove_who_left` is through (`Reader.run` does it for everything that reads).
   - [ ] Logs and `status` name no message by its ID, only at DEBUG; the setting for the log's level says so. The restore
     command calls `Checks.restored()` also when only the keys were restored.
   - [ ] Step 4, start and stop: "last seen listed" (`listed_at`) is renewed with the hourly list and at an orderly stop, so a
@@ -205,8 +205,9 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [x] **Before live events:** a thread has a name only while the message it was started from is stored.
   - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel
         in `due()`, which would otherwise stay first.
-  - [ ] The live engine passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
+  - [x] The writer passes `NotUnderstood`, an incomplete bulk deletion and an event the database refused to
         `Checks.unclear`.
+  - [ ] Step 3: the reader calls `expire_early` only while `Writer.markers_may_end()`, and `status` shows `Writer.state()`.
   - [ ] After a format change a busy channel must not be checked without end: an event nobody understands owes a check
         only if its refusal is new or it names something the store can't place.
   - [ ] With the live engine: `listed_at` refreshed regularly, or a gap after months of running would cover them all;

@@ -45,6 +45,10 @@ message it was, its number may stay. Where it does know, it goes when the member
 **Logs** name the channel, the reason and how many, and no message or file by its ID. Only at the level DEBUG, which somebody
 has to switch on, they say which one it was. (A thread has the ID of its first message, and is named like a channel.)
 
+**For a short time in memory:** what they wrote just before leaving can still wait in the program to be written, normally for
+moments and never longer than an hour. At its turn it is refused. It is never stored or logged, and the container makes no
+memory dumps.
+
 ## 2. The placeholder
 
 "Someone wrote something here." One row in `someone_wrote`: **the channel, and the entry it comes after.** An entry is a stored

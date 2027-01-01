@@ -54,6 +54,8 @@ services:
     networks: [internal, egress]
     restart: "no"
     read_only: true
+    # No dump of its memory: it holds what members wrote, and the keys.
+    ulimits: { core: 0 }
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

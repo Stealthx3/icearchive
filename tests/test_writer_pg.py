@@ -7,6 +7,7 @@ import os
 import random
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,7 +23,7 @@ from tests.made_up_discord import Step, shorten
 from tests.made_up_writer import FAULTS, WatchedChecks, WriterWorld, connector, plan_with_writer
 from tests.pg import TEST_DSN, Conn, empty_database, new_archive
 from tests.store_model import Member
-from tests.synthetic import GENERAL, SAM
+from tests.synthetic import GENERAL, SAM, image, message
 
 pytestmark = pytest.mark.pg
 
@@ -148,8 +149,6 @@ def test_nor_if_it_couldn_t_be_written(world: WriterWorld, sam: Member) -> None:
 
 def test_the_store_knows_whose_message_it_is(archive: Archive) -> None:
     """The event doesn't say so, and they leave while it is noted: then the note goes with them."""
-    from tests.synthetic import message
-
     archive.save_message(message(1, SAM), "live")
     Checks(archive).unclear(None, [1])
     archive.opt_out(SAM.id)
@@ -220,16 +219,14 @@ def test_a_page_while_an_edit_waits(world: WriterWorld, sam: Member) -> None:
 def test_a_value_the_database_refuses_isn_t_quoted(
     world: WriterWorld, sam: Member, caplog: Any
 ) -> None:
-    """A NUL character can't be stored. Nothing of the message is in the log."""
-    from dataclasses import replace
-
+    """No file has such a number. Nothing of the message is in the log."""
     caplog.set_level(logging.DEBUG)
     post = world.write(sam, GENERAL)
     world.catch_up()
     world.edit(post)
     event = world._event("version", post, 1)
     assert isinstance(event, MessageEdited)
-    bad = replace(event.message, reply_to_id=2**70, content="the planted words")
+    bad = replace(event.message, attachments=(image(2**70),), content="the planted words")
     world.put.append(("version", post, 1))
     world.writer.put(MessageEdited(bad))
     world.events.clear()

@@ -39,8 +39,12 @@ Somebody who left is refused by the time a message was written, so a page that w
 | **Channel or thread deleted** | the reader confirms it as today. If it can't, it tries again with the next list |
 | **Channel, thread or permission changed**, or an unknown channel | the content is dropped, and the list is read again. A channel is **saved first, then read**, so nothing dropped is missed. IDs seen and not chosen are remembered until the next list, so a private thread doesn't cause a new one with every message |
 | **`Gap`** | every channel owes a check. Every channel on the list is caught up first, empty ones too |
+| **5 minutes\* without a sign of life** from Discord, its heartbeat included; or without the database | every channel owes a check, before the connection is back. For the database it is the first thing written afterwards |
 
-**An event nobody understands, or one the store can't write:**
+**Why the last row** (added 1 Jan 2027): nothing tells us of a deletion while the connection is broken, and the `Gap` comes
+only when it is back. A book printed in between could hold a message that was deleted long before. A short break costs nothing.
+
+**An event nobody understands, or one the store can't write** (but a deletion that was understood stays one: section 11):
 
 - *It names a message:* its ID is noted (`refused_messages`), stored or not, **also if the event was a deletion**. If it is
   stored it is hidden; if a page brings it, it is stored hidden. The reader asks for just that message, once per event. If
@@ -179,3 +183,43 @@ Every later part has to pass the same test, with its own steps added:
    - after that the channel is put back, and a backup is restored that lacks the messages of those days: the check brings back
      all that were posted before the gap;
    - the list changes only with a start, and no event outlives one.
+
+## 11. The writer
+
+Approved 1 Jan 2027, the owner's veto open. In `capture/waiting.py` (what waits) and `capture/writer.py` (what writes).
+
+**Before anything else,** on every new connection, it removes again what is there of people who left. If that fails, it writes
+nothing. Then it takes one event after the other, and finishes each before the next. It asks Discord nothing. To the reader it
+leaves only "something was noted", "read the channel list", "catch up" and "this channel is said to be deleted". A crash may
+forget all four, because every start reads the list and owes every check.
+
+**What waits** is bounded as in section 4. A deletion of many messages counts as many, and no text waits longer than an
+hour\*. That hour also passes while the machine sleeps. Early markers may end only while nothing older waits; an event in hand
+counts as waiting.
+
+**When a write fails,** it is one of three things:
+
+| Error | It is | Then |
+| --- | --- | --- |
+| No connection, connection lost, outcome of a commit unknown, server stopping, disk full, too many connections, read-only, no permission, missing table | the database | the event stays in hand and everything waits. Writing one twice does no harm |
+| A lock that isn't free, a deadlock | bad luck | three tries\*, then as a bad event |
+| A value the database refuses; any error in our own code | this event | its number is noted, the reader asks, and the next event follows |
+
+Such a list is never complete. So if the number can't be noted either, it is the database. And if 5 events\* fail in a row, it
+isn't the events: **the writer stands still** and tries the last one again, at most a minute\* apart. `status` shows that from its
+first moment. It ends when that event can be written, or when it has waited for an hour: then the rule for texts applies as
+always, and the writer goes on. After that it doesn't stand still again until an event was written, or a lasting mistake in
+our own code would hold up every hour's events for another one.
+
+**A deletion is never given up.** If it can't be written, it is tried again every minute\* while other events go on. Nothing is
+lost by that: whatever version is stored meanwhile goes with it. One that nobody understood stays as in section 2: hidden at
+once, and Discord is asked, because removing is final.
+
+**Nothing is noted for somebody who left.** The store looks at the author in the same write, which the event names or the store
+knows. If their new message can't be written, its channel owes a check, because a placeholder could be missing.
+
+**Nothing of an event is said:** no content and no message number is in a log or an error, only the kind of error and the channel.
+The process makes no memory dumps.
+
+**`status` gets from it:** how many events wait and for how long the oldest has, how many texts and numbers were dropped, whether
+the writer stands still or the database is gone and since when, and how many deletions are still to be written.

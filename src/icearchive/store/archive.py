@@ -1283,9 +1283,8 @@ class Archive:
     ) -> None:
         """Note the refusal, or its new time. If an event refused it (no ``read_at``), Discord is to
         be asked for the message. A reading asks nothing more, and answers what an event asked, if
-        it began long enough after that. Nor does a wish ask: there is nothing to find out before an
-        older version turns up."""
-        event = read_at is None and cause is not Cause.WISH
+        it began long enough after that."""
+        event = read_at is None
         self._execute(
             "INSERT INTO refused_messages AS r (message_id, channel_id, cause, asked_at)"
             " VALUES (%s, %s, %s, CASE WHEN %s THEN NULL ELSE now() END)"
@@ -1321,10 +1320,18 @@ class Archive:
                 "DELETE FROM refused_messages WHERE message_id = ANY(%s) AND refused_at < %s",
                 (list(message_ids), self._certain(read_at)),
             )
+            self._execute(
+                "DELETE FROM kept_out_edits WHERE message_id = ANY(%s) AND noted_at < %s",
+                (list(message_ids), self._certain(read_at)),
+            )
 
     def _ask_if_refused(self, channel_id: int, message_id: int) -> None:
-        """At the end of a write that stored a version of the message. If it is still refused, that
-        version may be the older one: the message stays hidden, and Discord is asked for it."""
+        """At the end of a write that stored a version of the message. If it is still refused, or a
+        wish kept an edit of it out, that version may be the older one: the message stays hidden,
+        and Discord is asked for it."""
+        kept_out = self._execute("DELETE FROM kept_out_edits WHERE message_id = %s", (message_id,))
+        if kept_out.rowcount > 0:
+            self._refuse(channel_id, message_id, Cause.WISH, None)
         self._execute(
             "UPDATE refused_messages SET asked_at = NULL WHERE message_id = %s", (message_id,)
         )
@@ -1349,7 +1356,7 @@ class Archive:
         )
         return True
 
-    def _note_wish(self, msg: Message, read_at: datetime | None) -> None:
+    def _note_wish(self, msg: Message) -> None:
         """Inside a write that keeps this edit out for its member's wish. If the message isn't
         stored, an older version may still be on its way, and be written once the member is back in.
         Then it has to be hidden. Only if the message itself was written outside every opt-out, or
@@ -1367,11 +1374,15 @@ class Archive:
         if never is not None or self._written_while_out(msg.author.id, msg.created_at):
             return
         if self._takes(msg.channel_id, msg.id, msg.created_at):
-            self._refuse(msg.channel_id, msg.id, Cause.WISH, read_at)
+            self._execute(
+                "INSERT INTO kept_out_edits (message_id) VALUES (%s)"
+                " ON CONFLICT (message_id) DO UPDATE SET noted_at = now()",
+                (msg.id,),
+            )
 
     def refused_messages(self) -> dict[int, tuple[int, ...]]:
         """Channel → IDs of messages that were read and passed, but never stored. Not those that a
-        member's wish keeps out: they aren't missing."""
+        member's wish keeps out (``kept_out_edits``): they aren't missing."""
         return self._refused_where(stored=False)
 
     def outdated_messages(self) -> dict[int, tuple[int, ...]]:
@@ -1384,8 +1395,8 @@ class Archive:
         for channel_id, message_id in self._execute(
             "SELECT r.channel_id, r.message_id FROM refused_messages r WHERE %s ="
             " EXISTS (SELECT 1 FROM messages m WHERE m.message_id = r.message_id)"
-            " AND (%s OR r.cause <> 'wish') ORDER BY r.channel_id, r.message_id",
-            (stored, stored),
+            " ORDER BY r.channel_id, r.message_id",
+            (stored,),
         ):
             found[int(channel_id)] = (*found.get(int(channel_id), ()), int(message_id))
         return found
@@ -1532,13 +1543,14 @@ class Archive:
     # out. The old ones may be exactly what they wanted gone, so they are **removed for good** (the
     # owner's decision), files and link previews included. The message's row stays, and its number
     # in `rights.withheld` says why it has no words: "[text removed: edited by the member]". Only
-    # an edit from after the latest opt-in brings new ones. That the edit left nothing, or that the
-    # bot couldn't see what it left, makes no difference: it is newer.
+    # an edit from after the latest opt-in brings new ones. An edit that left nothing counts, too.
     #
-    # This can't be undone, so only Discord's edit time decides, and only a version that was
-    # understood: it must be later than that of the stored one. Discord also tells of link previews,
-    # pins and flags, with the edit time as it was. Then nothing was replaced. So the words lost
-    # here are only ever ones that Discord doesn't have any more, either.
+    # This can't be undone, so two things must be true of a version that was understood: Discord's
+    # edit time is later than that of the stored one, and the words or the files really differ.
+    # Discord also tells of link previews, pins and flags, and perhaps with a new edit time; a
+    # moderator can switch off the previews of somebody else's message. So previews don't count. The
+    # new words are compared in memory, and nothing is stored about that. If nobody can tell,
+    # because the bot couldn't see the content, the message is only hidden until Discord was asked.
     #
     # The mark outlives its message, so an old archive backup doesn't bring the words back: until
     # `Checks.restored` has removed them again, `is_withheld` (migration 0006) hides them. Whatever
@@ -1548,30 +1560,85 @@ class Archive:
     # would slip through. For the same reason the function must stay STABLE (0007 says why).
 
     def _redact_if_replaced(
-        self, message_id: int, author: Author, edited_at: datetime | None, gone: list[str]
+        self, msg: Message, content_known: bool, read_at: datetime | None, gone: list[str]
     ) -> None:
         """Inside a write that can't keep this version because its member is or was out: if the
-        message is stored, theirs, and older than this version, remove its words and note the ID.
-        When it was edited isn't noted. Never for a bot: that one isn't captured is the operator's
-        choice.
+        message is stored, theirs, older than this version, and says something else, remove its
+        words and note the ID. Neither that it was compared nor when it was edited is noted. Never
+        for a bot: that one isn't captured is the operator's choice.
 
         A thread started from the message loses its name (``is_nameless``, migration 0012)."""
-        if edited_at is None or author.is_bot or author.webhook:
+        if msg.edited_at is None or msg.author.is_bot or msg.author.webhook:
             return
-        replaced = self._execute(
+        older = self._execute(
             "SELECT 1 FROM messages WHERE message_id = %s AND author_id = %s"
             " AND (edited_at IS NULL OR edited_at < %s) FOR UPDATE",
-            (message_id, author.id, edited_at),
+            (msg.id, msg.author.id, msg.edited_at),
         ).fetchone()
-        if replaced is None:
+        if older is None:
             return
-        gone += [str(r[0]) for r in self._execute("SELECT * FROM redact_words(%s)", (message_id,))]
+        differs = self._differs(msg, content_known)
+        if differs is None:
+            self._refuse(msg.channel_id, msg.id, Cause.NOT_UNDERSTOOD, read_at)
+        if not differs:
+            return
+        gone += [str(r[0]) for r in self._execute("SELECT * FROM redact_words(%s)", (msg.id,))]
         new = self._execute(
             "INSERT INTO rights.withheld (message_id) VALUES (%s) ON CONFLICT DO NOTHING",
-            (message_id,),
+            (msg.id,),
         )
         if new.rowcount > 0:
-            self._hide_thread_name(message_id)
+            self._hide_thread_name(msg.id)
+
+    def _differs(self, msg: Message, content_known: bool) -> bool | None:
+        """Whether the text or the files of this version are others than the stored ones, link
+        previews aside. None if nobody can tell. False if the stored words are gone already."""
+        row = self._execute(
+            "SELECT r.revision, r.sealed, k.key_id::text, k.wrapped_key FROM message_revisions r"
+            " JOIN keystore.author_keys k USING (key_id) WHERE r.message_id = %s"
+            " ORDER BY r.revision DESC LIMIT 1",
+            (msg.id,),
+        ).fetchone()
+        if row is None:
+            return False
+        if msg.is_blank and not content_known:
+            return None
+        try:
+            key = self._open(str(row[2]), row[3])
+            old = json.loads(
+                crypto.open_sealed(key, bytes(row[1]), f"message:{msg.id}:{row[0]}".encode())
+            )
+            old_files = {
+                int(file): json.loads(
+                    crypto.open_sealed(
+                        self._open(str(key_id), wrapped),
+                        bytes(meta),
+                        f"attachment:{file}:meta".encode(),
+                    )
+                )
+                for file, meta, key_id, wrapped in self._execute(
+                    "SELECT a.attachment_id, a.sealed_meta, k.key_id::text, k.wrapped_key"
+                    " FROM attachments a JOIN keystore.author_keys k USING (key_id)"
+                    " WHERE a.message_id = %s",
+                    (msg.id,),
+                ).fetchall()
+            }
+        except crypto.CryptoError:
+            return None
+        new = pseudonymize(self.keyring, msg.payload())
+        return (
+            any(old.get(part) != new.get(part) for part in ("content", "left_out"))
+            or {a.id: self._file_meta(a) for a in msg.attachments} != old_files
+        )
+
+    def _file_meta(self, att: Attachment) -> dict[str, str | None]:
+        """What is sealed of a file's description: both can be the member's words."""
+        return {
+            "filename": pseudonymize_text(self.keyring, att.filename),
+            "description": None
+            if att.description is None
+            else pseudonymize_text(self.keyring, att.description),
+        }
 
     def _stays_withheld(self, message_id: int, author_id: int, edited_at: datetime | None) -> bool:
         """Inside a write: whether the message is marked and this version isn't from after the
@@ -1656,8 +1723,8 @@ class Archive:
         admitted = self._admit(msg.author)
         self._lock_message(msg.id)
         if not admitted or self._written_while_out(msg.author.id, msg.created_at, msg.edited_at):
-            self._redact_if_replaced(msg.id, msg.author, msg.edited_at, gone)
-            self._note_wish(msg, read_at)
+            self._redact_if_replaced(msg, content_known, read_at, gone)
+            self._note_wish(msg)
             return False
         if self._removed(msg.id):
             self._settle_early_deletion(msg)
@@ -1671,7 +1738,6 @@ class Archive:
             return False
         if self._stays_withheld(msg.id, msg.author.id, msg.edited_at):
             return False
-        # Only now: the words of a member who is out aren't touched at all.
         payload = pseudonymize(self.keyring, msg.payload())
         key = self._author_key(msg.author)
         row = self._execute(
@@ -1898,14 +1964,7 @@ class Archive:
             data = None  # too large, or not the size Discord reported (a cut-off download)
         meta = crypto.seal(
             key[1],
-            _json(
-                {
-                    "filename": pseudonymize_text(self.keyring, att.filename),
-                    "description": None
-                    if att.description is None
-                    else pseudonymize_text(self.keyring, att.description),
-                }
-            ),
+            _json(self._file_meta(att)),
             f"attachment:{att.id}:meta".encode(),
         )
         cap = self.policy.max_attachment_bytes
@@ -2082,10 +2141,9 @@ class Archive:
                 "WITH d AS (DELETE FROM early_deletions WHERE message_id IN (SELECT message_id"
                 " FROM early_deletions WHERE seen_at < now() - %s ORDER BY message_id FOR UPDATE)"
                 " RETURNING 1),"
-                " e AS (DELETE FROM refused_messages WHERE message_id IN (SELECT message_id"
-                " FROM refused_messages r WHERE cause = 'wish' AND refused_at < now() - %s"
-                " AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = r.message_id)"
-                " ORDER BY message_id FOR UPDATE) RETURNING 1)"
+                " e AS (DELETE FROM kept_out_edits WHERE message_id IN (SELECT message_id"
+                " FROM kept_out_edits WHERE noted_at < now() - %s ORDER BY message_id FOR UPDATE)"
+                " RETURNING 1)"
                 " SELECT (SELECT count(*) FROM d) + (SELECT count(*) FROM e)",
                 (kept, kept),
             ).fetchone()

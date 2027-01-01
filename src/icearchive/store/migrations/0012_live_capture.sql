@@ -7,12 +7,26 @@ ALTER TABLE refused_messages
         ('not_understood',      -- an event or a message in an unknown shape
          'dropped',             -- too much was waiting, so the text was let go
          'not_written',         -- the database refused it, or would remove it again
-         'wish')),              -- an edit its member's opt-out keeps out, of a message that isn't stored: an older
-                                -- version may still be on its way. Ends like an early marker
+         'wish')),              -- an older version was stored after an edit that its member's opt-out kept out
     ADD COLUMN asked_at timestamptz NULL;       -- Discord has answered since, or needn't be asked; NULL: ask
 -- What was refused before was read, not told by an event: a check looks at it again.
 UPDATE refused_messages SET asked_at = refused_at;
 CREATE INDEX refused_messages_to_ask_idx ON refused_messages (channel_id, refused_at) WHERE asked_at IS NULL;
+
+-- An edit that its member's opt-out keeps out, of a message that isn't stored: an older version may still be on its way.
+-- If one is stored, it becomes a refusal like the others. A table of its own, because these notes are left out of the
+-- archive's backup (docs/RAW-STORE.md): they concern somebody who wants nothing kept. Forgotten after 24 hours.
+CREATE TABLE kept_out_edits (
+    message_id      bigint      PRIMARY KEY CHECK (message_id > 0),
+    noted_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE FUNCTION forget_refused_message() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM refused_messages WHERE message_id = NEW.message_id;
+    DELETE FROM kept_out_edits WHERE message_id = NEW.message_id;
+    RETURN NULL;
+END;
+$$;
 
 -- 2. Messages deleted here on request while they are still on Discord. Neither a restore nor a later backfill may
 -- bring them back. In the rights schema, whose newest copy wins. The day only, as in rights.hidden_names.
@@ -40,7 +54,7 @@ BEGIN
 END;
 $$;
 
--- 3. A member who is out edits a stored message: its old words go for good (the owner's decision), with the link
+-- 3. A member who is out changes the words or files of a stored message: the old ones go for good (the owner's decision), with the link
 -- previews and files, because nobody can say what of them the edit took away. The message's row stays, and its number
 -- in rights.withheld says why it has no words: "[text removed: edited by the member]". Returns the files to delete.
 CREATE FUNCTION redact_words(p_message_id bigint)

@@ -55,7 +55,7 @@ BREAKS = {
     ),
     "no mark": (
         A,
-        "if edited_at is None or author.is_bot or author.webhook:",
+        "if msg.edited_at is None or msg.author.is_bot or msg.author.webhook:",
         "if True:",
     ),
     "mark lifted by anything": (
@@ -143,7 +143,17 @@ BREAKS = {
         "late = hidings is not None and self._hidings(channel.id) > hidings",
         "late = False",
     ),
-    "a wish leaves no note": (A, "            self._note_wish(msg, read_at)\n", ""),
+    "a wish leaves no note": (A, "            self._note_wish(msg)\n", ""),
+    "a newer time is enough": (
+        A,
+        "differs = self._differs(msg, content_known)",
+        "differs = self._differs(msg, content_known) is not None or None",
+    ),
+    "what nobody can see is taken for empty": (
+        A,
+        "if msg.is_blank and not content_known:\n            return None",
+        "if False:\n            return None",
+    ),
     "answers never lag": (
         A,
         "return None if read_at is None else read_at - self.answers_lag",

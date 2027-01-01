@@ -26,7 +26,8 @@ We don't collect messages from other channels, direct messages, messages posted 
 your server membership list, your presence or activity, or anything from other servers.
 
 If you leave the archive and then edit an older message, we don't keep your new words, and we remove your old ones for
-good, with the message's files. Your message keeps its place and shows "[text removed: edited by the member]". For that
+good, with the message's files. To see that they changed, the archive compares them for a moment; it stores nothing
+about that. Your message keeps its place and shows "[text removed: edited by the member]". For that
 the archive notes that this message was changed, not when or how. If you come back, that alone restores nothing. If you
 then edit the message once more, the new text appears.
 
@@ -92,6 +93,9 @@ If you edit an archived message while you're opted out, we remove its old text a
 no backup brings the text back. Backups made before that hold the old text, encrypted, until they are [35] days old; if
 the archive is restored from one, the text is removed again before anything is shown. Once the message is removed, by you or with an erasure, that note is deleted within
 [39] days. If the archive is restored from a backup in the meantime, it can take that long again.
+
+If you edit, while you're opted out, a message that the archive doesn't hold yet, it notes that message's number for 24
+hours, so that an older version still on its way isn't shown. No backup holds that note.
 
 If we remove the name of a thread started from your message, the archive also notes the thread's number, how often its
 name was hidden, and the day it last was. That note is deleted [39] days after

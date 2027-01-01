@@ -28,8 +28,8 @@ and backfill is needed:**
 
 **The one exception** the review found: a page with old words is on its way, the member opts out, edits, and opts in again
 before the page is written. Nothing would know of the edit. So when an edit is refused for its member's wish, and the
-message isn't stored but was written outside every opt-out, **its ID is noted as refused**: the page then stores it hidden.
-Never for an erased member.
+message isn't stored but was written outside every opt-out, **its ID is noted** (`kept_out_edits`, for 24 hours, in no
+backup): the page then stores it hidden. Never for an erased member.
 
 ## 2. Every event
 
@@ -38,7 +38,7 @@ Never for an erased member.
 | **New message** | `save_message`. The store itself refuses one that isn't stored yet if its channel isn't on the list, in the same write, beside the rule for gaps |
 | **Edit** | also `save_message`: it is judged by when the message was written, so list, gap, opt-out and retention count. `save_edit` and `early_edits` know none of that, and go. This needs an event that **holds the whole message**. Until the test server confirms it, or when one doesn't, only the ID is noted, and the reader asks |
 | **Deletion** | a stored message is removed, on or off the list. Otherwise an early marker (the ID, 24 hours). Markers, and notes of the exception above, expire between two pages and only while no older event waits, so none ends while something older is on its way. An event that has waited longer than an hour* (the longest pause) doesn't hold them back for ever: it counts as a stop, and what waits is turned into the two sets of section 4 |
-| **Blank message**, without proof that the content could be seen | `save_message` first, so that an opted-out member's edit still sets its mark; then as one nobody understands |
+| **Blank message**, without proof that the content could be seen | `save_message`, then as one nobody understands. Even during an opt-out it removes nothing, because nobody can tell whether the words were replaced |
 | **Channel or thread deleted** | the reader confirms it as today. If it can't, it tries again with the next list |
 | **Channel, thread or permission changed**, or an unknown channel | the content is dropped, and the list is read again. A channel is **saved first, then read**, so nothing dropped is missed. IDs seen and not chosen are remembered until the next list, so a private thread doesn't cause a new one with every message |
 | **`Gap`** | every channel owes a check. Every channel on the list is caught up first, empty ones too |
@@ -111,8 +111,9 @@ So one reading after the redaction is never enough to call it a rename. `restore
 **Edited while out: the old words are redacted** (the owner's decision): text, link previews and files go for good, the
 message stays as "[text removed: edited by the member]", and its ID in `rights` keeps any restore or backfill from bringing
 them back. Because that can't be undone, only a version that was understood counts, and only if Discord's edit time is later
-than the stored one. An update about link previews, pins or flags removes nothing; a malformed event only hides. Coming back
-restores nothing; an edit after that brings the new text.
+**and** its words or files really differ. That is compared in the same write, link previews left out, and nothing is stored
+about it. So previews, pins and flags remove nothing, whatever Discord does with the time; a malformed event only hides.
+Coming back restores nothing; an edit after that brings the new text.
 
 **Deleted on request,** by a member or a moderator, while the message is still on Discord: its ID goes on a list in
 `rights`. The store refuses what is on it, in the same write, for good; and `restored()` removes it again. So neither a

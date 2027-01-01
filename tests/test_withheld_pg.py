@@ -164,16 +164,23 @@ def emptied(at: datetime) -> Message:
 
 @pytest.mark.parametrize("content_known", [True, False])
 def test_emptied_while_out(stored: Archive, pg_conn: Conn, content_known: bool) -> None:
-    """Whether the bot could see what the edit left doesn't matter: it is newer."""
+    """If the bot couldn't see what the edit left, nobody can tell whether the words were replaced.
+    So they are only hidden, and Discord is asked."""
     stored.opt_out(SAM.id)
     msg = emptied(minutes(60))
     assert msg.edited_at is not None
     assert not stored.save_message(msg, "live", content_known=content_known)
     assert shown(stored) is None
     assert stored.read_attachment(5001) is None
-    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == 0
+    assert count(pg_conn, "SELECT count(*) FROM message_revisions WHERE message_id = 1") == (
+        0 if content_known else 1
+    )
     stored.opt_in(SAM.id)
-    assert stored.read_message(1) == {"withheld": True}
+    hidden = {"withheld": True}
+    assert stored.read_message(1) == (
+        hidden if content_known else {**hidden, "until_understood": True}
+    )
+    assert Checks(stored).to_ask() == ([] if content_known else [(GENERAL, 1)])
 
 
 def test_emptied_while_out_and_found_by_reading(archive: Archive, stored: Archive) -> None:
@@ -501,7 +508,7 @@ def test_a_thread_saved_just_as_its_message_is_marked(
     was_out(pg_conn, 30, 90)
     with second.conn.transaction():
         second._lock_message(1)
-        second._redact_if_replaced(1, SAM, minutes(60), [])
+        second._redact_if_replaced(edited(NEW, minutes(60)), True, None, [])
         t, _ = in_thread(lambda: stored.save_channel(FROM_1, True))
         assert blocked(t)
     t.join(10)
@@ -554,17 +561,28 @@ def test_the_migration_beside_newer_rights(stored: Archive, pg_conn: Conn) -> No
     assert stored.read_message(1) == {"withheld": True}
 
 
-def test_words_of_a_member_who_is_out_are_not_touched(
-    stored: Archive, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def touched(*args: object) -> object:
-        raise AssertionError("their words were read")
-
-    stored.opt_out(SAM.id)
-    monkeypatch.setattr(archive_module, "pseudonymize", touched)
-    assert not edit_event(stored, edited(NEW, minutes(60)))
-    assert not stored.save_message(edited(NEW, minutes(61)), "backfill")
-    assert shown(stored) is None
+@pytest.mark.parametrize("what", ["the same", "text", "file", "its description", "a mention"])
+def test_what_counts_as_replaced(archive: Archive, pg_conn: Conn, what: str) -> None:
+    """The time alone doesn't: words or files must differ. Compared as they are stored."""
+    pic = replace(image(5001), description="Sam's cat")
+    text = f"hello <@{ALEX.id}>"
+    first = replace(message(1, author=SAM, content=text, attachments=(pic,)), mentions=(ALEX.id,))
+    archive.save_message(first, "live")
+    archive.opt_out(SAM.id)
+    later = replace(first, edited_at=minutes(60), embeds=({"title": "a preview"},), pinned=True)
+    changes: dict[str, dict[str, Any]] = {
+        "the same": {},
+        "text": {"content": text + "!"},
+        "file": {"attachments": (pic, image(5002))},
+        "its description": {"attachments": (replace(pic, description=None),)},
+        "a mention": {"content": f"hello <@{ROBIN.id}>"},
+    }
+    assert not archive.save_message(replace(later, **changes[what]), "live")
+    gone = what != "the same"
+    assert (archive.read_message(1) == {"withheld": True}) is gone
+    assert count(pg_conn, "SELECT count(*) FROM rights.withheld") == gone
+    row = pg_conn.execute("SELECT edited_at FROM messages").fetchone()
+    assert row == (None,)  # when it was isn't kept in either case
 
 
 # ---------- when a mark ends ----------

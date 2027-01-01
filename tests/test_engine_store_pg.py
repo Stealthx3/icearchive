@@ -452,10 +452,10 @@ def test_early_markers_and_kept_out_edits_expire(archive: Archive, pg_conn: Conn
     assert archive.refused_messages() == {}  # nobody misses it
     assert archive.expire_early() == 0
     pg_conn.execute("UPDATE early_deletions SET seen_at = now() - interval '25 hours'")
-    pg_conn.execute("UPDATE refused_messages SET refused_at = now() - interval '25 hours'")
+    pg_conn.execute("UPDATE kept_out_edits SET noted_at = now() - interval '25 hours'")
     archive.delete_message(3, GENERAL)
     assert archive.expire_early() == 2
-    assert count(pg_conn, "SELECT count(*) FROM refused_messages") == 0
+    assert count(pg_conn, "SELECT count(*) FROM kept_out_edits") == 0
     assert not archive.save_message(message(3), "backfill")  # the fresh marker still works
 
 

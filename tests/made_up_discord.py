@@ -406,11 +406,12 @@ class World:
         judge.told_name(post)
         self.look()
 
-    def _save(self, post: Post, version: int, source: str, read_at: datetime | None) -> None:
+    def message(self, post: Post, version: int) -> Message:
+        """As Discord sends it."""
         message_id, channel = self.ids[post.number]
         v = post.versions[version]
         author: Author = PEOPLE[post.member.name]
-        message = Message(
+        return Message(
             id=message_id,
             channel_id=channel,
             author=author,
@@ -419,6 +420,10 @@ class World:
             attachments=tuple(image(f) for f in sorted(v.files)),
             edited_at=v.at if version else None,
         )
+
+    def _save(self, post: Post, version: int, source: str, read_at: datetime | None) -> None:
+        channel = self.ids[post.number][1]
+        message = self.message(post, version)
         # Its files are fetched later, as the file worker does.
         self.archive.save_message(message, source, content_known=True, read_at=read_at)
         before = post.kept_out
@@ -506,6 +511,7 @@ class World:
         self._run("CREATE SCHEMA saved")
         for table in self._tables():
             self._run("CREATE TABLE saved.{0} AS TABLE public.{0}", table)
+        self._run("TRUNCATE saved.{0}", "kept_out_edits")  # left out of it
         self.has_backup = True
         self.note("a backup is made")
 

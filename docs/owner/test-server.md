@@ -66,8 +66,9 @@ Then:
       it doesn't understand and hides it. (Discord's documents always show the field, empty if nothing was edited.)
 - [ ] **Before the first real message:** the edit time moves only when a member edits the message. Not when a link preview
       appears, when somebody switches the previews off (also a moderator, on another's message), pins the message or
-      starts a thread from it. And an event gives the same edit time as a page, to the last digit. An edit during an
-      opt-out removes the old words for good, so nothing else may look like one.
+      starts a thread from it. And an event gives the same edit time as a page, to the last digit. (The archive removes
+      old words only if the new ones differ. But if the time moved for something else after a member's return, words they
+      wrote while they were out would look like an edit from after it.)
 - [ ] Whether updates arrive without an edit time, and whether deleting a channel sends events for its threads.
 - [ ] How many requests a second Discord allows for history and for single messages.
 - [ ] Whether events are ever lost without the library reporting a gap.

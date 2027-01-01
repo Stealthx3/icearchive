@@ -20,6 +20,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | `rights.opt_outs` | Keyed hashes of members who asked not to be archived from now on | No ID |
 | `rights.key_checks` | Check values of the pepper and each KEK; capture refuses to start without them or on a mismatch | No |
 | `early_deletions` | Deletions seen before their message was stored: message ID, channel, reason | No |
+| `kept_out_edits` | Edits that an opt-out kept out before their message was stored: message ID and time, for 24 hours. In no backup | No |
 | `rights.opt_out_periods` | Opt-outs that have ended, by keyed hash of the member | No ID |
 | `rights.withheld` | IDs of messages whose words were removed because their member edited them while opted out | No |
 | `rights.hidden_names` | IDs of threads whose name was hidden, how often, and the day, so that no older backup shows it again | No |
@@ -82,8 +83,8 @@ the archive; Phase 3 writes the procedure.
   A message deleted here on request, while it is still on Discord, is on a list in the rights schema
   (`rights.deleted_messages`): it is never stored again, and `Checks.restored` removes it at once.
 - **An edit is stored like a message,** because its event holds the whole message. If a member's wish keeps an edit out
-  before its message is stored, the ID is noted for 24 hours (`refused_messages`, cause `wish`): older words that are
-  still on their way are then stored hidden, and Discord is asked for the message.
+  before its message is stored, the ID is noted for 24 hours (`kept_out_edits`): older words that are still on their way
+  are then stored hidden, and Discord is asked for the message.
 - **A channel off the list** takes no new message, whoever brings it. What is stored still gets edits and deletions.
 - **Keys on first sight.** A member's data key is made with their first stored item. Two writers
   meeting a new member at once settle on one key (the partial unique index). Keys are cached unwrapped
@@ -117,9 +118,11 @@ the archive; Phase 3 writes the procedure.
   time and its author's mark, and is shown as **"[text removed: edited by the member]"**. `rights.withheld` holds its ID
   and nothing else, not when it was edited; `read_message` returns only `{"withheld": True}`. Never for a bot.
   - **What counts as an edit:** only a version that was understood, by the same author, with an edit time of Discord's
-    later than the stored one. Link previews, pins and flags come with the edit time as it was, and remove nothing
-    (the test server has to confirm that). An event that nobody understands only hides the message until Discord was
-    asked. So what is removed here is never anything Discord still has. Emptying the message counts as editing it.
+    later than the stored one, **and** with other words or files. That is compared in memory, link previews left out, and
+    nothing is stored about it. So pins, flags and previews remove nothing, even if Discord should move the edit time
+    for them, and no moderator can erase a member's words by switching their previews off. An event that nobody
+    understands, or whose content the bot couldn't see, only hides the message until Discord was asked. So what is
+    removed here is never anything Discord still has. Emptying the message counts as editing it.
   - That also counts for an edit from before the opt-out that the archive learns of too late.
   - **Coming back** restores nothing. Only a version edited after the member's latest opt-in brings words again. Any
     other is dropped, also one that arrives late or is read again: what was written while they were out stays out.
@@ -266,7 +269,7 @@ what stops an old backup from bringing an excluded member back
 
 | Stream | Holds | How | Retention [assumption] |
 | --- | --- | --- | --- |
-| Archive | Every schema except `keystore` and `rights`: ciphertext, metadata, redaction records; plus the blob volume | Logical dump, `pg_dump --exclude-schema=keystore --exclude-schema=rights` | Bounded: **35 days** |
+| Archive | Every schema except `keystore` and `rights`: ciphertext, metadata, redaction records; plus the blob volume. Not the rows of `kept_out_edits`: they concern members who want nothing kept, and a restore compares every channel with Discord anyway | Logical dump, `pg_dump --exclude-schema=keystore --exclude-schema=rights --exclude-table-data=public.kept_out_edits` | Bounded: **35 days** |
 | Keystore | Only `keystore` (wrapped data keys) | Logical dump, `pg_dump --schema=keystore` | Short: **7 days** |
 | Rights | Only `rights` (exclusion lists, check values, IDs of messages edited while opted out, hidden thread names, gaps) | Logical dump, `pg_dump --schema=rights`, after every change and daily. A mark made by capture counts as a change; marks may be collected, for an hour at most | Keep the newest; **a restore always uses the newest**, never one matching an older archive |
 

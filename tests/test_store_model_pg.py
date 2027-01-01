@@ -10,6 +10,8 @@ import os
 import random
 import time
 from collections import Counter
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -214,7 +216,7 @@ def test_an_edit_of_an_erased_member_leaves_no_note(world: World, sam: Member) -
     world.erase(sam)
     world.edit(post)
     world.catch_up()
-    assert world.archive.refused_messages() == {}
+    assert _wishes(world) == world.archive.refused_messages() == {}
     world.edit(post)
     world.wait()
     world.ask_one(post)
@@ -527,6 +529,31 @@ def test_deleted_on_request_before_its_page_is_written(world: World, sam: Member
     world.settle()
 
 
+def _wishes(world: World) -> dict[int, tuple[int, ...]]:
+    rows = world.conn.execute("SELECT message_id FROM kept_out_edits").fetchall()
+    return {int(message_id): () for (message_id,) in rows}
+
+
+def test_a_note_of_a_kept_out_edit_ends(world: World, sam: Member) -> None:
+    """And it is in no backup."""
+    post, gone = world.write(sam, GENERAL), world.write(sam, GENERAL)
+    world.events.clear()
+    world.opt_out(sam)
+    world.edit(post)
+    world.edit(gone)
+    world.catch_up()
+    world.backup()
+    row = world.conn.execute("SELECT count(*) FROM saved.kept_out_edits").fetchone()
+    assert row == (0,)
+    assert set(_wishes(world)) == {world.ids[p.number][0] for p in (post, gone)}
+    world.delete(gone)
+    world.catch_up()
+    assert set(_wishes(world)) == {world.ids[post.number][0]}
+    assert world.archive.expire_early() == 0
+    assert world.archive.expire_early(timedelta(0)) == 2  # the note, and the early deletion
+    assert _wishes(world) == {}
+
+
 # ---------- redacted for good: an edit while its member is out ----------
 
 
@@ -572,6 +599,26 @@ def test_what_replaced_nothing_removes_nothing(world: World, sam: Member) -> Non
     assert world._count_words(plain) == world._count_words(edited) == 2
     world.opt_in(sam)
     world.settle()
+
+
+def test_a_newer_time_with_the_same_words_removes_nothing(world: World, sam: Member) -> None:
+    """Perhaps a moderator switched the link previews off, and Discord counts that as an edit."""
+    post = world.write(sam, GENERAL, with_file=True)
+    world.catch_up()
+    world.fetch_files()
+    world.opt_out(sam)
+    touched = replace(world.message(post, 0), edited_at=world.tick(), embeds=({"title": "x"},))
+    for read_at in (None, world.archive.now()):
+        world.archive.save_message(touched, "live", content_known=True, read_at=read_at)
+    assert world._count_words(post) == 2
+    assert world._shown(post) == post.versions[0].words
+    for other in (
+        replace(touched, content="", attachments=()),  # the bot can't see it, so nobody can tell
+        replace(touched, attachments=()),
+    ):
+        world.archive.save_message(other, "live", content_known=other.content != "")
+        assert world._shown(post) is None
+        assert world._count_words(post) == (0 if other.content else 2)
 
 
 def test_an_edit_nobody_understands_removes_nothing(world: World, sam: Member) -> None:

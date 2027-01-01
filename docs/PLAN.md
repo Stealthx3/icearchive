@@ -188,8 +188,6 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] Early markers expire only while no older event waits, and an event that waited an hour counts as a stop.
   - [ ] To decide: a thread started from a message that the archive doesn't hold, because its member was out, or because
     it was deleted before it was stored. Its name can say that message's words, and nothing tells the archive so.
-  - [ ] To decide: the notes of edits that a wish kept out (`refused_messages`, cause `wish`: ID, reason, exact time) are
-    gone after 24 hours, but an archive backup keeps them for 35 days. Leave them out of it, or name them in the draft?
   - [ ] Failed deletions are retried; deleted channels, and deletions missed while offline, are handled.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.

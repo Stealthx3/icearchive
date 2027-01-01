@@ -24,7 +24,8 @@ a run reads. So a page with a blank message counts only if the intent was there 
 it was read. If it is missing, the run ends, and the cursor stays in front of the page.
 
 **One message in an unexpected shape doesn't stop a channel.** It is counted and passed, and its ID
-is stored in the step that moves the cursor; every report names it until it was read properly. With
+is stored in the step that moves the cursor; every report names it until it was read properly. If it is
+the newest one, every run reads it again, and it no longer counts for what follows. With
 three on one page, or in a row across pages and channels, Discord's format has rather changed: the
 channel stops in front of that page, and the next channel goes on.
 
@@ -48,6 +49,7 @@ from icearchive.capture.reader import (
     ClocksDisagreeError,
     NoContentError,
     Outcome,
+    Page,
     Reader,
     TooManyMalformedError,
     stretch,
@@ -239,6 +241,14 @@ class Backfill(Reader):
                 stretch=stretch(page, edge, read_at, first_time=True),
             )
             edge = cursor.edge
+            self._was_read(channel_id, page)
+
+    def _was_read(self, channel_id: int, page: Page) -> None:
+        """Nothing up to here is read again in this run: a message nobody understands would count
+        twice. The store doesn't keep its ID as the place to go on from."""
+        self._read_up_to[channel_id] = max(
+            self._read_up_to.get(channel_id, 0), *(m.id for m in page), 0
+        )
 
     async def _catch_up(self, channel_id: int) -> None:
         """From the newest message seen to the channel's last. Before the first page there is
@@ -246,7 +256,7 @@ class Backfill(Reader):
         cursor = await self._store(Archive.cursor, channel_id)
         if cursor.newest is None and not cursor.backfill_done:
             return
-        after = cursor.newest or 0
+        after = max(cursor.newest or 0, self._read_up_to.get(channel_id, 0))
         while True:
             page, read_at = await self._read_page(self.source.history_after, channel_id, after)
             if not page:
@@ -261,6 +271,7 @@ class Backfill(Reader):
                 read_at=read_at,
                 ahead=[m for m in page if isinstance(m, Message)],
             )
+            self._was_read(channel_id, page)
 
     # ---------- gaps the operator asked for ----------
 

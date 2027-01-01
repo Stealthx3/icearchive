@@ -1898,6 +1898,19 @@ def test_a_refused_message_in_a_gap(archive: Archive, start: Runner) -> None:
     assert report.messages_not_stored == {GENERAL: (mid,)}
 
 
+def test_odd_messages_that_were_passed_count_once(archive: Archive, start: Runner) -> None:
+    """Each is its channel's newest, so every run reads it again. Together they'd look like a new
+    format, and stop these channels for ever."""
+    quiet = [Channel(GENERAL + n, GUILD, f"quiet-{n}") for n in range(20, 24)]
+    server = raw_server(*quiet, messages=2)
+    server.spoiled.update(odd_id(c.id, 2) for c in quiet)
+    ids = tuple(c.id for c in quiet)
+    for _ in range(3):
+        report = start(server, ids)
+        assert set(report.channels.values()) == {Outcome.FINISHED}
+        assert report.messages_not_stored == {c: (odd_id(c, 2),) for c in ids}
+
+
 def test_odd_messages_in_a_row_across_channels(archive: Archive, start: Runner) -> None:
     """Quiet channels: one new message each, and Discord's format has changed."""
     quiet = [Channel(GENERAL + n, GUILD, f"quiet-{n}") for n in range(20, 25)]

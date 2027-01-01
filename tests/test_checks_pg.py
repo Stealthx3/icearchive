@@ -15,7 +15,7 @@ from icearchive.store.archive import MANY_QUESTIONS, Archive, CommitUnknownError
 from icearchive.store.checks import Checks, CheckState
 from tests.breaking_proxy import BreakingProxy
 from tests.pg import KEYRING, Conn
-from tests.synthetic import ALEX, GENERAL, GUILD, MEDIA, SAM, T0, edited_at, image, message
+from tests.synthetic import ALEX, BOT, GENERAL, GUILD, MEDIA, SAM, T0, edited_at, image, message
 
 pytestmark = pytest.mark.pg
 OLD, NEW = "the old words", "the new words"
@@ -35,8 +35,8 @@ def shown(archive: Archive, mid: int = 1) -> object:
 
 
 def down_to(message_id: int) -> Stretch:
-    """A page was read down to this message, which nobody understood."""
-    return Stretch(unclear=[message_id], low=message_id)
+    """A page was read down to this message, a bot's."""
+    return Stretch([message(message_id, author=BOT)], low=message_id)
 
 
 @pytest.fixture

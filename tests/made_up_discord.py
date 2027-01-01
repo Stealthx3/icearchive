@@ -167,7 +167,9 @@ class World:
         member = self.members[n % 2]
         channel = list(CHANNELS)[n % 2]
         if kind == "write":
-            self.write(self.members[more[0]], list(CHANNELS)[more[1]], more[2] == 1, number=n)
+            new = self.write(self.members[more[0]], list(CHANNELS)[more[1]], more[2] == 1, number=n)
+            if n % 2:  # half the threads are started by somebody who never leaves
+                new.owner, new.owner_left = self.members[2], False
         elif kind == "event" and self.events:
             self.deliver()
         elif kind == "row" and self.page is not None:
@@ -246,7 +248,7 @@ class World:
         files = frozenset({self._file} if with_file else ())
         first = Version(snowflake_time(message_id), f"words {number}.0", files)
         post = Post(number, member, [first], someone=member.out)
-        post.owner = self.members[1]
+        post.owner = self.members[1]  # who starts its thread, if there ever is one
         post.owner_left = post.owner.out
         self.posts[number] = post
         self.ids[number] = (message_id, channel)

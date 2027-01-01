@@ -43,6 +43,7 @@ def watched(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def world(archive: Archive, pg_conn: Conn) -> Iterator[WriterWorld]:
     world = WriterWorld(archive, pg_conn, connector(TEST_DSN))
+    world.writer._ready()  # so a fault hits the next event, and not the clearing up before it
     yield world
     world.close()
 

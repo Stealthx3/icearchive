@@ -130,7 +130,11 @@ meanwhile, and Discord reports no gap for it.
 **Cursors:** events never move them. Catching up reads again what events have stored, which costs little beside the check.
 
 **Stop:** receive nothing more, finish the write in progress, turn what still waits into the two sets of section 4 and write
-them, for a few seconds* at most. After a crash the next start owes every check.
+them, for a few seconds* at most. Renew `listed_at` once more, so that a gap begins at the stop, and after a crash at most an
+hour* early. After a crash the next start owes every check.
+
+**The admins' list changes only with a start, and no event outlives one:** only the IDs in those two sets do, and Discord is
+asked for these messages anew. The judge relies on both ([leaving](leaving.md), section 7).
 
 ## 8. Limits
 
@@ -168,4 +172,10 @@ Every later part has to pass the same test, with its own steps added:
    `save_edit` and `early_edits` go.
 2. The writer: a full queue, a database that is gone, a stop at any point.
 3. The reader's order, the pause and the jobs: a flood of malformed events, with a limit on requests.
-4. Start and stop: a start while Discord is out.
+4. Start and stop:
+   - a start while Discord is out;
+   - a run over several days, and then a channel is taken off the list: the gap begins at the stop, or after a crash at the
+     last hourly list;
+   - after that the channel is put back, and a backup is restored that lacks the messages of those days: the check brings back
+     all that were posted before the gap;
+   - the list changes only with a start, and no event outlives one.

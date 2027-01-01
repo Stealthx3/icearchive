@@ -191,6 +191,11 @@ is open, no real message is read. Whatever a later review adds goes here too.
   - [ ] Edits and deletions of messages already read that happened while capture was stopped.
   - [ ] An event from an unknown channel: drop it, list the channels again, select again.
   - [ ] The queue sweep and the orphan sweep run on a schedule.
+  - [ ] Step 4, start and stop: "last seen listed" (`listed_at`) is renewed with the hourly list and at an orderly stop, so a
+    gap doesn't cover days that were captured. Two tests: a run over several days with a channel taken off the list at the
+    end, and then a restore from a backup that lacks the messages of those days. The check brings them back.
+  - [ ] Step 4: the list changes only with a start, and no event outlives one. With a test: the judge relies on it
+    ([leaving](design/leaving.md), section 7).
   - [ ] A check is owed at the program's start and at a gap, not at every pass: `owe()` moves out of `Check`.
   - [x] **Before live events:** a thread has a name only while the message it was started from is stored.
   - [ ] The engine calls `owe()` at its start before it goes on with a running check, and skips an unreadable channel

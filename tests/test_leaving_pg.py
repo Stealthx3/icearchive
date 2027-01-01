@@ -283,6 +283,26 @@ def test_reading_remembers_no_message_that_is_not_stored(archive: Archive) -> No
     assert archive.cursor(GENERAL) == Cursor(3, 6)
 
 
+@pytest.mark.parametrize("said_above", [False, True])
+def test_what_discord_wrote_goes_between_two_pages(archive: Archive, said_above: bool) -> None:
+    """ "Sam pinned a message" was the last entry of a page. It goes with Sam, and nobody said
+    anything there, unless Sam also wrote the next one above."""
+    now = archive.now() + timedelta(minutes=1)
+    first = [replace(message(3, author=SAM), kind="pins_add")]
+    if said_above:
+        first.insert(0, message(4, author=SAM))
+    for m in first:
+        archive.save_message(m, "backfill", read_at=now)
+    page = Stretch(first, low=3, read_at=now, first_time=True)
+    edge = archive.settle_places(GENERAL, page)
+    archive.opt_out(SAM.id)
+    archive.save_message(message(1), "backfill", read_at=now)
+    rest = Stretch([message(1)], edge=edge, low=1, read_at=now, first_time=True)
+    edge = archive.settle_places(GENERAL, rest)
+    archive.settle_places(GENERAL, Stretch(edge=edge, low=0, read_at=now, first_time=True))
+    assert archive.places(GENERAL) == ([1] if said_above else [])
+
+
 def test_a_channel_off_the_list_keeps_its_placeholder(archive: Archive) -> None:
     """What was written there isn't taken any more, so reading it says nothing new; also if the
     message and the channel's beginning come with two pages."""

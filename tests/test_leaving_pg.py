@@ -327,7 +327,7 @@ LIVE_KEYS = "SELECT count(*) FROM keystore.author_keys WHERE wrapped_key IS NOT 
 
 
 def test_an_old_backup_of_the_keys_after_the_return(archive: Archive, pg_conn: Conn) -> None:
-    """It has the key from before they left. With that, older backups of the archive could be read."""
+    """It has the key from before they left, which would open older backups of the archive."""
     archive.save_profile(SAM)
     pg_conn.execute("CREATE TEMP TABLE kept AS TABLE keystore.author_keys")
     archive.opt_out(SAM.id)
@@ -511,8 +511,8 @@ def test_the_migration_takes_over_marks(pg_conn: Conn) -> None:
         )
         pg_conn.execute(  # the threads started from them; the second one's name is hidden
             "INSERT INTO channels (channel_id, guild_id, parent_id, kind, owner_id, name_key_id,"
-            " sealed_name, name_hidden) VALUES (%s, %s, %s, 'thread', %s, %s, 'x', %s)",
-            (mid, GUILD, GENERAL, ALEX.id, key[0], mid == 2),
+            " sealed_name, name_hidden) VALUES (%s, %s, %s, 'thread', %s, %s, %s, %s)",
+            (mid, GUILD, GENERAL, ALEX.id, key[0], b"\x01" + bytes(40), mid == 2),
         )
     pg_conn.execute("INSERT INTO rights.withheld VALUES (1), (99)")  # 99: not in this archive
     pg_conn.execute(

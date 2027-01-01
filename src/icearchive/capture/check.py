@@ -270,7 +270,8 @@ class Check(Reader):
         """The page doesn't have it. Only its own answer counts."""
         found, read_at = await self._one_message(channel_id, message_id)
         if found is not None:
-            log.warning("a page of channel %s left out message %s", channel_id, message_id)
+            log.warning("a page of channel %s left out a message", channel_id)
+            log.debug("that was message %s", message_id)
             self.report.holes += 1
             if wanted or message_id in stored:
                 await self._newer(channel_id, [found], stored, read_at)

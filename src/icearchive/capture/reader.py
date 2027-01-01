@@ -238,7 +238,8 @@ class Reader:
         refused[channel_id] = refused.get(channel_id, 0) + 1
 
     def _not_understood(self, channel_id: int, message: Malformed) -> None:
-        log.warning("message %s can't be understood: %s", message.id, message.problem)
+        log.warning("a message in channel %s can't be understood: %s", channel_id, message.problem)
+        log.debug("that was message %s", message.id)
         self._refused(channel_id)
 
     async def _need_content(self) -> None:
@@ -282,7 +283,8 @@ class Reader:
                     raise
                 # It would fail in every run (values the database refuses, or a damaged key of this
                 # member): go on without it, and say so.
-                log.warning("message %s can't be stored: %s", message.id, _said(exc))
+                log.warning("a message in channel %s can't be stored: %s", channel_id, _said(exc))
+                log.debug("that was message %s", message.id)
                 self._refused(channel_id)
                 refused.append(message.id)
                 continue
@@ -325,7 +327,8 @@ class Reader:
             return  # opted out or erased since; don't even ask for it
         problem = await self._fetch_and_attach(message, attachment, cap)
         if problem is not None:
-            log.info("file %s isn't stored: %s", attachment.id, problem.value)
+            log.info("a file in channel %s isn't stored: %s", message.channel_id, problem.value)
+            log.debug("that was file %s of message %s", attachment.id, message.id)
             await self._store(Archive.file_failed, attachment.id, problem)
 
     async def _fetch_and_attach(

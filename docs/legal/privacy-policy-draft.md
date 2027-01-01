@@ -76,10 +76,11 @@ archive's secret key and your Discord ID could match it to you. If you come back
 **This can't be undone.** If you come back, we archive what you write from then on. What you wrote before stays removed, also if
 you edit it. You can also ask us to make it final; then you can't come back.
 
-In a few cases the number of a message of yours stays, without your name or words, and without a note that it was yours: if a
+Single message numbers can remain, without your name or words, and without a note that the message was yours: if a
 thread was started from it, because the thread has the same number; if it was deleted before you left, as the marker for a
 deleted message; and if we deleted it at your request. If the bot receives a deletion, or a change it can't read, it notes that
-message's number for a short time: a day, or until Discord has answered.
+message's number for a short time: a day, or until Discord has answered. And if somebody replied to a message of yours that the
+archive never received, their reply can keep its number.
 
 What we can't promise: your words stay where somebody else typed or quoted them, and so does your name where somebody typed
 it out. Books and copies made before stay as they are. Anyone who can still read the channel on Discord can see who wrote

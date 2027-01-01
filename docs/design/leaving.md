@@ -14,7 +14,7 @@ In one step, when the member is confirmed out (`Archive.opt_out`, `Archive.erase
 | --- | --- | --- |
 | Text, link previews, files and their names | `messages`, `message_revisions`, `attachments`, file volume | deleted |
 | Profile, Discord ID | `author_profiles`, `authors` | deleted |
-| Their key | `keystore.author_keys` | destroyed. A random number and the time are left |
+| Their key | `keystore.author_keys` | destroyed. A random number and the day are left, not when it was made |
 | Names of threads they started, or that were started from a message of theirs | `channels` | deleted |
 | Mentions of them in what others wrote | inside the sealed text | read as "someone" at once; overwritten by `forget_mentions` (after the command, and with every check) |
 | Replies to their messages | `messages.reply_to_id` | emptied, and not stored any more |
@@ -33,6 +33,15 @@ whether others' mentions were overwritten. And the placeholders.
 - A message deleted on request stays on that list, so that it stays deleted.
 - Notes of an event (a deletion seen early, a message nobody understood) hold an ID and not whose it is. They go within a
   day, or once Discord has answered.
+- A reply that was read before the message it answers holds that message's ID. If its author leaves in between, nothing says
+  whose it is; the ID goes once the archive comes to that message. If the message was deleted before that, the ID stays. An
+  ID is only kept if the message is stored, has a record, or can still be taken.
+
+**The ruling behind this** (coordinating session, 1 Jan 2027, the owner's veto open): where the archive can't know whose
+message it was, its number may stay. Where it does know, it goes when the member leaves.
+
+**Logs** name the channel, the reason and how many, and no message or file by its ID. Only at the level DEBUG, which somebody
+has to switch on, they say which one it was. (A thread has the ID of its first message, and is named like a channel.)
 
 ## 2. The placeholder
 
@@ -119,13 +128,16 @@ Each has a scenario, and a deliberate break that it notices (`tests/breaks.py`).
 - A member who is out deletes an old message on Discord: the placeholder stays until the channel is checked. Nothing tells
   which one it was.
 - A message of theirs is deleted here on request and was the channel's last: the placeholder stays until something newer is
-  there and the channel is checked. A count or a time would settle it at once. But a count or a time would say something about
-  the person who left, and a placeholder that stands a little too long says nothing about anybody.
-- While a channel is off the list, nothing is noted of messages the archive doesn't have, not even that they were edited.
-  What was posted in the gap isn't taken afterwards, so that shows nothing old. One order of events is left: a message is
-  posted; the program notes that the channel is on the list, and doesn't store the message; the channel is taken off the list;
-  the message is edited; the channel is put back; the event of the first version arrives again. Then the old version shows
-  until the channel is read. With the start as planned it can't happen: the list changes only with a start, and no event
-  outlives one. Knowing better would take a list of messages from channels that nobody wants archived.
+  there and the channel is checked. At the request, the store can't tell whether somebody else's place is the same one. A check
+  sees who wrote, but keeps a placeholder at the channel's end, because a message newer than Discord's answer could stand
+  there. A count or a time would settle it. But a count or a time would say something about the person who left, and a
+  placeholder that stands a little too long says nothing about anybody.
+- While a channel is off the list, the archive chooses not to note what happens to messages it doesn't have: that would be a
+  list of messages from channels nobody wants archived. What was posted in the gap isn't taken afterwards, so that shows
+  nothing old. Two cases are left where the message can still be taken: it was posted before the gap and not stored, or the
+  operator asked for the gap to be read. If it was edited in the gap, or deleted in an event nobody understood, and the event
+  of its first version then arrives again, the old version shows: until the channel is read, or the next check if it was
+  deleted. With the start as planned it can't happen: the list changes only with a start, no event outlives one, and every
+  start owes a check.
 - Members erased before this was built get the same placeholders for what is read from now on. Nobody real was.
 - Words of theirs that others typed or quoted stay, and so does their name where somebody typed it out.

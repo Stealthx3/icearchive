@@ -16,6 +16,8 @@ anybody who left.
 - each owes a check, unless it was being deleted in the backup: then it stays hidden while its messages go;
 - **a check that was running in the backup starts again from the newest message.** Its stored position would skip
   everything above it, and that is where the newest deletions are;
+- a key from before somebody left and came back is destroyed again. An older backup of the keys can bring it back, and it
+  would open older backups of the archive. So this is for a restore of the keys alone, too;
 - others' mentions of people who left are to be overwritten again. Until then they are read as "someone".
 
 `is_hidden` covers it, so text and files need nothing new. `read_message` says `until_checked`. A thread's name is hidden by

@@ -54,6 +54,7 @@ KINDS = {
     "again": 4,
     "swap": 3,
     "list": 2,
+    "gap": 1,
     "file": 6,
     "out": 2,
     "in": 3,
@@ -211,6 +212,8 @@ class World:
             self.move_file()
         elif kind == "list" and self.page is None:
             self.put_on_list(channel, channel not in self.listed)
+        elif kind == "gap" and self.page is None:
+            self.ask_for_gaps(channel)
         elif post is not None and post.deleted_at is None:
             if kind == "edit":
                 self.edit(post, understood=more[0] > 0, keep_files=more[1] > 0)
@@ -253,7 +256,12 @@ class World:
     # ---------- on Discord ----------
 
     def write(
-        self, member: Member, channel: int, with_file: bool = False, number: int | None = None
+        self,
+        member: Member,
+        channel: int,
+        with_file: bool = False,
+        number: int | None = None,
+        answers: Post | None = None,
     ) -> Post:
         number = len(self.posts) if number is None else number
         message_id = snowflake_at(self.tick() + self.ahead) + 1
@@ -263,10 +271,15 @@ class World:
         post = Post(number, member, [first], someone=member.out)
         post.owner = self.members[1]  # who starts its thread, if there ever is one
         post.owner_left = post.owner.out
+        if number % 3 and answers is None:  # two of three answer one of the last in the channel
+            before = [p for p in self.posts.values() if self.ids[p.number][1] == channel]
+            answers = before[-(number % 3) :][0] if before else None
+        post.answers, post.says_whose = answers, number % 4 > 0
         self.posts[number] = post
         self.ids[number] = (message_id, channel)
         self.events.append(("version", post, 0))
         extra = " with a file" if with_file else ""
+        extra += f", a reply to message {post.answers.number}" if post.answers else ""
         self.note(f"{member.name} writes message {number} in {CHANNELS[channel]}{extra}")
         return post
 
@@ -321,6 +334,8 @@ class World:
             judge.told_deleted(post)
         else:
             deletion = kind == "malformed deletion"
+            if deletion and judge.noted_nowhere(post, channel in self.listed):
+                self.needs_check = True  # so only the check after the next start finds that out
             Checks(self.archive).unclear(channel, [message_id])
             judge.told_unclear(post, version, deletion, channel in self.listed)
             self.seen["not understood"] += 1
@@ -468,6 +483,11 @@ class World:
             content=v.words,
             attachments=tuple(image(f) for f in sorted(v.files)),
             edited_at=v.at if version else None,
+            kind="reply" if post.answers else "default",
+            reply_to_id=self.ids[post.answers.number][0] if post.answers else None,
+            reply_to_author_id=PEOPLE[post.answers.member.name].id
+            if post.answers and post.says_whose
+            else None,
         )
 
     def _save(self, post: Post, version: int, source: str, read_at: datetime | None) -> None:
@@ -521,6 +541,15 @@ class World:
             self.listed.discard(channel)
             self._start()
         self.note(f"{CHANNELS[channel]} is {'on' if listed else 'off'} the list now")
+        self.look()
+
+    def ask_for_gaps(self, channel: int) -> None:
+        """The operator wants what was posted there while it was off the list."""
+        self.archive.read_passed_over(channel)
+        for post in self.posts.values():
+            if self.ids[post.number][1] == channel:
+                judge.told_asked_for(post)
+        self.note(f"the operator asks for the gaps of {CHANNELS[channel]}")
         self.look()
 
     def _start(self) -> None:
@@ -661,6 +690,7 @@ class World:
         """After every write: nothing is shown that mustn't be."""
         self._look_for_traces()
         self._look_at_places()
+        self._look_at_replies()
         for post in self.posts.values():
             shown = self._shown(post)
             files: frozenset[int] = frozenset()
@@ -699,6 +729,7 @@ class World:
                 " AND NOT (column_name = 'channel_id' AND table_name IN ('channels',"
                 " 'capture_checks', 'capture_cursors', 'messages', 'redactions', 'someone_wrote'))"
                 " AND table_name NOT IN ('early_deletions', 'refused_messages')"
+                " AND column_name <> 'reply_to_id'"  # see _look_at_replies
             ).fetchall()
             self._columns = [(str(a), str(b), str(c)) for a, b, c in rows]
         parts = [
@@ -711,6 +742,18 @@ class World:
         ]
         found = self.conn.execute(sql.SQL(" UNION ALL ").join(parts), {"ids": ids}).fetchall()
         assert not found, f"an ID of somebody who left is still in {found[0][0]}"
+
+    def _replies(self) -> dict[int, int]:
+        rows = self.conn.execute(
+            "SELECT message_id, reply_to_id FROM messages WHERE reply_to_id IS NOT NULL"
+        ).fetchall()
+        return {int(r[0]): int(r[1]) for r in rows}
+
+    def _look_at_replies(self) -> None:
+        kept = set(self._replies().values())
+        for post in self.posts.values():
+            if self.ids[post.number][0] in kept:
+                assert not judge.no_reply_may_name(post), self._say(post, "is named by a reply")
 
     def _entries(self, channel: int) -> list[int]:
         rows = self.conn.execute(
@@ -788,6 +831,12 @@ class World:
             self._look_at_the_end(post)
         for channel in CHANNELS:
             self._look_at_places_at_the_end(channel)
+        replies = self._replies()
+        for post in self.posts.values():
+            if judge.reply_must_be_linked(post) and post.answers is not None:
+                linked = replies.get(self.ids[post.number][0])
+                assert linked == self.ids[post.answers.number][0], self._say(post, "lost its link")
+                self.seen["a reply linked in the end"] += 1
         if self.needs_check:
             self.check_names()
         self._name_threads_anew()

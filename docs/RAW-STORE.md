@@ -10,7 +10,7 @@ from the start for members' rights (27 Nov), so Phase 3 adds commands, not a red
 | --- | --- | --- |
 | `guilds`, `channels` | The server and its channels; `channels.archived` is the admin's list; `retention_days` per channel; `deleted_at` once a channel is certainly deleted. A **thread's** name is its starter's words: sealed with their key, never in clear | Thread names, sealed |
 | `authors` | A member by Discord user ID, and whether it's a bot | ID only |
-| `keystore.author_keys` | Each author's data key, wrapped by the key-encryption key; a destroyed key keeps only its ID and time. In its own schema, backed up separately | No |
+| `keystore.author_keys` | Each author's data key, wrapped by the key-encryption key; a destroyed key keeps only its random ID and the day. In its own schema, backed up separately | No |
 | `author_profiles` | Profile snapshots (user name, display name, avatar), sealed | Sealed |
 | `messages` | Message metadata: channel, author, time, reply target, how it was captured | No text |
 | `message_revisions` | The message's content: only the latest version (the owner's decision, 31 Dec); an edit replaces it under the next revision number | Sealed |

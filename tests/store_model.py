@@ -5,8 +5,9 @@ archive was told, and nothing of how the archive works. ``made_up_discord`` move
 the judge after every write. The rules are those of ``docs/design/leaving.md``, section 6, and of
 ``docs/design/live-capture.md``, section 10.
 
-**What it doesn't judge:** profiles, link previews, mentions, deleted channels, retention and blank
-messages. Those have tests of their own.
+**What it doesn't judge:** profiles, link previews, mentions, deleted channels, retention, blank
+messages, and what a reply still holds of a message that was deleted. Those have tests of their own,
+or are named in ``docs/design/leaving.md``, section 7.
 """
 
 from __future__ import annotations
@@ -43,6 +44,8 @@ class Post:
     names: list[tuple[datetime, str]] = field(default_factory=list)  # of the thread started from it
     owner: Member | None = None  # who started that thread
     owner_left: bool = False  # was out when it was started, or left afterwards: for good
+    answers: Post | None = None  # the message it replies to
+    says_whose: bool = True  # Discord says who wrote that one
 
     # What the archive was told. It counts even if the archive couldn't store it; but not what it
     # was told of a message it didn't have while the channel was off the list. (Only the few from
@@ -56,6 +59,8 @@ class Post:
     allowed: int = -1  # the newest version it was ever told that it could take
     taken: int = -1  # the same, but since the last restore: what it can have stored
     passed_over: bool = False  # posted in a gap: while its channel was off the list, or just before
+    asked_for: bool = False  # the operator had that gap read after all
+    told_gone: bool = False  # the archive had it, or was told of it, after its member left
     placed: bool = False  # it must have a placeholder: it was stored, or told of by an event
 
 
@@ -67,10 +72,11 @@ def told_version(post: Post, version: int, listed: bool = True, event: bool = Fa
     is, ever after, what was posted in a gap."""
     listed = listed and not post.passed_over
     if post.someone:
+        post.told_gone = True
         post.placed = post.placed or (event and listed and not _removed(post))
         return
-    if not listed and post.allowed < 0:
-        return  # it isn't stored, and the archive remembers nothing of it
+    if noted_nowhere(post, listed):
+        return
     post.told = max(post.told, version)
     post.not_understood = post.not_understood and version < post.told
     post.allowed = max(post.allowed, version)
@@ -78,14 +84,21 @@ def told_version(post: Post, version: int, listed: bool = True, event: bool = Fa
         post.taken = max(post.taken, version)
 
 
+def noted_nowhere(post: Post, listed: bool) -> bool:
+    """The archive chooses not to note an event about a message that it doesn't have and doesn't
+    take: that would be a list of messages from channels nobody wants archived."""
+    return post.allowed < 0 and (post.passed_over or not listed)
+
+
 def told_unclear(post: Post, version: int, deletion: bool, listed: bool = True) -> None:
     """An event that names the message, and nobody understands it."""
+    if noted_nowhere(post, listed):
+        return
     listed = listed and not post.passed_over
     post.told_deleted = post.told_deleted or deletion
     if listed or post.taken >= 0:
         post.not_understood = post.not_understood or version > post.told
-    if listed or post.allowed >= 0:
-        post.told = max(post.told, version)
+    post.told = max(post.told, version)
 
 
 def told_deleted(post: Post) -> None:
@@ -95,6 +108,7 @@ def told_deleted(post: Post) -> None:
 def told_left(post: Post) -> None:
     """Its member left, for good or not."""
     post.placed = post.placed or (post.taken >= 0 and not _removed(post))
+    post.told_gone = post.told_gone or post.taken >= 0
     post.someone = True
 
 
@@ -102,6 +116,12 @@ def told_passed_over(post: Post) -> None:
     """Its channel is on the list again, and the last start that saw it there before was older than
     the message. What is stored of it stays, and can change."""
     post.passed_over = True
+
+
+def told_asked_for(post: Post) -> None:
+    """The operator wants what was passed over after all."""
+    post.asked_for = post.asked_for or post.passed_over
+    post.passed_over = False
 
 
 def told_name(post: Post) -> None:
@@ -112,7 +132,7 @@ def told_name(post: Post) -> None:
 def told_restored(post: Post) -> None:
     post.unchecked = post.name_unchecked = True
     post.taken = -1  # what the backup holds of it is older, or nothing
-    post.gone = post.placed = False  # the backup can be from before
+    post.gone = post.placed = post.told_gone = False  # the backup can be from before
 
 
 # ---------- the rules ----------
@@ -128,10 +148,12 @@ def forbids(post: Post, version: int) -> str | None:
         return "it was deleted"
     if post.someone:
         return "its member left after writing it, or was out"
+    if post.passed_over and post.allowed < 0:
+        return "it was posted in a gap, and nobody asked for that"
     if version < post.told:
         return f"the archive was told of version {post.told}"
     if version > post.allowed:
-        return "it was posted, or the archive told of it, only while its channel was off the list"
+        return "the archive was only told of it while its channel was off the list"
     if post.unchecked:
         return "its channel wasn't checked since the restore"
     return None
@@ -141,6 +163,24 @@ def no_trace_allowed(post: Post) -> bool:
     """Nothing may hold its ID: its member left. (A record of its deletion from before they left
     holds the ID, and no longer whose it was.)"""
     return post.someone and not (_removed(post) or post.deleted_at is not None)
+
+
+def no_reply_may_name(post: Post) -> bool:
+    """A reply can be read before what it answers, and holds its ID. If that member leaves before
+    the archive reads theirs, nothing it stores says whose the ID is. Once it reads it, it goes."""
+    return no_trace_allowed(post) and post.told_gone
+
+
+def reply_must_be_linked(post: Post) -> bool:
+    """In the end. Or keeping no reply's target would be a way to pass."""
+    to = post.answers
+    return (
+        to is not None
+        and post.says_whose
+        and must_be_shown(post)
+        and must_be_shown(to)
+        and not (to.passed_over or to.asked_for)
+    )
 
 
 def name_must_be_gone(post: Post) -> bool:

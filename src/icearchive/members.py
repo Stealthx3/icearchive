@@ -80,7 +80,9 @@ This can't be undone, not even if they come back later.
 Where they wrote something, now or later, the archive only shows: "Someone wrote something here."
 What can't be removed: their words where others typed or quoted them, their name where somebody
 typed it out, and books or copies that already exist. People who were there may still know or guess
-who wrote something."""
+who wrote something.
+Single message numbers can remain, without words or a name: of threads, and of messages that were
+deleted one by one."""
 
 
 def stop(archive: Archive, backup_days: int) -> None:

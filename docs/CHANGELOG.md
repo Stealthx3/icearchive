@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows
 - **Leaving the archive removes everything of a member** (migration 0012), for good or until they come back: messages, files,
   names, profile, mentions of them, and their key. "Someone wrote something here" stands where they wrote, also for what they
   write later (`Archive.places`). `rights.leavers` replaces the lists of erasures and opt-outs.
+- Logs name no message or file by its ID, except at the level DEBUG.
 - A thread has a name only while the message it was started from is stored.
 - `icearchive member stop`, `start` and `erase`: the operator does what a member asked for. The member's ID is asked for
   and never part of the command line.

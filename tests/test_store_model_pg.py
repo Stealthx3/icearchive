@@ -103,6 +103,7 @@ def test_the_seeds_reach_every_case() -> None:
         "a name shown in the end",
         "a name must be gone",
         "posted in a gap",
+        "a reply linked in the end",
     ):
         assert _reached[case] >= len(SEEDS) / 5, (case, _reached)
 
@@ -308,15 +309,27 @@ def test_a_deletion_nobody_understands_off_the_list(world: World, sam: Member) -
     world.settle()
 
 
-def test_an_old_event_from_before_the_last_start(world: World, sam: Member) -> None:
-    """The one case left (docs/design/leaving.md, section 7): posted before the gap, not stored, and
-    edited in the gap, of which nothing is noted. So its old version shows until it is read."""
-    post = world.write(sam, GENERAL)
-    world.put_on_list(MEDIA, False)  # a start that sees the channel listed
-    world.put_on_list(GENERAL, False)
-    world.edit(post)
+@pytest.mark.parametrize("posted", ["before the last start", "in a gap that is asked for"])
+@pytest.mark.parametrize("then", ["edited", "deleted"])
+def test_an_old_event_that_still_counts(world: World, sam: Member, posted: str, then: str) -> None:
+    """What is left (docs/design/leaving.md, section 7): the message can still be taken, and the
+    archive chose not to note what happened to it in the gap. So its old version shows until it is
+    read, or until the next check if it was deleted."""
+    if posted == "before the last start":
+        post = world.write(sam, GENERAL)
+        world.put_on_list(MEDIA, False)  # a start that sees the channel listed
+        world.put_on_list(GENERAL, False)
+    else:
+        world.put_on_list(GENERAL, False)
+        post = world.write(sam, GENERAL)
+    if then == "edited":
+        world.edit(post)
+    else:
+        world.delete(post, understood=False)
     world.catch_up()
     world.put_on_list(GENERAL, True)
+    if posted == "in a gap that is asked for":
+        world.ask_for_gaps(GENERAL)
     world.deliver_again(1)
     shown = world.archive.read_message(world.ids[post.number][0])
     assert shown is not None
@@ -366,6 +379,25 @@ def test_leaving_after_a_restore_without_them(world: World, sam: Member) -> None
     world.catch_up()
     world.restore()
     world.opt_out(sam)
+    world.settle()
+
+
+def test_a_reply_read_before_what_it_answers(world: World, sam: Member, alex: Member) -> None:
+    """Sam leaves in between. Nothing says whose the ID in the reply is until Sam's is read."""
+    first = world.write(sam, GENERAL)
+    world.write(alex, GENERAL, number=1, answers=first)
+    world.events.popleft()
+    world.deliver()
+    world.opt_out(sam)
+    world.settle()
+
+
+def test_a_reply_to_somebody_who_left(world: World, sam: Member, alex: Member) -> None:
+    first = world.write(sam, GENERAL)
+    world.write(alex, GENERAL, number=1, answers=first)
+    world.catch_up()
+    world.opt_out(sam)
+    world.write(alex, GENERAL, number=2, answers=first)
     world.settle()
 
 

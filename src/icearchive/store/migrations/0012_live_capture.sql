@@ -114,6 +114,9 @@ $$;
 -- 5. Remove everything of a member, or what they wrote up to p_until. The caller holds the member's lock and has them
 -- on the list. p_written: the kinds of messages that people write; what Discord wrote about them leaves no placeholder.
 -- Returns the files to delete.
+CREATE FUNCTION today_utc() RETURNS timestamptz LANGUAGE sql STABLE AS $$
+    SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+$$;
 CREATE FUNCTION remove_member(p_author_id bigint, p_written text[], p_until timestamptz DEFAULT NULL)
 RETURNS SETOF text
 LANGUAGE plpgsql AS $$
@@ -156,16 +159,32 @@ BEGIN
         WHERE owner_id = p_author_id AND (p_until IS NULL
             OR to_timestamp(((channel_id >> 22) + 1420070400000) / 1000.0) <= p_until);
     DELETE FROM author_profiles WHERE author_id = p_author_id AND (p_until IS NULL OR captured_at <= p_until);
+    -- Their key. If they are back, one from before is here only after a restore of an older keystore: it would open old
+    -- backups again. What they wrote since is under a newer one, so a key in use stays. (Times alone don't tell: the
+    -- return is timed by Discord's clock, a key by this one.)
+    -- The ID goes by hand: after a restore there can be a key whose row in authors is missing. Of its two times only
+    -- the day it was destroyed is left: when it was made is about when they first wrote.
+    UPDATE keystore.author_keys k
+        SET wrapped_key = NULL, author_id = NULL, created_at = today_utc(), destroyed_at = today_utc()
+        WHERE k.author_id = p_author_id AND (p_until IS NULL OR (k.created_at <= p_until
+            AND NOT EXISTS (SELECT 1 FROM messages m JOIN message_revisions r USING (message_id)
+                            WHERE m.author_id = p_author_id AND r.key_id = k.key_id)
+            AND NOT EXISTS (SELECT 1 FROM messages m JOIN attachments a USING (message_id)
+                            WHERE m.author_id = p_author_id AND a.key_id = k.key_id)
+            AND NOT EXISTS (SELECT 1 FROM author_profiles p
+                            WHERE p.author_id = p_author_id AND p.key_id = k.key_id)
+            AND NOT EXISTS (SELECT 1 FROM channels c
+                            WHERE c.owner_id = p_author_id AND c.name_key_id = k.key_id)));
     IF p_until IS NULL THEN
-        -- The ID by hand: after a restore there can be a key whose row in authors is missing.
-        UPDATE keystore.author_keys
-            SET wrapped_key = NULL, author_id = NULL, destroyed_at = coalesce(destroyed_at, now())
-            WHERE author_id = p_author_id;
         DELETE FROM authors WHERE author_id = p_author_id;
     END IF;
 END;
 $$;
 DROP FUNCTION erase_author(bigint, bytea);
+UPDATE keystore.author_keys
+    SET created_at = date_trunc('day', destroyed_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+        destroyed_at = date_trunc('day', destroyed_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    WHERE destroyed_at IS NOT NULL;
 -- How many keys were ever destroyed tells every other process to forget the ones it holds in memory.
 CREATE INDEX author_keys_destroyed_idx ON keystore.author_keys (destroyed_at) WHERE destroyed_at IS NOT NULL;
 

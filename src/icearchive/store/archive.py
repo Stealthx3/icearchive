@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 DISCORD_EPOCH_MS = 1_420_070_400_000
 _MEMBER_LOCK = 0x1CEA_0001
 _READER_LOCK = 0x1CEA_0003  # 0x1CEA_0002 is a message's, in SQL (lock_message)
+_MENTIONS_LOCK = 0x1CEA_0005  # 0x1CEA_0004 is lock_places()
 LOCK_TIMEOUT = "10s"  # waiting for another writer
 TRANSACTION_TIMEOUT = "5min"  # a whole write; must stay well below ORPHAN_GRACE
 ORPHAN_GRACE = timedelta(hours=1)
@@ -528,6 +529,11 @@ class Archive:
         else:
             self._execute("SELECT pg_advisory_xact_lock_shared(%s, %s)", (_MEMBER_LOCK, key))
 
+    def _lock_mentions(self) -> None:
+        """Inside a write that seals a text, and before any other lock: see
+        :meth:`forget_mentions`, which waits for all of these at once."""
+        self._execute("SELECT pg_advisory_xact_lock_shared(%s, 0)", (_MENTIONS_LOCK,))
+
     def _lock_message(self, message_id: int) -> None:
         self._execute("SELECT lock_message(%s)", (message_id,))
 
@@ -685,6 +691,10 @@ class Archive:
             ).rowcount
         if not todo:
             return 0
+        # Whoever seals a text just now may not know yet that they left. Wait for those; whoever
+        # begins after this knows it.
+        with self._write():
+            self._execute("SELECT pg_advisory_xact_lock(%s, 0)", (_MENTIONS_LOCK,))
         leavers, changed = self._leavers(), 0
         for select, update, label in _SEALED_TEXTS:
             last = (0, -1)
@@ -797,9 +807,10 @@ class Archive:
             if archived is False:
                 self._note_unlisting(channel.id)
             if not channel.is_thread:
-                if not self._note_listing(channel.id, listing):
+                if not self._note_listing(channel.id, listing, bool(archived)):
                     return ChannelSaved.TIME_NOT_LATER
                 return self._store_channel(channel, channel.name, archived, listing=listing)
+            self._lock_mentions()
             author = self._thread_owner(channel.owner_id)  # locks the member before any row
             # A thread has the ID of the message it was started from. That message must not be
             # removed just now: its name would be stored behind the removal's back.
@@ -816,7 +827,7 @@ class Archive:
                 return ChannelSaved.PARENT_NOT_STORED
             if parent[0]:
                 return ChannelSaved.DELETED
-            if not self._note_listing(channel.id, listing):
+            if not self._note_listing(channel.id, listing, bool(archived)):
                 return ChannelSaved.TIME_NOT_LATER
             stored = self._execute(
                 "SELECT archived, retention_days, listed_itself FROM channels"
@@ -899,13 +910,23 @@ class Archive:
         ).fetchone()
         return ChannelSaved.DELETED if row is None else ChannelSaved.STORED
 
-    def _note_listing(self, channel_id: int, listing: Listing | None) -> bool:
+    def _note_listing(self, channel_id: int, listing: Listing | None, archived: bool) -> bool:
         """Inside a write, before the row changes: if this puts the channel back on the list, note
         what was missed. The end is rounded up, because the time given is only exact to a second.
 
         Returns False, with nothing written, if the time isn't later than the one the channel was
-        last seen listed at: one of the two is wrong, and the gap would be too."""
+        last seen listed at: one of the two is wrong, and the gap would be too. Raises ValueError if
+        the channel was off the list and nobody says when it was seen there again."""
         if listing is None:
+            if (
+                archived
+                and self._execute(
+                    "SELECT 1 FROM rights.off_list WHERE channel_id = %s", (channel_id,)
+                ).fetchone()
+            ):
+                raise ValueError(
+                    "back on the list: save it with a listing, or a gap goes unnoticed"
+                )
             return True
         row = self._execute(
             "SELECT since FROM rights.off_list WHERE channel_id = %s FOR UPDATE", (channel_id,)
@@ -1715,13 +1736,16 @@ class Archive:
             )
         ]
 
-    def _file_meta(self, att: Attachment) -> dict[str, str | None]:
-        """What is sealed of a file's description: both can be the member's words."""
+    def _file_meta(self, att: Attachment, when: datetime) -> dict[str, str | None]:
+        """What is sealed of a file's description: both can be the member's words, with mentions."""
+        leavers = self._leavers()
+
+        def clean(text: str) -> str:
+            return _forget(pseudonymize_text(self.keyring, text), leavers, when)
+
         return {
-            "filename": pseudonymize_text(self.keyring, att.filename),
-            "description": None
-            if att.description is None
-            else pseudonymize_text(self.keyring, att.description),
+            "filename": clean(att.filename),
+            "description": None if att.description is None else clean(att.description),
         }
 
     # ---------- messages ----------
@@ -1779,6 +1803,7 @@ class Archive:
         written: list[str],
     ) -> bool:
         """Inside the write. ``written`` takes the files put on the volume."""
+        self._lock_mentions()
         # Whoever it answers can't leave meanwhile: the reply would keep the ID of their message.
         # Both locks in one order, as every write takes them.
         answered = msg.reply_to_author_id
@@ -1854,19 +1879,28 @@ class Archive:
         return dict(json.loads(_forget(text, self._leavers(), msg.created_at)))
 
     def _reply_to(self, msg: Message) -> int | None:
-        """The ID of the message this one answers, unless that is of somebody who left. If Discord
-        didn't say whose it is, only if the archive has it."""
+        """The ID of the message this one answers, if the archive has it or has a record of it, or
+        can still take it: reading goes backwards, so an answer often comes first. Not if it is of
+        somebody who left. Of any other message nothing would say later that the ID is theirs."""
         if msg.reply_to_id is None:
             return None
+        known = self._is_entry(msg.channel_id, msg.reply_to_id)
         if msg.reply_to_author_id is None:
-            return msg.reply_to_id if self._is_entry(msg.channel_id, msg.reply_to_id) else None
+            return msg.reply_to_id if known else None
         answered = replace(
             msg,
             id=msg.reply_to_id,
             author=Author(msg.reply_to_author_id),
             created_at=snowflake_time(msg.reply_to_id),
         )
-        return None if self._left_before_writing([answered]) else msg.reply_to_id
+        if self._left_before_writing([answered]):
+            return None
+        if known or (
+            not self._removed(answered.id)
+            and self._takes(msg.channel_id, answered.id, answered.created_at)
+        ):
+            return answered.id
+        return None
 
     def _hide_if_replaced(self, msg: Message, read_at: datetime | None) -> None:
         """This version isn't stored, because the message is past its retention or its channel was
@@ -2060,7 +2094,7 @@ class Archive:
             data = None  # too large, or not the size Discord reported (a cut-off download)
         meta = crypto.seal(
             key[1],
-            _json(self._file_meta(att)),
+            _json(self._file_meta(att, snowflake_time(message_id))),
             f"attachment:{att.id}:meta".encode(),
         )
         cap = self.policy.max_attachment_bytes

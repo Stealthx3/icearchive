@@ -41,6 +41,12 @@ BREAKS = {
         "not row[4] or self._in_gap(channel_id, None if row[3] else row[2], created_at)",
         "not row[4]",
     ),
+    "a reply keeps a leaver's ID": (
+        M,
+        "    UPDATE messages SET reply_to_id = NULL WHERE reply_to_id = ANY(p_ids);\n",
+        "",
+    ),
+    "no reply is linked": (A, "            return answered.id\n", "            return None\n"),
     "not taken, so not there": (A, "and not (last and unsure_above)", ""),
     "nothing above was read": (A, "unsure: bool = True", "unsure: bool = False"),
     "above is newer than the answer": (A, "else not known[0][1]", "else False"),

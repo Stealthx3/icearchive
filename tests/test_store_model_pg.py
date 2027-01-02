@@ -311,6 +311,28 @@ def test_they_write_while_the_first_page_is_on_its_way(
     world.settle()
 
 
+@pytest.mark.parametrize("stored", [False, True])
+def test_one_deleted_on_request_isn_t_the_reason(
+    world: World, sam: Member, robin: Member, stored: bool
+) -> None:
+    """Sam's first message is on the page, but deleted here on request, so it leaves no
+    placeholder. The one that stands there is for what Sam wrote after the question."""
+    post = world.write(sam, GENERAL)
+    if stored:
+        world.deliver()
+    world.events.clear()
+    world.remove_here(post)
+    world.opt_out(sam)
+    world.write(robin, GENERAL)
+    world.events.clear()
+    world.wait()
+    world.ask_page(GENERAL)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    assert len(world.archive.places(GENERAL)) == 1
+    world.settle()
+
+
 def test_they_wrote_before_the_first_page(world: World, sam: Member, robin: Member) -> None:
     """Then the page has it, and the placeholder moves there at once."""
     world.opt_out(sam)

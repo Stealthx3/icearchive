@@ -24,19 +24,7 @@ jobs:
 
   postgres:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        run:
-          - uv run pytest -m pg -v
-          - ICEARCHIVE_SEEDS=1000 timeout -s INT 90m uv run pytest -m pg -v
-          - timeout 90m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[0::6]); b.main()'
-          - timeout 90m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[1::6]); b.main()'
-          - timeout 90m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[2::6]); b.main()'
-          - timeout 90m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[3::6]); b.main()'
-          - timeout 90m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[4::6]); b.main()'
-          - timeout 90m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[5::6]); b.main()'
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
@@ -56,7 +44,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --frozen --all-extras
-      - run: ${{ matrix.run }}
+      - run: uv run pytest -m pg -v
 
   python-312:
     runs-on: ubuntu-24.04

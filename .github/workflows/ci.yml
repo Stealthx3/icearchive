@@ -24,7 +24,16 @@ jobs:
 
   postgres:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - uv run pytest -m pg -v
+          - timeout 60m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[60::4]); b.main()'
+          - timeout 60m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[61::4]); b.main()'
+          - timeout 60m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[62::4]); b.main()'
+          - timeout 60m uv run python -c 'import tests.breaks as b; b.BREAKS=dict(list(b.BREAKS.items())[63::4]); b.main()'
     services:
       postgres:
         image: postgres:17
@@ -44,7 +53,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --frozen --all-extras
-      - run: uv run pytest -m pg -v
+      - run: ${{ matrix.run }}
 
   python-312:
     runs-on: ubuntu-24.04

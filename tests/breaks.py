@@ -157,6 +157,11 @@ BREAKS = {
         "                pass\n",
     ),
     "an old answer takes a placeholder away": (A, "bool(r[1]) or int(r[0]) in read", "True"),
+    "one deleted on request is a reason": (
+        A,
+        "        if someone_above or theirs:\n",
+        "        if someone_above or self._left_before_writing(stretch.messages):\n",
+    ),
     "carried over to no page": (A, "or (last and someone_above):", "or False:"),
     "the place to go on is gone": (
         A,

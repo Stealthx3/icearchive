@@ -1650,11 +1650,11 @@ class Archive:
         Nor after the entry where the newest ones begin that were stored only after the question, as
         when a channel is read for the first time. Somebody may have written since, above them all,
         and before these were stored that was the place for it. If somebody who left is found
-        further down, or leaves, it was theirs."""
+        further down, or leaves, it was theirs; but not if their message was deleted here, because
+        that one leaves none."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
-        left = self._left_before_writing(stretch.messages)
         unsure = {*stretch.unclear, *not_taken}
         read = {m.id for m in stretch.messages}
         rows = self._execute(
@@ -1680,9 +1680,7 @@ class Archive:
         fresh = list(takewhile(lambda r: not r[1], reversed(rows)))
         if at is None and fresh:
             keep = self._entry_before(channel_id, int(fresh[-1][0]))
-        if someone_above or any(
-            m.kind in SAID for m in stretch.messages if m.id in left - not_taken
-        ):
+        if someone_above or theirs:
             keep = None
         there: list[int] = []
         not_there: list[int] = []

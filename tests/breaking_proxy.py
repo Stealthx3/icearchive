@@ -31,6 +31,7 @@ class BreakingProxy:
         self.took = threading.Event()  # something, while it was frozen
         self.server_confirmed = threading.Event()
         self._waiting = False
+        self._open: list[socket.socket] = []
         threading.Thread(target=self._accept, daemon=True).start()
 
     def connect(self) -> psycopg.Connection[tuple[Any, ...]]:
@@ -40,7 +41,11 @@ class BreakingProxy:
         return psycopg.connect(make_conninfo(**info, sslmode="disable", gssencmode="disable"))
 
     def close(self) -> None:
+        """And hang up, or a thread that waits for an answer would keep the program from ending."""
         self._server.close()
+        for s in self._open:
+            with suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
 
     def _accept(self) -> None:
         while True:
@@ -49,6 +54,7 @@ class BreakingProxy:
             except OSError:
                 return
             server = socket.create_connection(self._upstream)
+            self._open += [client, server]
             for fn in (self._to_server, self._to_client):
                 threading.Thread(target=fn, args=(client, server), daemon=True).start()
 

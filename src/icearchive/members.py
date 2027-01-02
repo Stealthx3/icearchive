@@ -83,7 +83,9 @@ typed it out, and books or copies that already exist. People who were there may 
 who wrote something.
 Single message numbers can remain, without words or a name: of threads, of messages that were
 deleted one by one, of messages the archive can't read, and in others' replies to a message that it
-never received."""
+never received.
+What they wrote just before leaving can be in the program's memory for a short time, at most an
+hour. It is never stored."""
 
 
 def stop(archive: Archive, backup_days: int) -> None:

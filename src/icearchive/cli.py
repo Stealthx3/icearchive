@@ -24,6 +24,7 @@ from pathlib import Path
 
 from icearchive import __version__
 from icearchive.config import ConfigError, Settings, load
+from icearchive.quiet import no_memory_dumps
 
 
 def _settings(args: argparse.Namespace) -> Settings:
@@ -205,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    no_memory_dumps()
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))

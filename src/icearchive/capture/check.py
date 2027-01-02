@@ -61,9 +61,11 @@ class Check(Reader):
     that runs passes in a loop must owe them only at its start and at a gap, or everything is
     compared again each time (``docs/PLAN.md``)."""
 
-    async def _run(self) -> None:
+    async def _note_gap(self) -> None:
         # Whatever happened since the last run was missed. First of all, so a stop can't lose it.
         await self._checks(Checks.owe)
+
+    async def _run(self) -> None:
         for channel_id in await self._store(Archive.unfinished_deletions):
             await self._mark_deleted(channel_id)
         await self._take_off_the_list()

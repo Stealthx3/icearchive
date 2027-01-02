@@ -287,6 +287,88 @@ def test_no_placeholder_for_what_was_posted_in_a_gap(
     assert world.archive.places(GENERAL) == []
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+@pytest.mark.parametrize("older", [False, True])
+def test_they_write_while_the_first_page_is_on_its_way(
+    world: World, sam: Member, robin: Member, older: bool, deleted: bool
+) -> None:
+    """The page doesn't have their message, so it can't tell what the placeholder stands for."""
+    if older:  # one is stored already, by its event
+        world.write(robin, GENERAL)
+        world.catch_up()
+        world.wait()
+    first = world.write(robin, GENERAL)
+    world.events.clear()
+    if deleted:  # what the page brings then is only the record of it
+        world.wait()
+    world.ask_page(GENERAL)
+    if deleted:
+        world.delete(first)
+        world.deliver()
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    world.settle()
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_one_deleted_on_request_isn_t_the_reason(
+    world: World, sam: Member, robin: Member, stored: bool
+) -> None:
+    """Sam's first message is on the page, but deleted here on request, so it leaves no
+    placeholder. The one that stands there is for what Sam wrote after the question."""
+    post = world.write(sam, GENERAL)
+    if stored:
+        world.deliver()
+    world.events.clear()
+    world.remove_here(post)
+    world.opt_out(sam)
+    world.write(robin, GENERAL)
+    world.events.clear()
+    world.wait()
+    world.ask_page(GENERAL)
+    world.write(sam, GENERAL)
+    world.catch_up()
+    assert len(world.archive.places(GENERAL)) == 1
+    world.settle()
+
+
+def test_they_wrote_before_the_first_page(world: World, sam: Member, robin: Member) -> None:
+    """Then the page has it, and the placeholder moves there at once."""
+    world.opt_out(sam)
+    world.write(sam, GENERAL)
+    for _ in range(AT_ONCE + 1):
+        world.write(robin, GENERAL)
+    theirs = world.events.popleft()
+    world.events.clear()
+    world.events.append(theirs)
+    world.deliver()
+    world.ask_page(GENERAL)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == [0]
+    world.settle()
+
+
+def test_a_placeholder_for_somebody_further_up(
+    world: World, sam: Member, robin: Member, alex: Member
+) -> None:
+    """Nothing was stored yet between what Robin wrote in the gap and what Sam wrote after it."""
+    world.put_on_list(GENERAL, False)
+    world.write(robin, GENERAL)
+    world.events.clear()
+    world.opt_out(robin)
+    world.put_on_list(GENERAL, True)
+    world.opt_out(sam)
+    between = world.write(alex, GENERAL)
+    world.write(sam, GENERAL)
+    world.events.popleft()
+    world.deliver()
+    world.ask_page(GENERAL)
+    world.catch_up()
+    assert between.taken >= 0
+    world.settle()
+
+
 def test_a_placeholder_beside_what_was_posted_in_a_gap(world: World, sam: Member) -> None:
     """The one it stood for is deleted here on request. What Sam wrote in the gap could be another
     reason, as far as the archive can tell, so it stays."""
@@ -403,10 +485,14 @@ def test_written_after_the_end_of_a_page_was_read(world: World, sam: Member, ale
     world.settle()
 
 
-def test_the_entry_above_is_gone(world: World, sam: Member, alex: Member) -> None:
+@pytest.mark.parametrize("earlier", [False, True])
+def test_the_entry_above_is_gone(world: World, sam: Member, alex: Member, earlier: bool) -> None:
     """Sam leaves between two parts of a page. The first ended at a message that isn't an entry, and
-    the next one above it was Sam's."""
-    world.write(alex, GENERAL)
+    the next one above it was Sam's. ``earlier``: there is one more of Sam's further down."""
+    if earlier:
+        world.write(sam, GENERAL)
+        world.deliver()
+    first = world.write(alex, GENERAL)
     world.remove_here(world.write(alex, GENERAL))
     world.write(sam, GENERAL)
     world.write(sam, GENERAL)
@@ -416,12 +502,20 @@ def test_the_entry_above_is_gone(world: World, sam: Member, alex: Member) -> Non
     for _ in range(AT_ONCE):
         world.write_row()
     world.opt_out(sam)
+    while world.page is not None:
+        world.write_row()
+    assert world.archive.places(GENERAL) == _at(world, *([None] if earlier else []), first)
     world.settle()
 
 
-def test_written_before_an_entry_the_page_lacks(world: World, sam: Member, alex: Member) -> None:
+@pytest.mark.parametrize("earlier", [False, True])
+def test_written_before_an_entry_the_page_lacks(
+    world: World, sam: Member, alex: Member, earlier: bool
+) -> None:
     """The same, and an entry above it is newer than the answer."""
-    world.write(alex, GENERAL)
+    if earlier:
+        world.write(sam, GENERAL)
+    first = world.write(alex, GENERAL)
     for _ in range(AT_ONCE):
         world.remove_here(world.write(alex, GENERAL))
     world.wait()
@@ -430,6 +524,8 @@ def test_written_before_an_entry_the_page_lacks(world: World, sam: Member, alex:
     world.write(alex, GENERAL)
     world.catch_up_events()
     world.opt_out(sam)
+    world.catch_up()
+    assert world.archive.places(GENERAL) == _at(world, *([None] if earlier else []), first)
     world.settle()
 
 
@@ -762,9 +858,12 @@ def test_leaving_between_two_pages(world: World, sam: Member, alex: Member) -> N
     world.settle()
 
 
+@pytest.mark.parametrize("earlier", [False, True])
 def test_an_answer_from_before_a_placeholder_takes_nothing_away(
-    world: World, sam: Member, alex: Member
+    world: World, sam: Member, alex: Member, earlier: bool
 ) -> None:
+    if earlier:
+        world.write(sam, GENERAL)
     first = world.write(alex, GENERAL)
     world.catch_up()
     world.opt_out(sam)
@@ -773,7 +872,7 @@ def test_an_answer_from_before_a_placeholder_takes_nothing_away(
     world.write(sam, GENERAL)
     world.write(alex, GENERAL)
     world.catch_up()
-    assert world.archive.places(GENERAL) == _at(world, first)
+    assert world.archive.places(GENERAL) == _at(world, *([None] if earlier else []), first)
     world.settle()
 
 

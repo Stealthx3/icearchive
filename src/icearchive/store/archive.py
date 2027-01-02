@@ -39,6 +39,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import psycopg
@@ -254,6 +255,8 @@ class Edge:
     # when its author leaves, and what Discord wrote ("joined the server") leaves no placeholder.
     above: int | None = None
     said: int | None = None
+    # No placeholder is taken away after this entry in this reading: it could belong above.
+    keep: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1526,9 +1529,13 @@ class Archive:
         self._txn_keys[author.id] = (key_id, data_key)
         return key_id, data_key
 
-    def forget_cached_keys(self) -> None:
-        """Drop unwrapped keys from memory (after an erasure elsewhere, or on shutdown)."""
-        self._keys.clear()
+    def forget_cached_keys(self, author_id: int | None = None) -> None:
+        """Drop unwrapped keys from memory (after somebody left elsewhere, or on shutdown).
+        ``author_id``: only that member's."""
+        if author_id is None:
+            self._keys.clear()
+        else:
+            self._keys.pop(author_id, None)
 
     def _open(self, key_id: str, wrapped: Any) -> bytes:
         return crypto.unwrap_key(
@@ -1638,7 +1645,13 @@ class Archive:
 
         A placeholder is only taken away where Discord's answer was sure to know of everything: the
         entry after it is in the answer, too, or is older than it. So not as long as no entry was
-        read above it. And not beside a message nobody understands, which could be theirs."""
+        read above it. And not beside a message nobody understands, which could be theirs.
+
+        Nor after the entry where the newest ones begin that were stored only after the question, as
+        when a channel is read for the first time. Somebody may have written since, above them all,
+        and before these were stored that was the place for it. If somebody who left is found
+        further down, or leaves, it was theirs; but not if their message was deleted here, because
+        that one leaves none."""
         self._execute("SELECT lock_places()")
         edge, low, at = stretch.edge, stretch.low, stretch.edge.before
         theirs, not_taken = self._someone_wrote(channel_id, stretch.messages)
@@ -1663,6 +1676,12 @@ class Archive:
         )
         if low == 0:
             known.insert(0, (0, True))  # the channel's beginning counts as an entry here
+        keep = edge.keep
+        fresh = list(takewhile(lambda r: not r[1], reversed(rows)))
+        if at is None and fresh:
+            keep = self._entry_before(channel_id, int(fresh[-1][0]))
+        if someone_above or theirs:
+            keep = None
         there: list[int] = []
         not_there: list[int] = []
         for n, (entry, _) in enumerate(known):
@@ -1692,7 +1711,7 @@ class Archive:
                 not_there.append(below)  # it stood there until something older was read
         self._execute(
             "DELETE FROM someone_wrote WHERE channel_id = %s AND after_id = ANY(%s)",
-            (channel_id, not_there),
+            (channel_id, [entry for entry in not_there if entry != keep]),
         )
         self._execute(
             "INSERT INTO someone_wrote SELECT %s::bigint, t.id FROM unnest(%s::bigint[]) AS t(id)"
@@ -1710,7 +1729,7 @@ class Archive:
                 kept.append(i)
         nearest = min(entries, default=edge.above)
         said = min((int(r[0]) for r in rows if r[2]), default=edge.said)
-        return Edge(low, someone_below, unsure_below, nearest, said), kept
+        return Edge(low, someone_below, unsure_below, nearest, said, keep), kept
 
     def _may_be_remembered(self, channel_id: int, messages: Sequence[Message]) -> list[int]:
         """Inside a write: which of these can be the place where reading goes on. Entries, because

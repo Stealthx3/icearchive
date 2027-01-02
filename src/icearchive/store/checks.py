@@ -14,12 +14,12 @@ stored from it must still lose what its members delete.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from icearchive.store.archive import Cause
+from icearchive.store.archive import Cause, snowflake_time
 
 if TYPE_CHECKING:
     from icearchive.store.archive import Archive, Edge, Stretch
@@ -64,6 +64,7 @@ class Checks:
         message_ids: Sequence[int],
         cause: Cause = Cause.NOT_UNDERSTOOD,
         more: bool = False,
+        authors: Mapping[int, int] | None = None,
     ) -> bool:
         """An event nobody understands, or one that couldn't be written: something changed. The
         messages it names aren't shown any more, stored or not, and :meth:`to_ask` names them. A
@@ -72,11 +73,17 @@ class Checks:
         ``channel_id``: None if the event didn't say. The store knows where its own messages are.
         ``more``: the event named others as well, but not usably. Then, and if it names none, or
         one that nobody can place, its channel owes a check; without a channel, every one does.
+        ``authors``: who wrote a message, if the event said so. For one that is stored, the store
+        knows. Nothing is noted about a message whose author left, or wrote it before they came
+        back. If it couldn't be written, its channel owes a check: a placeholder may be missing.
 
         Returns False if the store doesn't know the channel: then list the channels again."""
         a = self._archive
         ids = sorted(set(message_ids))
+        named = bool(ids)
         with a._write():
+            left = self._of_who_left(ids, authors or {})
+            ids = [mid for mid in ids if mid not in left]
             for mid in ids:
                 a._lock_message(mid)
             placed: dict[int, list[int]] = {}
@@ -96,13 +103,33 @@ class Checks:
                 for where, found in sorted(placed.items())
                 if a._note_refused(where, found, (), None, cause=cause)
             }
-            if channel_id is None and (more or unplaced or not ids):
+            missing = bool(left) and cause is Cause.NOT_WRITTEN
+            if channel_id is None and (more or unplaced or missing or not named):
                 a._owe(None)
             else:
-                if channel_id is not None and (more or not ids):
+                if channel_id is not None and (more or missing or not named):
                     owed.add(channel_id)
                 a._owe(sorted(owed))
         return channel_id is None or known
+
+    def _of_who_left(self, message_ids: Sequence[int], said: Mapping[int, int]) -> set[int]:
+        """Inside a write, before any message is locked. Nobody among their authors can leave until
+        it is over."""
+        a = self._archive
+        authors = {mid: said[mid] for mid in message_ids if mid in said}
+        for mid, author in a._execute(
+            "SELECT message_id, author_id FROM messages WHERE message_id = ANY(%s)",
+            (list(message_ids),),
+        ):
+            authors[int(mid)] = int(author)
+        for author in sorted(set(authors.values())):
+            a._lock_member(author, exclusive=False)
+        out = {author for author in set(authors.values()) if a.is_excluded(author)}
+        return {
+            mid
+            for mid, author in authors.items()
+            if author in out or a._written_before_return(author, snowflake_time(mid))
+        }
 
     def to_ask(self, limit: int = 20) -> list[tuple[int, int]]:
         """(channel, message) to ask Discord for, one by one, the longest waiting first. Only what

@@ -68,7 +68,8 @@ the archive shows "someone". A thread started from a message of yours loses its 
 So that conversations stay readable, the archive shows "Someone wrote something here" in those places, also for what you
 write later. For that we keep only the place: which channel, and after which message. We don't keep what you wrote, the exact
 time, how often, or that it was you; the times of the messages around it do show roughly when. To put the placeholder there,
-the bot does receive your new messages; it drops them at once.
+the bot does receive your new messages; it drops them when their turn comes, normally within moments. What you wrote just
+before leaving can be in the program's memory as long, too: at most an hour. It is never stored.
 
 We also keep a scrambled code made from your Discord ID. We need it to recognise that you left; only somebody with the
 archive's secret key and your Discord ID could match it to you. If you come back, we add when that was.

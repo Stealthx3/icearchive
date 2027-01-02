@@ -32,9 +32,10 @@ ICEARCHIVE_TEST_DSN=postgresql://icearchive:<scratch-password>@localhost:5432/ic
   uv run pytest -m pg -v
 ```
 
-`tests/test_store_model_pg.py` plays random steps against a model of what may be shown (`tests/store_model.py`). For more
+`tests/test_store_model_pg.py` plays random steps against a model of what may be shown (`tests/store_model.py`), and
+`tests/test_writer_pg.py` does the same with the writer in between. For more
 than the usual 40 seeds set `ICEARCHIVE_SEEDS=1000`. After a change to the store or the model, see whether a scenario still
-notices every rule that is broken on purpose (`tests/breaks.py`; it breaks a copy, not your files; about 20 minutes):
+notices every rule that is broken on purpose (`tests/breaks.py`; it breaks a copy, not your files; more than an hour):
 
 ```bash
 ICEARCHIVE_TEST_DSN=postgresql://icearchive:<scratch-password>@localhost:5432/icearchive_test \

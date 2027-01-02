@@ -23,6 +23,10 @@ ROOT = Path(__file__).parents[1]
 A = "src/icearchive/store/archive.py"
 C = "src/icearchive/store/checks.py"
 M = "src/icearchive/store/migrations/0012_live_capture.sql"
+W = "src/icearchive/capture/writer.py"
+Q = "src/icearchive/capture/waiting.py"
+STORE = ("tests/test_store_model_pg.py",)
+WRITER = ("tests/test_writer.py", "tests/test_writer_pg.py")
 
 # name: (file, what stands there once, what stands there instead)
 BREAKS = {
@@ -153,6 +157,11 @@ BREAKS = {
         "                pass\n",
     ),
     "an old answer takes a placeholder away": (A, "bool(r[1]) or int(r[0]) in read", "True"),
+    "one deleted on request is a reason": (
+        A,
+        "        if someone_above or theirs:\n",
+        "        if someone_above or self._left_before_writing(stretch.messages):\n",
+    ),
     "carried over to no page": (A, "or (last and someone_above):", "or False:"),
     "the place to go on is gone": (
         A,
@@ -184,6 +193,7 @@ BREAKS = {
         "SET returned_at = coalesce(%s - interval '1 year', now())",
     ),
     "a restore brings them back": (C, "        a.remove_who_left()\n", ""),
+    "their place goes with the first page": (A, "if entry != keep]", "]"),
     "a thread's name stays": (
         M,
         "    UPDATE channels c SET sealed_name = NULL, name_key_id = NULL\n"
@@ -198,6 +208,146 @@ BREAKS = {
         "",
     ),
 }
+
+# The same for the writer. Its tests notice these.
+WRITER_BREAKS = {
+    "who left is still there when it writes": (W, "archive.remove_who_left()", "pass"),
+    "a gap is forgotten if clearing up fails": (
+        W,
+        "                    if not self._waiting_noted:\n",
+        "                    if False:\n",
+    ),
+    "what is owed waits for the clearing up": (
+        W,
+        "                self._note_what_is_owed(archive)\n                # Before",
+        "                # Before",
+    ),
+    "a gap owes nothing": (
+        W,
+        "        elif isinstance(event, Gap):\n            self._owe_all(archive)\n",
+        "        elif isinstance(event, Gap):\n            pass\n",
+    ),
+    "a gap before the deletions": (
+        Q,
+        "            if self._deleted:\n",
+        "            if self._lost:\n                return Lost()\n"
+        "            if self._deleted:\n",
+    ),
+    "a dropped edit keeps no number": (
+        Q,
+        "self._note(self._changed, m.id, m.channel_id, m.author.id)",
+        "pass",
+    ),
+    "hidden before deleted": (
+        Q,
+        "            if self._deleted:\n",
+        "            if self._changed:\n"
+        "                return Changed(self._changed.first(AT_ONCE))\n"
+        "            if self._deleted:\n",
+    ),
+    "a dropped deletion is a change": (
+        Q,
+        "self._note(self._deleted, mid, event.channel_id)",
+        "self._note(self._changed, mid, event.channel_id, 0)",
+    ),
+    "the number of somebody who left": (C, "if mid not in left]", "]"),
+    "their number once they are back": (
+        C,
+        "            if author in out or a._written_before_return(author, snowflake_time(mid))\n",
+        "            if author in out\n",
+    ),
+    "no check for a missing placeholder": (
+        C,
+        "missing = bool(left) and cause is Cause.NOT_WRITTEN",
+        "missing = False",
+    ),
+    "a bad event is the database": (W, "    return Fault.EVENT\n", "    return Fault.DATABASE\n"),
+    "a bad event leaves no number": (
+        W,
+        "            self._give_up(archive, task.event)\n",
+        "            pass\n",
+    ),
+    "no catching up where nothing is stored": (
+        W,
+        "        Checks(archive).owe()\n        self.for_reader.catch_up = True\n",
+        "        Checks(archive).owe()\n",
+    ),
+    "nobody understood it, and its number is lost": (
+        W,
+        "        elif isinstance(event, NotUnderstood) and event.message_ids:\n"
+        "            self.waiting.only_numbers(event)\n",
+        "        elif isinstance(event, NotUnderstood) and event.message_ids:\n"
+        "            self._owe_all(archive)\n",
+    ),
+    "markers end too early": (W, "return not self.waiting.too_old()", "return True"),
+    "a text waits for ever": (
+        Q,
+        "self._clock() - oldest.arrived <= self._max[2]:",
+        "self._clock() - oldest.arrived <= 1e9:",
+    ),
+    "a failed deletion is given up": (W, "                self._try_later(row)\n", ""),
+    "no end to a standstill": (
+        W,
+        "        task = self.waiting.next()\n",
+        "        if self._standing is not None:\n"
+        "            return MAX_WAIT\n"
+        "        task = self.waiting.next()\n",
+    ),
+    "errors in a row mean nothing": (W, "self._in_a_row + 1 >= IN_A_ROW", "False"),
+    "one standstill after the other": (W, "            self._may_stand = False\n", ""),
+    "a deletion allows another standstill": (
+        W,
+        "            self._standing, self._in_a_row = None, 0\n        if stored:",
+        "            self._standing, self._in_a_row, self._may_stand = None, 0, True\n"
+        "        if stored:",
+    ),
+    "a deletion says that all is well": (W, "        if stored:  #", "        if True:  #"),
+    "a hanging write keeps its text": (W, "overdue |= self.waiting.expire()", "overdue = False"),
+    "a hanging write holds up a stop": (W, "stopping > STOPPING", "False"),
+    "their ID stays in memory": (W, "            self._profiled.discard(author_id)\n", ""),
+    "their key stays in memory": (
+        W,
+        "                self._archive.forget_cached_keys(author_id)\n",
+        "                pass\n",
+    ),
+    "their changed messages stay in memory": (
+        W,
+        "            self.waiting.forget_member(author_id)\n",
+        "",
+    ),
+    "who left elsewhere stays in memory": (W, "if now >= self._forget_at:", "if False:"),
+    "connections are left open": (
+        W,
+        "            except BaseException:\n                self._hang_up(conn)\n",
+        "            except BaseException:\n",
+    ),
+    "an error is quoted": (
+        W,
+        "return str(exc) if isinstance(exc, StoreError) else type(exc).__name__",
+        "return str(exc)",
+    ),
+    "silence owes nothing at first": (W, "now - self._heard > SILENCE and not", "False and not"),
+    "the end of a silence owes nothing": (
+        W,
+        "        if now - self._heard > SILENCE:\n",
+        "        if False:\n",
+    ),
+    "only a silence that nobody noticed": (
+        W,
+        "        if now - self._heard > SILENCE:\n",
+        "        if now - self._heard > SILENCE and not self._silence_counted:\n",
+    ),
+    "a check that is owed meanwhile is lost": (
+        W,
+        "                self._owe_all(archive)\n            except BaseException:\n",
+        "                self._owe_all(archive)\n                self._owe = False\n"
+        "            except BaseException:\n",
+    ),
+    "no heartbeat": (W, "        self._heard = now\n", ""),
+    "a long time without the database": (W, "and now - self._gone_since > SILENCE", "and False"),
+    "a stop writes texts": (W, "        self.waiting.drop_texts()\n", ""),
+}
+BREAKS |= WRITER_BREAKS
 
 
 def broken(name: str) -> str:
@@ -220,7 +370,7 @@ def noticed(name: str) -> tuple[int, list[str]]:
         env = {**os.environ, "PYTHONPATH": str(copy / "src"), "ICEARCHIVE_SHORTEN_SECONDS": "0"}
         run = [sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider"]
         out = subprocess.run(  # noqa: S603  (our own tests)
-            [*run, "tests/test_store_model_pg.py"],
+            [*run, *(WRITER if name in WRITER_BREAKS else STORE)],
             cwd=copy,
             env=env,
             capture_output=True,

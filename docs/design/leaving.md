@@ -45,6 +45,10 @@ message it was, its number may stay. Where it does know, it goes when the member
 **Logs** name the channel, the reason and how many, and no message or file by its ID. Only at the level DEBUG, which somebody
 has to switch on, they say which one it was. (A thread has the ID of its first message, and is named like a channel.)
 
+**For a short time in memory:** what they wrote just before leaving can still wait in the program to be written, normally for
+moments and never longer than an hour. At its turn it is refused. It is never stored or logged, and the container makes no
+memory dumps.
+
 ## 2. The placeholder
 
 "Someone wrote something here." One row in `someone_wrote`: **the channel, and the entry it comes after.** An entry is a stored
@@ -127,14 +131,18 @@ Each has a scenario, and a deliberate break that it notices (`tests/breaks.py`).
 
 ## 7. Accepted
 
+- Somebody who left writes while the newest messages of a channel are on their way for the first time. Their placeholder
+  then stands before those messages and not after them, until the channel is caught up or checked. If a message of somebody
+  else who left is among those on their way, it can be missing for as long.
 - A member who is out deletes an old message on Discord: the placeholder stays until the channel is checked. Nothing tells
   which one it was.
 - A message of theirs is deleted here on request and was the channel's last: the placeholder stays until something newer is
-  there and the channel is checked. The same if somebody who left also wrote there while the channel was off the list, as nothing
-  is read from that. At the request, the store can't tell whether somebody else's place is the same one. A check
-  sees who wrote, but keeps a placeholder at the channel's end, because a message newer than Discord's answer could stand
-  there. A count or a time would settle it. But a count or a time would say something about the person who left, and a
-  placeholder that stands a little too long says nothing about anybody.
+  there and the channel is checked. The same if somebody who left also wrote there while the channel was off the list, as
+  nothing is read from that; also if the placeholder was for a message further up, from when nothing in between was stored:
+  that one stays for as long as the message beside it is on Discord, and no check ends it. At the request, the store can't
+  tell whether somebody else's place is the same one. A check sees who wrote, but keeps a placeholder at the channel's end,
+  because a message newer than Discord's answer could stand there. A count or a time would settle it. But a count or a time
+  would say something about the person who left, and a placeholder that stands a little too long says nothing about anybody.
 - While a channel is off the list, the archive chooses not to note what happens to messages it doesn't have: that would be a
   list of messages from channels nobody wants archived. What was posted in the gap isn't taken afterwards, so that shows
   nothing old. Two cases are left where the message can still be taken: it was posted before the gap and not stored, or the
